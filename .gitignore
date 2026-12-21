@@ -1,0 +1,17 @@
+/target/
+.DS_Store
+.env
+.env.*
+*.sqlite*
+*.db
+*.log
+.agentos/
+*.local.*
+*.swp
+/.codex/hooks.json
+/.claude/settings*.json
+/.gemini/config/hooks.json
+/.pi/agent/extensions/agentos.ts
+/.omp/agent/extensions/agentos.ts
+/catalog.json
+/dashboard.html

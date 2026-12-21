@@ -1,0 +1,3 @@
+# Contributing to AgentOS
+
+Use a unique temporary state directory and a synthetic workspace for each test. Never commit workstation state, private tool catalogs, prompts, credentials, real account names, raw logs or personal filesystem paths. Keep operator administration separate from the agent tool interface. Preserve observable distinctions between policy decisions, host observations and client reports. Exercise the allowed and denied paths of every capability. Run cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings and cargo test --locked before handing off. See CONTRIBUTING.md for review guidance.

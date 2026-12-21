@@ -1,0 +1,35 @@
+// Optional Pi / Oh My Pi adapter. Only project-relative metadata is journaled.
+import { spawnSync } from "node:child_process";
+export default function register(client: any) {
+  const [runtime, args]: [string, string[]] = "__INVOCATION__";
+  for (const [event, phase] of [
+    ["tool_call", "PreToolUse"],
+    ["tool_result", "PostToolUse"],
+  ]) {
+    client.on(event, (e: any, ctx: any) => {
+      try {
+        if (typeof ctx.cwd !== "string" || !ctx.cwd) return;
+        const input = JSON.stringify({
+          hook_event_name: phase,
+          tool_name: e.toolName,
+          tool_use_id: e.toolCallId,
+          cwd: ctx.cwd,
+          isError: !!e.isError,
+          tool_input: { path: e.input?.path },
+        });
+        const result = spawnSync(runtime, args, {
+          input,
+          encoding: "utf8",
+          timeout: 3500,
+          maxBuffer: 8192,
+        });
+        if (phase === "PreToolUse" && result.status === 0 && result.stdout.trim()) {
+          const decision = JSON.parse(result.stdout);
+          if (decision.block === true) return { block: true, reason: decision.reason };
+        }
+      } catch {
+        // Best effort. This adapter cannot replace process isolation.
+      }
+    });
+  }
+}

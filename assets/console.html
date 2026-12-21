@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src @@CONNECT@@; style-src 'unsafe-inline'; script-src 'sha256-@@HASH@@'">
+<title>AgentOS · 总览</title>
+<style>@@CSS@@</style>
+</head>
+<body>
+<button id="shade" aria-label="关闭导航" data-action="collapse"></button>
+<aside id="rail">
+<div class="brand"><span><svg viewBox="0 0 32 32"><path d="m3 9 13-7 13 7-13 7zM3 16l13 7 13-7M3 23l13 7 13-7"/></svg></span>AgentOS</div>
+<nav id="nav" aria-label="主菜单"></nav>
+<div id="device"></div>
+</aside>
+<main>
+<header>
+<div class="title"><button id="menu" class="iconbtn" data-action="expand" aria-label="展开菜单"></button><div><h1 id="heading">总览</h1><p id="subtitle" class="muted">正在载入本机信息…</p></div></div>
+<div class="controls"><span id="stamp"></span><button id="reload" data-action="refresh" class="btn"></button><button class="iconbtn" id="help" data-action="help" aria-label="使用说明" title="使用说明"></button></div>
+</header>
+<div id="notice" role="status"></div>
+<section id="view"></section>
+<footer><span id="foot"></span><button data-action="verify" id="integrity"></button></footer>
+</main>
+<dialog id="detail"><div class="bar"><h2 id="title"></h2><button class="iconbtn" data-action="close" id="close" aria-label="关闭"></button></div><div id="body"></div></dialog>
+<script id="data" type="application/json">@@DATA@@</script>
+<script>@@SCRIPT@@</script>
+</body></html>

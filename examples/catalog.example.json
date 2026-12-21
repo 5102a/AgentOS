@@ -1,0 +1,6 @@
+{
+  "tools": ["cargo", "git", "node", "python3"],
+  "targets": [
+    { "id": "sample", "group": "documentation", "url": "https://example.org/" }
+  ]
+}

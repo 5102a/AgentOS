@@ -1,0 +1,27 @@
+[package]
+name = "agentos-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "A local capability and execution layer for cooperative agents"
+repository = "https://github.com/5102a/AgentOS"
+readme = "../../README.md"
+
+[dependencies]
+chrono = {version="0.4", default-features=false, features=["clock","std"]}
+libc = "0.2"
+regex = "1"
+rusqlite = { version="0.32", features=["bundled"] }
+rustix = {version="1.1",features=["fs","process","system","param"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+sha2 = "0.10"
+uuid = {version="1",features=["v4"]}
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+landlock = "0.4.8"
+seccompiler = "0.5.0"
+
+[dev-dependencies]
+tempfile = "3"
