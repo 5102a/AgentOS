@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from enroll_go import Stop, directory, verify
-from fleet import GO
+from fleet import active_go, metadata
 from main import write
 
 
@@ -34,7 +34,7 @@ def complete(root, stage, slot):
 
 
 def receive(root, slot, channel, tools):
-    if slot not in GO or (root / slot).exists():
+    if slot not in active_go(metadata(root / "fleet.json")) or (root / slot).exists():
         raise Stop("invalid slot")
     stage = Path(tempfile.mkdtemp(prefix=".pending-" + slot + "-", dir=root))
     profile = stage / "profile"

@@ -36,6 +36,14 @@ def metadata(path):
     return {}
 
 
+def active_go(manifest):
+    """The operator roster is independent of the gateway's available key slots."""
+    selected = manifest.get("active_go", list(GO))
+    if not isinstance(selected, list) or any(k not in GO for k in selected):
+        return ()
+    return tuple(k for k in GO if k in selected)
+
+
 def read_go(root, slot, expected, *, directory=None):
     row = vela(directory or root / slot, binary=root / "vela")["omp"]
     if (
@@ -56,8 +64,14 @@ def register(root, old, auto):
             old.pop(slot, None)
         return {}
     manifest = metadata(root / "fleet.json")
+    slots = (*active_go(manifest), "omp")
+    for slot in GO:
+        if slot not in slots:
+            old.pop(slot, None)
+            if auto is not None:
+                auto.pop((slot,), None)
     targets = {
-        s: metadata((root if s == "omp" else root / s) / "target.json") for s in SLOTS
+        s: metadata((root if s == "omp" else root / s) / "target.json") for s in slots
     }
     ids = {
         s: t["workspace"]
@@ -66,7 +80,7 @@ def register(root, old, auto):
     }
     counts = Counter(ids.values())
     candidates = {}
-    for slot in SLOTS:
+    for slot in slots:
         target = targets[slot]
         w = ids.get(slot)
         directory = root if slot == "omp" else root / slot
@@ -239,7 +253,7 @@ def table(data):
             + f'<td><span data-end="{end}">{escape(reason)}</span></td></tr>'
         )
     return f"""<div style="overflow-x:auto;margin:12px 0 5px">
-<b>OpenDesign · 独立套餐</b>　<small style="display:inline">额度有效 {live}/{len(rows)} · 剩余比例与本机重置时间</small>
+<b>OpenDesign · {sum(r["slot"] in GO for r in rows)} Go + 1 Ultra</b>　<small style="display:inline">额度有效 {live}/{len(rows)} · 剩余比例与本机重置时间</small>
 <table style="border-collapse:collapse;width:100%;font-size:12px;text-align:left;white-space:nowrap;line-height:2">
 <thead style="color:#536c6d;background:#f6f8fa"><tr><th>套餐</th><th>网关路由</th><th>密钥核对</th><th>5 小时</th><th>7 天</th><th>推荐状态</th></tr></thead>
 <tbody>{"".join(items)}</tbody></table></div>"""

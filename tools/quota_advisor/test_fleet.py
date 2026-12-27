@@ -173,6 +173,28 @@ class Fleet(unittest.TestCase):
             with self.assertRaises(enroll_go.Stop):
                 enroll_go.verify(self.root, stage, "new", "go02")
 
+    def test_roster_excludes_removed_account(self):
+        manifest = {
+            "active_go": ["go03", "go04", "go05"],
+            "prefix_checks": {"go02": hashlib.sha256(b"abcde").hexdigest()},
+        }
+        main.write(self.root / "fleet.json", manifest)
+        self.inv["od_protections"] = self.proofs
+        jobs = {}
+        slots = fleet.register(self.root, self.q, jobs)
+        rows, routes = fleet.overview(self.q, self.inv, slots, self.now)
+        self.assertEqual(list(slots), ["go03", "go04", "go05", "omp"])
+        self.assertNotIn(("go02",), jobs)
+        self.assertNotIn("go02", self.q)
+        self.assertNotIn("go02", routes)
+        self.assertTrue((self.root / "go02/target.json").exists())
+        with self.assertRaises(enroll_go.Stop):
+            enroll_go.match(manifest, "abcde")
+        html = fleet.table({"opendesign_accounts": rows})
+        self.assertIn("额度有效 4/4", html)
+        self.assertNotIn("Go 02", html)
+        self.assertEqual(fleet.active_go({"active_go": ["unsupported"]}), ())
+
     def test_free_workspace_not_counted(self):
         (self.root / "go02/target.json").unlink()
         main.write(self.root / "go02.status", "free_confirmed")

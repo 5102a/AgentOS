@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from fleet import GO, LABEL, identity, metadata, read_go, scoped_model
+from fleet import GO, LABEL, active_go, identity, metadata, read_go, scoped_model
 from main import write
 from sources import private, probe
 
@@ -56,13 +56,19 @@ def match(manifest, visible):
     if not re.fullmatch("[A-Za-z0-9_-]{5}", visible):
         raise Stop("只需要圆点前公开显示的五个字符，请勿输入完整密钥。")
     digest = hashlib.sha256(visible.encode()).hexdigest()
-    hits = [s for s in GO if manifest.get("prefix_checks", {}).get(s) == digest]
+    hits = [
+        s
+        for s in active_go(manifest)
+        if manifest.get("prefix_checks", {}).get(s) == digest
+    ]
     if len(hits) != 1:
         raise Stop("无法唯一匹配网关的 Go 记录，请复核所选工作空间及启用的密钥。")
     return hits[0]
 
 
 def verify(root, stage, workspace, slot, *, matched=True):
+    if slot not in active_go(metadata(root / "fleet.json")):
+        raise Stop("该条目不在现有套餐清单中。")
     existing = [
         metadata((root if k == "omp" else root / k) / "target.json").get("workspace")
         for k in (*GO, "omp")
@@ -108,9 +114,11 @@ def verify(root, stage, workspace, slot, *, matched=True):
 
 def enroll(root):
     manifest = metadata(root / "fleet.json")
-    pending = [s for s in GO if not (root / s / "target.json").is_file()]
+    pending = [
+        s for s in active_go(manifest) if not (root / s / "target.json").is_file()
+    ]
     if not pending:
-        print("四个 Go 工作空间均已登记。")
+        print("当前清单中没有待登记的 Go 工作空间。")
         return False
     print("待登记 " + "、".join(map(LABEL.get, pending)))
     print("请先在默认浏览器的 OpenDesign 控制台登录一个待接入的 Go 账号。")
@@ -180,7 +188,10 @@ def main():
     ) as f:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while enroll(root):
-            if not all((root / s / "target.json").is_file() for s in GO):
+            if not all(
+                (root / s / "target.json").is_file()
+                for s in active_go(metadata(root / "fleet.json"))
+            ):
                 print("请切换到下一个 Go 账号后继续，或直接回车稍后再接入。")
 
 
