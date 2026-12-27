@@ -1,0 +1,178 @@
+"""Local-only snapshots and command output. No task excerpts or raw diagnostics."""
+
+from datetime import datetime
+from html import escape
+
+from policy import LABELS
+
+
+def clock(t):
+    return datetime.fromtimestamp(t).strftime("%m-%d %H:%M") if t else "未提供"
+
+
+def name(a):
+    return "OMP · OpenDesign" if a == "omp" else LABELS.get(a, "—")
+
+
+def readings(k, x):
+    if not x or "at" not in x:
+        return "暂无数据", "检查登录与连接"
+    if k == "router":
+        cap = x.get("cap")
+        return (
+            f"账户 ${x['wallet']:.4f}",
+            f"密钥剩余上限 ${cap:.4f}" if cap is not None else "密钥未单列上限",
+        )
+    val = f"周余 {x['week']:.2f}%"
+    more = "周重置 " + clock(x.get("reset"))
+    if "short" in x:
+        val += f" · 5h 余 {x['short']:.2f}%"
+        more += " · 短窗 " + clock(x.get("short_reset"))
+    if k == "omp":
+        val += f" · 赠送 ${x['gift']:.2f}"
+        more += " · 月余量 " + (
+            f"${x['monthly']:g}" if x.get("monthly") is not None else "待核实"
+        )
+        if x.get("until"):
+            more += " · 赠送到期 " + clock(x["until"])[:5]
+    return val, more
+
+
+def summary(data):
+    lines = ["AgentOS · 仅推荐，不派单　" + clock(data["at"])]
+    if data.get("inventory_error"):
+        lines.append("客户端登记不可用，推荐暂停")
+    if "quota" in data:
+        for k, label in LABELS.items():
+            x = data["quota"].get(k, {})
+            lines.append(
+                "　".join(
+                    [
+                        label,
+                        x.get("state", "未采集"),
+                        *readings(k, x),
+                        "采样 " + clock(x.get("at")),
+                    ]
+                )
+            )
+        lines.append("AGY 第三方组未绑定。OpenRouter 仅用于专用判断。")
+        if data.get("paused"):
+            lines.append("工作台事件刷新已暂停，手动查询仍可用")
+        if "active_count" in data:
+            lines.append(f"工作台已更新 {data['active_count']} 条进行中任务建议")
+    else:
+        if data.get("current"):
+            lines.append("当前关联　" + name(data["current"]))
+        lines.append(
+            f"{data['label']}　首选 {name(data['recommendation'])}　备选 {name(data['alternate'])}"
+        )
+        for k, item in data["reasons"].items():
+            lines.append(f"{name(k)}　{item['reason']}")
+        if data["recommendation"]:
+            row = data["reasons"][data["recommendation"]]
+            lines.append(
+                f"首选周用量估算 {row['estimated_week_pp']} 个百分点，来自初始假设"
+            )
+        lines.extend(data["blockers"])
+    return "\n".join(lines)
+
+
+def card(key, x):
+    val, more = readings(key, x)
+    state = x.get("state", "未采集")
+    good = state in ("有效", "人工快照")
+    end = min(
+        [x.get("at", 0) + x.get("ttl", 0)]
+        + [x[k] for k in ("reset", "short_reset", "until") if x.get(k)]
+    )
+    meter = (
+        f'<meter min="0" max="100" value="{x["week"]}"></meter>' if "week" in x else ""
+    )
+    return f"""<article><div class="row"><b>{LABELS[key]}</b>
+    <span class="{"good" if good else "warn"}" data-end="{end if good else 0}">{state}</span></div>
+    <strong>{val}</strong>{meter}<small>{more}</small><small>采样 {clock(x.get("at"))}</small></article>"""
+
+
+def line(p):
+    first = p["recommendation"]
+    title = escape(p["project"] + " / " + p["task"]) if p.get("task") else p["label"]
+    label = p["label"] if p.get("task") else "中等规模"
+    if p.get("current"):
+        label += " · 当前 " + name(p["current"])
+    rows = "".join(
+        f"<p>{name(k)}　{escape(item['reason'])}</p>"
+        for k, item in p["reasons"].items()
+    )
+    warning = escape(" · ".join(p["blockers"]))
+    reason = escape(p["reasons"][first]["reason"]) if first else ""
+    estimate = (
+        f" · 预计消耗 {p['reasons'][first]['estimated_week_pp']} 个百分点"
+        if first
+        else ""
+    )
+    return f"""<section><div><b>{title}</b><small>{label}</small></div>
+    <div><b class="pick">{name(first) if first else "暂不推荐"}</b><small>备选 {name(p["alternate"])}</small></div>
+    <div><details><summary>{reason or "查看原因"}{estimate}</summary>{rows or "单独核验，不走通用排序"}</details>
+    <small class="note">{warning}</small></div></section>"""
+
+
+STYLE = """
+*{box-sizing:border-box}body{background:#f3f5f3;color:#183a3c;font:15px/1.6 -apple-system,BlinkMacSystemFont,sans-serif;margin:auto;max-width:1200px;padding:26px;font-variant-numeric:tabular-nums}
+header,.row{display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap}
+header{border-bottom:1px solid #bed0cd;padding-bottom:10px}h1{font-size:30px;margin:20px 0 3px}h2{font-size:19px;margin:28px 0 10px}
+small{display:block;color:#536c6d;font-size:13px}article,section,footer{background:white;padding:16px 19px;border:1px solid #d9e2df;border-radius:12px;overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:12px;margin-top:20px}
+strong{display:block;font-size:21px;margin:9px 0}meter{width:100%;display:block;margin:0 0 10px;accent-color:#097660}
+span{font-size:13px;padding:2px 9px;border-radius:6px}.good{background:#e0f4e9;color:#07634e}.warn{background:#ffead5;color:#8d4015}
+section{display:grid;grid-template-columns:1fr .9fr 2fr;gap:15px;margin-bottom:8px}.pick{color:#02725a}.note{color:#85511b}
+summary{cursor:pointer}details p{font-size:14px;margin:4px 0}#notice{background:#183d3e;border-radius:10px;padding:13px 16px;color:white;margin:16px 0}
+footer{margin-top:20px}code{background:#e8f1ee;padding:2px 6px;border-radius:4px}p{margin:6px 0}
+@media(max-width:800px){body{padding:15px}section{grid-template-columns:1fr 1fr;gap:8px}section div:last-child{grid-column:1/-1}}
+"""
+SCRIPT = """
+const tick=()=>{
+ const n=Date.now()/1000;
+ for(const el of document.querySelectorAll('[data-end]')){
+  if(+el.dataset.end && n>=+el.dataset.end){el.textContent='已过期';el.className='warn'}
+ }
+ const tip=document.getElementById('notice');
+ if(n>=Number(tip.dataset.limit)){
+  tip.textContent='推荐已过期，以下仅为历史快照。运行 agentos quota 后重新载入本页。';
+  for(const item of document.querySelectorAll('.pick'))item.style.color='#82654a'
+ }
+};tick();setInterval(tick,5000);
+"""
+
+
+def dashboard(data, plans, examples):
+    q = data["quota"]
+    # Invalidate the recommendations as soon as a contributing source expires.
+    deadlines = [data["at"] + 120]
+    for k in ("codex", "agy", "omp"):
+        row = q.get(k, {})
+        if row.get("state") in ("有效", "人工快照"):
+            deadlines.append(row["at"] + row["ttl"])
+            deadlines.extend(
+                row[v] for v in ("reset", "short_reset", "until") if row.get(v)
+            )
+    tip = (
+        "客户端状态读取失败，已暂停推荐。"
+        if data["inventory_error"]
+        else "仅观察 · 不修改负责人、模型与权限。任务分别估算，未预留额度。"
+    )
+    if data.get("paused"):
+        tip += " 工作台事件刷新已暂停。"
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>AgentOS · 额度与推荐</title><style>{STYLE}</style>
+<header><b>AgentOS　/　工作台</b><small>本地快照　{clock(data["at"])}　设备时间</small></header>
+<h1>额度与推荐</h1><small>新建、更新任务或刷新工作台后自动生成建议。已打开的页面需重新载入。</small>
+<div id="notice" data-limit="{min(deadlines)}">{tip}</div>
+<div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
+<h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
+<h2>通用任务参考</h2>{"".join(map(line, examples))}
+<footer><b>如何复查</b><p>刷新额度 <code>agentos quota --refresh</code>　按任务查询 <code>agentos recommend 项目 任务</code></p>
+<p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
+<small>周消耗是演示估计，尚未以真实结果校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
+<small>AGY 第三方组当前未绑定。OpenDesign 采用人工快照，需核实月余量、扣费归属及钱包保护。OpenRouter 仅供专用判断。</small></footer>
+<script>{SCRIPT}</script></html>"""

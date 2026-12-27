@@ -1,0 +1,27 @@
+# Workbench quota advisor
+
+Optional Python 3.11+ operator tool for an existing local Python workbench. It runs outside the Rust execution boundary. It cannot dispatch, enroll clients, change model bindings, or grant access. Its output never constitutes an execution receipt. No changes to the SDK, MCP surface or native command arguments are required.
+
+## Wiring
+
+The trusted operator installs main.py, policy.py, sources.py and display.py in a private quota-advisor directory adjacent to the local workbench script. The bridge.patch function returns a modified copy of a supported workbench source and rejects incompatible templates. Keep a backup, review the diff and replace the script atomically. To disconnect, restore the backup after checking for intervening edits and regenerate the local dashboard. The runtime and its policy files do not need restoration.
+
+The adapter expects a private settings.json (directory mode 0700, files mode 0600). The following are field names only. Never put a real configuration in source control.
+
+| Setting | Meaning |
+|---|---|
+| runtime, codex, agy | Absolute trusted executable paths. Only runtime status, app-server account rate limits and agy usage are requested |
+| desk, roles | Absolute operator workbench directory and v1 application grant manifest |
+| models | Mapping from registered client IDs to expected model IDs. A changed binding invalidates the corresponding candidate until reviewed |
+| router_key | Path to a private operator-owned OpenRouter key file. The advisor queries only the official credits and current-key endpoints, without redirects |
+| od_week_value, od_verified | Weekly program allowance in USD and a boolean that defaults to false. Keep false until the workspace, billing order and wallet controls have been verified separately |
+
+Use agentos quota --help and agentos recommend --help. Successful start, update, release and status calls submit an asynchronous refresh after the desk lock is released. Polling with --watch is foreground only. The status page is a static local file. It marks stale decisions in the browser, and a reload picks up new snapshots. No web listener or launch agent is installed. Pause affects new workbench triggers only.
+
+The sources are queried without task data. Only the operator's local task metadata is classified. Unknown type, missing review author, forced-client unavailability, conditional billing or stale quota can suppress ranking. A technical ranking can coexist with execution blockers. The caller must not discard blockers or use this output as an execution plan. Numeric costs are illustrative priors. Quota percentages belong to separate windows and must not be added.
+
+Cache and output files are atomic. The observation log keeps up to 1000 aggregate samples without task text, project names or account IDs. The latest recommendations and private dashboard include active task identifiers. Keep them local. Do not turn observation data into a spend estimate without reconciling concurrent outside use.
+
+## Test
+
+Run `python3 -IB tools/quota_advisor/test_advisor.py` in the worktree. Tests use temporary synthetic workspaces, offline probe doubles and an isolated client RPC fixture. For local bridge acceptance also compare native passthrough arguments before and after, check start/update/done with a disposable workbench and simulate worker startup failure. Do not send real prompts or use production credentials in tests.
