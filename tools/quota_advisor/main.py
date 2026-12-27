@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from display import dashboard, summary
+from fleet import overview, register
 from opendesign_billing import review, vela
 from panel import panel
 from plan_only import describe
@@ -248,6 +249,8 @@ def calculate(args, root, conf):
         if args.resume:
             (root / "paused").unlink(missing_ok=True)
     old = load(root / "quota.json", {})
+    od = root / "opendesign"
+    candidates = register(od, old, None)
     if args.cmd == "quota" and args.manual_od:
         week, reset, gift, observed = args.manual_od
         if args.cached or args.watch or stamp(observed) > now:
@@ -276,7 +279,7 @@ def calculate(args, root, conf):
             ),
             ("router",): lambda: router(Path(conf["router_key"])),
         }
-        od = root / "opendesign"
+        candidates = register(od, old, auto)
         if (od / "target.json").is_file() and not (
             args.cmd == "quota" and args.manual_od
         ):
@@ -295,6 +298,16 @@ def calculate(args, root, conf):
     now = int(time.time())
     q = {k: {**v, "state": status(v, now)} for k, v in old.items()}
     guard = describe(q.get("omp", {}), inv, now, review(root / "opendesign"))
+    accounts, routes = overview(q, inv, candidates, now)
+    if accounts:
+        inv["od_routes"] = routes
+        guard.pop("last_review", None)
+        guard.update(
+            protected=bool(routes),
+            reason=None if routes else "没有已核实且禁用 API 钱包的路由",
+        )
+        if routes:
+            guard["expires"] = min(p.expires for p in routes.values())
     if args.cmd == "recommend":
         task = {"project": args.project}
         if args.task:
@@ -304,6 +317,7 @@ def calculate(args, root, conf):
         result = task_row(task, inv, q, now, args)
         result["at"] = now
         result["opendesign_policy"] = guard
+        result["opendesign_accounts"] = accounts
         result["sources"] = {
             key: {
                 fld: v.get(fld)
@@ -331,6 +345,7 @@ def calculate(args, root, conf):
         "at": now,
         "quota": q,
         "opendesign_policy": guard,
+        "opendesign_accounts": accounts,
         "paused": (root / "paused").exists(),
         "inventory_error": bool(inv.get("error")),
     }
@@ -343,7 +358,13 @@ def calculate(args, root, conf):
         data["active_count"] = len(plans)
         write(
             root / "recommendations.json",
-            {"at": now, "mode": "observe", "plans": plans, "opendesign_policy": guard},
+            {
+                "at": now,
+                "mode": "observe",
+                "plans": plans,
+                "opendesign_policy": guard,
+                "opendesign_accounts": accounts,
+            },
         )
         write(desk / "额度面板.html", panel(data, plans, examples))
         write(desk / "额度与推荐.html", dashboard(data, plans, examples))

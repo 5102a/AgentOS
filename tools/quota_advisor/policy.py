@@ -2,6 +2,7 @@
 
 import re
 
+from fleet import LABEL, select
 from opendesign_billing import window_check
 from plan_only import decision
 from sources import status
@@ -158,12 +159,19 @@ def suggest(
             return no("模型绑定与计费组不匹配")
         if fit[i] < minimum:
             return no("低于任务适配门槛")
-        q = quota.get(name, {})
+        slot = name
+        proof = inventory.get("od_protection")
+        if name == "omp" and "od_routes" in inventory:
+            slot = select(quota, inventory, now, cost, priority)
+            if not slot:
+                return no("仅套餐 · 无满足密钥归属、钱包保护和余量要求的套餐")
+            proof = inventory["od_routes"][slot]
+        q = quota.get(slot, {})
         state = status(q, now)
         if state not in ("有效", "人工快照"):
             return no(state)
         if name == "omp":
-            denied = decision(q, client["model"], now, inventory.get("od_protection"))
+            denied = decision(q, client["model"], now, proof)
             if denied:
                 return no("仅套餐 · " + denied)
             if q["funding"] == "wallet":
@@ -213,6 +221,14 @@ def suggest(
     scores = result["reasons"]
     for i, name in enumerate(CLIENTS):
         scores[name] = evaluate(i, name)
+        if (
+            name == "omp"
+            and scores[name]["score"] is not None
+            and "od_routes" in inventory
+        ):
+            selected = select(quota, inventory, now, cost, priority)
+            scores[name]["account"] = selected
+            scores[name]["reason"] = LABEL[selected] + " · " + scores[name]["reason"]
     order = sorted(
         (a for a in CLIENTS if scores[a]["score"] is not None),
         key=lambda a: -scores[a]["score"],
@@ -228,6 +244,8 @@ def suggest(
         order.remove(current)
         order.insert(0, current)
         scores[current]["reason"] += "，优先保持上下文"
+    if "omp" in order[:2] and scores["omp"].get("account"):
+        result["opendesign_slot"] = scores["omp"]["account"]
     result.update(
         recommendation=order[0], alternate=order[1] if len(order) > 1 else None
     )

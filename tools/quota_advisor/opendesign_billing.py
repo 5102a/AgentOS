@@ -157,8 +157,8 @@ def member_gift(root, profile, workspace, raw, row):
     row["until"] = min(row.get("until", expires), expires)
 
 
-def vela(root):
-    binary = root / "vela"
+def vela(root, *, binary=None):
+    binary = binary or root / "vela"
     profile = root / "profile"
     for path in (root, profile, binary):
         st = path.lstat()
@@ -201,6 +201,9 @@ def vela(root):
         op = "preflight"
     row = parse_preview(raw, workspace, model, int(time.time()))
     row["operation"] = op
+    row["workspace_tag"] = hashlib.sha256(workspace.encode()).hexdigest()
+    tier = raw["codingPlan"].get("tier")
+    row["tier"] = tier if tier in ("ultra_200", "go") else "unconfirmed"
     try:
         member_gift(root, profile, workspace, raw, row)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):

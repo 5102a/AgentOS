@@ -3,6 +3,7 @@
 from datetime import datetime
 from html import escape
 
+from fleet import table, window
 from plan_only import notice
 from policy import LABELS
 
@@ -68,6 +69,18 @@ def summary(data):
     if data.get("inventory_error"):
         lines.append("客户端登记不可用，推荐暂停")
     lines.append(notice(data.get("opendesign_policy")))
+    for row in data.get("opendesign_accounts", []):
+        lines.append(
+            "　".join(
+                [
+                    row["label"],
+                    row["binding"],
+                    "5h " + window(row, "short"),
+                    "7 天 " + window(row, "week"),
+                    row["reason"] or "可参与排序",
+                ]
+            )
+        )
     if "quota" in data:
         for k, label in LABELS.items():
             x = data["quota"].get(k, {})
@@ -117,7 +130,7 @@ def card(key, x):
     meter = (
         f'<meter min="0" max="100" value="{x["week"]}"></meter>' if "week" in x else ""
     )
-    return f"""<article><div class="row"><b>{LABELS[key]}</b>
+    return f"""<article><div class="row"><b>{LABELS[key] + (" · Ultra" if key == "omp" and x.get("tier") == "ultra_200" else "")}</b>
     <span class="{"good" if good else "warn"}" data-end="{end if good else 0}">{state}</span></div>
     <strong>{val}</strong>{meter}<small>{more}</small><small>采样 {clock(x.get("at"))}</small></article>"""
 
@@ -180,7 +193,12 @@ def valid_until(data):
     guard = data.get("opendesign_policy", {})
     if guard.get("protected"):
         deadlines.append(guard["expires"])
-    for k in ("codex", "agy", "omp"):
+    for k in (
+        "codex",
+        "agy",
+        "omp",
+        *(x["slot"] for x in data.get("opendesign_accounts", []) if x["protected"]),
+    ):
         row = q.get(k, {})
         if row.get("state") in ("有效", "人工快照"):
             deadlines.append(row["at"] + row["ttl"])
@@ -215,6 +233,7 @@ def dashboard(data, plans, examples):
 <div id="notice" data-limit="{valid_until(data)}">{tip}</div>
 <p class="note">{escape(notice(data.get("opendesign_policy")))}</p>
 <div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
+{table(data)}
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2>{"".join(map(line, examples))}
 <footer><b>如何复查</b><p>刷新额度 <code>agentos quota --refresh</code>　按任务查询 <code>agentos recommend 项目 任务</code></p>

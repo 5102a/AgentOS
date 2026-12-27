@@ -43,3 +43,9 @@ The current Vela preview is advisory. The installed AsterGate integration suppli
 The optional owner-only opendesign/billing-review.json binds a dated manual review to the target workspace and model. Only timestamp, counts and display observations reach the UI. Never store key material, prefixes or account names. The advisor checks the same active tier, member, expiry and balance using workspace-snapshot before labeling the reviewed cycle’s gift. On mismatch it leaves the balance unclassified. An API wallet observation is historical and cannot authorize routing. Review again on rotation, workspace change or renewal.
 
 Run the offline suites with `python3 -IB -m unittest discover -s tools/quota_advisor`.
+
+### Multiple OpenDesign workspaces
+
+A private fleet.json enables separate profiles for four Go gateway labels and the original Ultra profile. Each uses the same trusted Vela binary. The two DeepSeek model IDs have different routing pools. Every sample validates its own workspace, model, tier and windows. Stale, mismatched or duplicate records cannot contribute another account's quota. The currently installed route has no independent no-wallet guarantee, so all such routes stay out of both ranking positions.
+
+Enrollment uses a short-lived local device-login receiver, isolated AMR_HOME per account and the official HTTPS workspace directory. Only enrollment reads the authorized control credential, and only in memory for that directory. A device login alone does not verify the existing model key. The visible console prefix can corroborate a gateway label but cannot authorize wallet use. Never log activation URLs or operator configuration. The periodic collector uses the CLI only. It checks each account separately and never runs a model. Among protected eligible routes, Go with near-term window resets takes priority before Ultra coding credits, then verified membership gifts.
