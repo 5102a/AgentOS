@@ -2,7 +2,8 @@
 
 import re
 
-from opendesign_billing import eligibility
+from opendesign_billing import window_check
+from plan_only import decision
 from sources import status
 
 CLIENTS = ("codex", "agy", "omp")
@@ -161,22 +162,26 @@ def suggest(
         state = status(q, now)
         if state not in ("有效", "人工快照"):
             return no(state)
-        scoped = name == "omp" and q.get("source") == "vela"
-        if scoped:
-            denied = eligibility(q, client["model"], cost)
+        if name == "omp":
+            denied = decision(q, client["model"], now, inventory.get("od_protection"))
+            if denied:
+                return no("仅套餐 · " + denied)
+            if q["funding"] == "wallet":
+                # A gift has its own expiry and no weekly window.
+                budget = inventory.get("od_week_value")
+                if not budget or q["gift"] < (cost + 8) * budget / 100:
+                    return no("会员赠送余额不足或无法估算")
+                if priority == "background":
+                    return no("后台任务保留会员赠送额度")
+                return {
+                    "score": fit[i] - 8,
+                    "model": client["model"],
+                    "estimated_week_pp": None,
+                    "reason": "仅会员赠送额度，已核对钱包禁用及路由",
+                }
+            denied = window_check(q, cost)
             if denied:
                 return no(denied)
-        elif name == "omp" and not inventory.get("od_verified"):
-            return no("扣费归属和钱包保护待确认")
-        if (
-            name == "omp"
-            and not scoped
-            and (
-                q.get("monthly") is None
-                or q["monthly"] < cost * inventory["od_week_value"] / 100
-            )
-        ):
-            return no("月余量不足或未核实")
         if not q.get("reset"):
             return no("缺少周重置时间")
         reserve = 0 if urgent else (20, 12, 8)[i]
@@ -199,7 +204,6 @@ def suggest(
         delta = weight * (bonus - min(14, 0.20 * max(0, -d)))
         return {
             "score": round(fit[i] + delta, 2),
-            "conditional": scoped and not inventory.get("od_verified"),
             "model": client["model"],
             "estimated_week_pp": cost,
             "estimated_short_pp": cost * 2 if "short" in q else None,
@@ -224,9 +228,6 @@ def suggest(
         order.remove(current)
         order.insert(0, current)
         scores[current]["reason"] += "，优先保持上下文"
-    if "omp" in order[:2] and scores["omp"].get("conditional"):
-        block.append("OMP 仅为条件建议，实际网关归属、月余量与钱包扣款保护待核实")
-        result["conditional_omp"] = True
     result.update(
         recommendation=order[0], alternate=order[1] if len(order) > 1 else None
     )

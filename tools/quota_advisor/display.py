@@ -3,6 +3,7 @@
 from datetime import datetime
 from html import escape
 
+from plan_only import notice
 from policy import LABELS
 
 
@@ -23,11 +24,13 @@ def readings(k, x):
         label = {
             "coding_plan": "编程额度",
             "gateway": "网关决定",
-            "wallet": "钱包",
+            "wallet": "钱包来源待核实",
         }.get(x.get("funding"), "未知")
         more += " · 预查 " + label
-        if "display_balance" in x:
-            more += f" · 返回余额 ${x['display_balance']:.4f}"
+        if "gift" in x:
+            more += f" · 会员赠送 ${x['gift']:.4f}"
+        elif "display_balance" in x:
+            more += f" · 未分类余额 ${x['display_balance']:.4f}"
         if x.get("needs_login"):
             more += " · 请重新登录"
         if x.get("check") == "insufficient" or x.get("task_check") == "insufficient":
@@ -64,6 +67,7 @@ def summary(data):
     lines = ["AgentOS · 仅推荐，不派单　" + clock(data["at"])]
     if data.get("inventory_error"):
         lines.append("客户端登记不可用，推荐暂停")
+    lines.append(notice(data.get("opendesign_policy")))
     if "quota" in data:
         for k, label in LABELS.items():
             x = data["quota"].get(k, {})
@@ -92,9 +96,10 @@ def summary(data):
             lines.append(f"{name(k)}　{item['reason']}")
         if data["recommendation"]:
             row = data["reasons"][data["recommendation"]]
-            lines.append(
-                f"首选周用量估算 {row['estimated_week_pp']} 个百分点，来自初始假设"
-            )
+            if row.get("estimated_week_pp") is not None:
+                lines.append(
+                    f"首选周用量估算 {row['estimated_week_pp']} 个百分点，来自初始假设"
+                )
         lines.extend(data["blockers"])
     return "\n".join(lines)
 
@@ -131,7 +136,7 @@ def line(p):
     reason = escape(p["reasons"][first]["reason"]) if first else ""
     estimate = (
         f" · 预计消耗 {p['reasons'][first]['estimated_week_pp']} 个百分点"
-        if first
+        if first and p["reasons"][first].get("estimated_week_pp") is not None
         else ""
     )
     return f"""<section><div><b>{title}</b><small>{label}</small></div>
@@ -172,6 +177,9 @@ def valid_until(data):
     q = data["quota"]
     # Invalidate the recommendations as soon as a contributing source expires.
     deadlines = [data["at"] + 120]
+    guard = data.get("opendesign_policy", {})
+    if guard.get("protected"):
+        deadlines.append(guard["expires"])
     for k in ("codex", "agy", "omp"):
         row = q.get(k, {})
         if row.get("state") in ("有效", "人工快照"):
@@ -205,11 +213,12 @@ def dashboard(data, plans, examples):
 <header><b>AgentOS　/　工作台</b><small>本地快照　{clock(data["at"])}　设备时间</small></header>
 <h1>额度与推荐</h1><small>工作台首页自动更新。此详情页展示打开时的快照。</small>
 <div id="notice" data-limit="{valid_until(data)}">{tip}</div>
+<p class="note">{escape(notice(data.get("opendesign_policy")))}</p>
 <div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2>{"".join(map(line, examples))}
 <footer><b>如何复查</b><p>刷新额度 <code>agentos quota --refresh</code>　按任务查询 <code>agentos recommend 项目 任务</code></p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗是演示估计，尚未以真实结果校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
-<small>AGY 第三方组当前未绑定。OpenDesign 优先读取 Vela 实时预查，手动读数另行标明。预查不锁定额度，不能保证后续不扣钱包。OpenRouter 仅供专用判断。</small></footer>
+<small>AGY 第三方组当前未绑定。OpenDesign 优先读取 Vela 实时预查，手动读数另行标明。仅套餐策略约束推荐。独立调用与网关执行仍须单独保护。OpenRouter 仅供专用判断。</small></footer>
 <script>{SCRIPT}</script></html>"""

@@ -144,7 +144,7 @@ class Advisor(unittest.TestCase):
         self.assertEqual(self.pick("architecture"), "codex")
         self.assertEqual(self.pick("batch"), "agy")
         self.inv["od_verified"] = True
-        self.assertEqual(self.pick("batch"), "omp")
+        self.assertEqual(self.pick("batch"), "agy")
         self.q["omp"]["monthly"] = 1
         self.assertIsNone(self.pick("batch", pin="omp"))
 

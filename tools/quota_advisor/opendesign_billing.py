@@ -1,5 +1,6 @@
 """OpenDesign's official Vela CLI. No direct access to profile credentials."""
 
+import hashlib
 import json
 import os
 import re
@@ -59,7 +60,13 @@ def parse_preview(raw, workspace, model, now):
         "eligible": plan["eligible"],
         "check": check,
         "task_check": task,
-        "wallet_enabled": raw.get("apiWalletEnabled") is True,
+        "wallet_enabled": raw.get("apiWalletEnabled")
+        if type(raw.get("apiWalletEnabled")) is bool
+        else None,
+        "guard_version": 1,
+        "scope": hashlib.sha256(
+            json.dumps([workspace, model, raw["generatedAt"]]).encode()
+        ).hexdigest(),
     }
     balance = raw.get("balanceUsd")
     if isinstance(balance, str) and re.fullmatch(
@@ -107,6 +114,49 @@ def parse_preview(raw, workspace, model, now):
     return out
 
 
+def review(root):
+    try:
+        target = json.loads(private(root / "target.json", 4096))
+        audit = json.loads(private(root / "billing-review.json", 4096))
+        if all(audit[k] == target[k] for k in ("workspace", "model")):
+            return audit
+    except (OSError, TypeError, KeyError, ValueError):
+        pass
+    return None
+
+
+def member_gift(root, profile, workspace, raw, row):
+    audit = review(root)
+    if not audit or not audit.get("gift_expires") or "display_balance" not in row:
+        return
+    doc = probe(
+        [
+            str(root / "vela"),
+            "billing",
+            "workspace-snapshot",
+            "--workspace-id",
+            workspace,
+            "--format",
+            "json",
+        ],
+        root,
+        seconds=10,
+        amr_home=profile,
+    )
+    ensure(
+        doc["workspaceId"] == workspace
+        and doc["workspaceMemberId"] == raw["workspaceMemberId"]
+    )
+    ensure(doc["billing"]["billingState"] == "active")
+    ensure(doc["billing"]["planId"] == raw["codingPlan"]["tier"] == audit["tier"])
+    wallet = doc["wallet"]
+    expires = stamp(wallet["expiresAt"])
+    ensure(expires == audit["gift_expires"] and expires > time.time())
+    ensure(wallet["balanceUsd"] == raw["balanceUsd"] and row["display_balance"] >= 0)
+    row.update(gift=row["display_balance"], gift_until=expires)
+    row["until"] = min(row.get("until", expires), expires)
+
+
 def vela(root):
     binary = root / "vela"
     profile = root / "profile"
@@ -151,19 +201,15 @@ def vela(root):
         op = "preflight"
     row = parse_preview(raw, workspace, model, int(time.time()))
     row["operation"] = op
+    try:
+        member_gift(root, profile, workspace, raw, row)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        # A missing or mismatched gift snapshot cannot authorize any wallet.
+        pass
     return {"omp": row}
 
 
-def eligibility(q, client_model, cost):
-    """Conditional technical fit only. Never grant wallet fallback."""
-    if not client_model.endswith("/" + q["model"]):
-        return "预查模型与当前绑定不同"
-    if not q["eligible"] or not q["covered"]:
-        return "当前模型未确认受编程套餐覆盖"
-    if q["funding"] != "coding_plan":
-        return "未确认使用编程额度，可能按量扣费"
-    if q["task_check"] not in (None, "ready") or q["check"] not in (None, "available"):
-        return "服务端预查未放行"
+def window_check(q, cost):
     if not q.get("reset"):
         return "未提供周重置时间"
     cap = min(x["limit"] for x in q["windows"] if x["seconds"] == WEEK)

@@ -6,6 +6,7 @@ from datetime import datetime
 from html import escape
 
 from display import card, name, valid_until
+from plan_only import notice
 from policy import LABELS
 
 STYLE = """
@@ -58,9 +59,7 @@ def pick(plan):
     first = plan["recommendation"]
     if not first:
         return "暂不推荐"
-    return name(first) + (
-        "（有条件）" if first == "omp" and plan.get("conditional_omp") else ""
-    )
+    return name(first)
 
 
 def task(plan):
@@ -89,10 +88,9 @@ def panel(data, plans, examples):
     if data["inventory_error"]:
         rows = types = ""
     note = "OpenRouter 仅供专用判断"
-    if any(p.get("conditional_omp") for p in plans + examples):
-        note += " · OMP 需核实网关、月余量和钱包扣款保护"
     content = f"""<header><h2>额度监控</h2><small><b>{mode}</b>　{when} 更新</small></header>
 <div class="grid">{cards}</div>
+<small class="note" style="margin-top:9px">{escape(notice(data.get("opendesign_policy")))}</small>
 <div class="head"><h2>调度推荐 · {len(plans)} 项进行中</h2><span id="fresh">{message}</span><small>仅推荐，不自动派单</small></div>
 {rows}<div class="types">{types}</div>
 <small style="margin-top:8px">按任务类型预估 · {note}</small>"""

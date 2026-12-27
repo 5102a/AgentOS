@@ -14,8 +14,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from display import dashboard, summary
-from opendesign_billing import vela
+from opendesign_billing import review, vela
 from panel import panel
+from plan_only import describe
 from policy import CLIENTS, KINDS, classify, suggest
 from sources import TTL, agy, codex, manual, private, probe, router, stamp, status
 
@@ -74,8 +75,7 @@ def inventory(config, root):
         "clients": clients,
         "spaces": {s["id"]: s for s in raw["spaces"]},
         "roles": roles,
-        "od_verified": config.get("od_verified") is True,
-        "od_week_value": config["od_week_value"],
+        "od_week_value": config.get("od_week_value"),
     }
 
 
@@ -294,6 +294,7 @@ def calculate(args, root, conf):
         inv = {"clients": {}, "spaces": {}, "roles": {}, "error": True}
     now = int(time.time())
     q = {k: {**v, "state": status(v, now)} for k, v in old.items()}
+    guard = describe(q.get("omp", {}), inv, now, review(root / "opendesign"))
     if args.cmd == "recommend":
         task = {"project": args.project}
         if args.task:
@@ -302,6 +303,7 @@ def calculate(args, root, conf):
                 raise ValueError()
         result = task_row(task, inv, q, now, args)
         result["at"] = now
+        result["opendesign_policy"] = guard
         result["sources"] = {
             key: {
                 fld: v.get(fld)
@@ -328,6 +330,7 @@ def calculate(args, root, conf):
         "mode": "observe",
         "at": now,
         "quota": q,
+        "opendesign_policy": guard,
         "paused": (root / "paused").exists(),
         "inventory_error": bool(inv.get("error")),
     }
@@ -340,7 +343,7 @@ def calculate(args, root, conf):
         data["active_count"] = len(plans)
         write(
             root / "recommendations.json",
-            {"at": now, "mode": "observe", "plans": plans},
+            {"at": now, "mode": "observe", "plans": plans, "opendesign_policy": guard},
         )
         write(desk / "额度面板.html", panel(data, plans, examples))
         write(desk / "额度与推荐.html", dashboard(data, plans, examples))

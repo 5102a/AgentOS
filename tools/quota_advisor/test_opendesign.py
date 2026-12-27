@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import main
 from display import readings
 from opendesign_billing import SHORT, WEEK, parse_preview, vela
+from plan_only import Protection
 from policy import suggest
 from sources import status
 
@@ -36,6 +37,7 @@ class Billing(unittest.TestCase):
             "modelCovered": True,
             "funding": "coding_plan",
             "fundingCheck": "available",
+            "taskCheck": "ready",
             "codingPlan": self.plan,
             "balanceUsd": "23.012345",
         }
@@ -77,17 +79,151 @@ class Billing(unittest.TestCase):
     def advise(self):
         return suggest("batch", self.inventory, {"omp": self.parse()}, self.now)
 
-    def test_allow_shadow(self):
+    def proof(self, **kw):
+        fields = {
+            "scope": self.parse()["scope"],
+            "model": "gateway/synthetic-model",
+            "checked": self.now,
+            "expires": self.now + 60,
+            "routes": 3,
+            "matched": 3,
+            "api_wallet_denied": True,
+            "funding": "coding_plan",
+        }
+        self.inventory["od_protection"] = Protection(**{**fields, **kw})
+
+    def test_no_conditional_fallback(self):
+        self.inventory.update(
+            od_verified=True, od_protection={"matched": 3, "api_wallet_denied": True}
+        )
+        self.raw.update(apiWalletEnabled=False)
         r = self.advise()
-        self.assertEqual(r["recommendation"], "omp")
-        self.assertTrue(r["conditional_omp"])
-        self.assertIn("OMP", r["blockers"][-1])
+        self.assertIsNone(r["recommendation"])
+        self.assertIsNone(r["alternate"])
+        self.assertNotIn("conditional_omp", r)
+        self.assertIn("仅套餐", r["reasons"]["omp"]["reason"])
         self.assertAlmostEqual(self.parse()["week"], 99)
         self.assertNotIn("private-member", json.dumps(self.parse()))
         self.assertNotIn("test_scope", json.dumps(self.parse()))
         self.assertNotIn("赠送", str(readings("omp", self.parse())))
 
+    def test_strict_routes(self):
+        self.raw.update(apiWalletEnabled=False)
+        self.proof()
+        self.assertEqual(self.advise()["recommendation"], "omp")
+        for change in (
+            {"scope": "other"},
+            {"matched": 2},
+            {"routes": 0, "matched": 0},
+            {"model": "other"},
+            {"checked": self.now - 3},
+            {"expires": self.now},
+            {"api_wallet_denied": False},
+            {"funding": "api_wallet"},
+        ):
+            with self.subTest(change=change):
+                self.proof(**change)
+                self.assertIsNone(self.advise()["recommendation"])
+
+    def test_wallet_flags(self):
+        self.proof()
+        for flag in (True, None, 0, "false"):
+            with patch.dict(self.raw, apiWalletEnabled=flag):
+                self.assertIsNone(self.advise()["recommendation"])
+        for field in ("fundingCheck", "taskCheck"):
+            with patch.dict(self.raw, apiWalletEnabled=False):
+                self.raw.pop(field)
+                self.assertIsNone(self.advise()["recommendation"])
+
+    def test_gift_requires_independent_evidence(self):
+        self.raw.update(apiWalletEnabled=False, funding="wallet")
+        self.inventory["od_week_value"] = 100
+        self.proof(funding="member_gift")
+        q = self.parse()
+
+        def pick(**kw):
+            return suggest("batch", self.inventory, {"omp": q}, self.now, **kw)[
+                "recommendation"
+            ]
+
+        self.assertIsNone(pick())
+        q.update(gift=20, gift_until=self.now + 600, week=0)
+        self.assertEqual(pick(), "omp")
+        self.assertIsNone(pick(priority="background"))
+        for change in (
+            {"gift": 0},
+            {"gift_until": self.now},
+            {"wallet_enabled": True},
+            {"funding": "gateway"},
+        ):
+            with patch.dict(q, change):
+                self.assertIsNone(pick())
+        self.proof(funding="api_wallet")
+        self.assertIsNone(pick())
+
+    def test_gift_snapshot_scope(self):
+        self.plan["tier"] = "demo"
+        review = {
+            "model": "synthetic-model",
+            "workspace": "test_scope",
+            "tier": "demo",
+            "gift_expires": self.now + 600,
+        }
+        main.write(self.od / "billing-review.json", review)
+        snapshot = {
+            "workspaceId": "test_scope",
+            "workspaceMemberId": self.raw["workspaceMemberId"],
+            "billing": {"billingState": "active", "planId": "demo"},
+            "wallet": {
+                "expiresAt": self.iso(600),
+                "balanceUsd": self.raw["balanceUsd"],
+            },
+        }
+        for change in (
+            {},
+            {"workspaceId": "other"},
+            {"workspaceMemberId": "other"},
+            {"billing": {"billingState": "expired"}},
+            {"wallet": {"expiresAt": self.iso(-1), "balanceUsd": "20"}},
+        ):
+            with patch(
+                "opendesign_billing.probe",
+                side_effect=[self.raw, {**snapshot, **change}],
+            ):
+                row = vela(self.od)["omp"]
+                self.assertEqual("gift" in row, not change)
+                self.assertEqual(row["week"], 99)
+
+    def test_pinning_and_priority(self):
+        self.raw.update(apiWalletEnabled=True)
+        self.inventory["clients"]["agy"] = {"matches": True, "model": "example"}
+        other = {
+            "week": 90,
+            "short": 90,
+            "at": self.now,
+            "reset": self.now + 3600,
+            "ttl": 120,
+        }
+        for pin in (None, "omp"):
+            for priority in ("normal", "urgent", "background"):
+                r = suggest(
+                    "batch",
+                    self.inventory,
+                    {"omp": self.parse(), "agy": other},
+                    self.now,
+                    priority=priority,
+                    pin=pin,
+                    current="omp",
+                )
+                self.assertNotIn("omp", (r["recommendation"], r["alternate"]))
+                if pin:
+                    self.assertIsNone(r["recommendation"])
+                elif priority != "background":
+                    self.assertEqual(r["recommendation"], "agy")
+
     def test_binding(self):
+        self.raw["apiWalletEnabled"] = False
+        self.proof()
         self.inventory["clients"]["omp"]["model"] = "gateway/other"
         self.assertIsNone(self.advise()["recommendation"])
 
@@ -106,6 +242,8 @@ class Billing(unittest.TestCase):
             self.parse()
 
     def test_wallet_and_unknown(self):
+        self.raw["apiWalletEnabled"] = False
+        self.proof()
         for k, v in [
             ("funding", "wallet"),
             ("funding", "gateway"),
@@ -120,6 +258,8 @@ class Billing(unittest.TestCase):
         self.assertIsNone(self.advise()["recommendation"])
 
     def test_simultaneous_windows(self):
+        self.raw["apiWalletEnabled"] = False
+        self.proof()
         self.plan["windows"].append(self.window(SHORT, 2))
         self.assertEqual(self.parse()["short"], 2)
         self.assertIsNone(self.advise()["recommendation"])
