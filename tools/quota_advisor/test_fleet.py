@@ -76,6 +76,110 @@ class Fleet(unittest.TestCase):
         spec = fleet.register(self.root, self.q, None)
         return fleet.overview(self.q, self.inv, spec, self.now)
 
+    def test_unconfirmed_binding_and_wallet_preview(self):
+        main.write(
+            self.root / "go02/target.json",
+            {
+                "workspace": "go02",
+                "model": fleet.MODEL,
+                "enrollment": "device",
+            },
+        )
+        self.q["go02"]["wallet_enabled"] = True
+        self.q["go03"].pop("wallet_enabled")
+        self.q["go04"]["at"] -= 300
+        self.inv["od_protections"] = self.proofs
+        rows, routes = self.views()
+        self.assertEqual(rows[0]["route"], "—")
+        self.assertEqual(rows[0]["binding"], "待核对")
+        self.assertEqual(
+            [r["api_wallet_preview"] for r in rows],
+            ["已启用", "未知", "未知", "已关闭", "已关闭"],
+        )
+        self.assertEqual(set(routes), {"go05", "omp"})
+        html = fleet.table({"opendesign_accounts": rows})
+        self.assertIn("通过路由核验 2/5", html)
+        self.assertIn("API 钱包预查", html)
+
+    def test_gateway_labels_are_independent_of_login_slots(self):
+        labels = {k: fleet.identity("key-" + k) for k in fleet.GO}
+        reviews = {
+            fleet.identity("go04"): {"method": "prefix", "fingerprint": labels["go03"]},
+            fleet.identity("go03"): {"method": "prefix", "fingerprint": labels["go02"]},
+        }
+        manifest = {
+            "prefix_checks": labels,
+            "workspace_checks": reviews,
+            "ultra_match": fleet.identity("omp"),
+        }
+        main.write(self.root / "fleet.json", manifest)
+        for slot, key in (("go04", "go03"), ("go03", "go02")):
+            main.write(
+                self.root / slot / "target.json",
+                {
+                    "workspace": slot,
+                    "model": fleet.scoped_model(key),
+                    "enrollment": "device",
+                },
+            )
+        jobs = {}
+        spec = fleet.register(self.root, self.q, jobs)
+        self.assertNotIn("go04", self.q)
+        self.assertNotIn("go03", self.q)
+        for slot, key in (("go04", "go03"), ("go03", "go02")):
+            row = dict(
+                self.q["go02"],
+                workspace_tag=fleet.identity(slot),
+                model=fleet.scoped_model(key),
+            )
+            with patch.object(fleet, "vela", return_value={"omp": row}):
+                self.q.update(jobs[(slot,)]())
+        rows, routes = fleet.overview(self.q, self.inv, spec, self.now)
+        self.assertEqual(routes, {})
+        self.assertEqual(
+            [r["gateway"] for r in rows], ["—", "Go 02", "Go 03", "—", "多用途"]
+        )
+        self.assertEqual(rows[2]["route"], "1214")
+        self.assertEqual(rows[2]["reason"], "非当前模型")
+        self.assertEqual(rows[1]["route"], "默认 / 1214")
+        self.assertNotIn(labels["go03"], fleet.table({"opendesign_accounts": rows}))
+
+    def test_ambiguous_or_rotated_key_cannot_bind(self):
+        labels = {k: fleet.identity("key-" + k) for k in fleet.GO}
+        reviews = {
+            fleet.identity("go04"): {"method": "prefix", "fingerprint": labels["go02"]}
+        }
+        manifest = {"prefix_checks": labels, "workspace_checks": reviews}
+        self.assertEqual(fleet.reviewed_gateway(manifest, "go04"), "go02")
+        self.assertIsNone(fleet.reviewed_gateway(manifest, "go05"))
+        reviews[fleet.identity("go02")] = {
+            "method": "operator",
+            "fingerprint": labels["go02"],
+        }
+        self.assertIsNone(fleet.reviewed_gateway(manifest, "go04"))
+        reviews.pop(fleet.identity("go02"))
+        labels["go05"] = labels["go02"]
+        self.assertIsNone(fleet.reviewed_gateway(manifest, "go04"))
+        labels.clear()
+        self.assertIsNone(fleet.reviewed_gateway(manifest, "go04"))
+
+    def test_operator_mapping_is_display_only(self):
+        key = fleet.identity("key")
+        main.write(
+            self.root / "fleet.json",
+            {
+                "prefix_checks": {"go04": key},
+                "workspace_checks": {
+                    fleet.identity("go02"): {"fingerprint": key, "method": "operator"}
+                },
+            },
+        )
+        self.inv["od_protections"] = self.proofs
+        rows, routes = self.views()
+        self.assertEqual(rows[0]["gateway"], "Go 04")
+        self.assertEqual(rows[0]["binding"], "用户确认")
+        self.assertNotIn("go02", routes)
+
     def test_explicit_proof_per_slot(self):
         rows, routes = self.views()
         self.assertEqual(len(rows), 5)

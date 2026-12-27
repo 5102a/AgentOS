@@ -74,7 +74,9 @@ def summary(data):
             "　".join(
                 [
                     row["label"],
+                    "网关 " + row.get("gateway", "—"),
                     row["binding"],
+                    "API 钱包预查 " + row.get("api_wallet_preview", "未知"),
                     "5h " + window(row, "short"),
                     "7 天 " + window(row, "week"),
                     row["reason"] or "可参与排序",

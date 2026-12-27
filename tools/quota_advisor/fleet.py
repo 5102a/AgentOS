@@ -44,12 +44,37 @@ def active_go(manifest):
     return tuple(k for k in GO if k in selected)
 
 
-def read_go(root, slot, expected, *, directory=None):
+def reviewed_gateway(manifest, workspace):
+    """Match the operator's masked console review independently of login order."""
+    reviews = manifest.get("workspace_checks")
+    labels = manifest.get("prefix_checks")
+    if not isinstance(reviews, dict) or not isinstance(labels, dict):
+        return None
+    record = reviews.get(identity(workspace))
+    if not isinstance(record, dict) or record.get("method") not in (
+        "prefix",
+        "operator",
+    ):
+        return None
+    fingerprint = record.get("fingerprint")
+    if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+        return None
+    matches = [k for k in GO if labels.get(k) == fingerprint]
+    count = sum(
+        isinstance(r, dict) and r.get("fingerprint") == fingerprint
+        for r in reviews.values()
+    )
+    if len(matches) == 1 and count == 1:
+        return matches[0]
+    return None
+
+
+def read_go(root, slot, expected, *, directory=None, gateway=None):
     row = vela(directory or root / slot, binary=root / "vela")["omp"]
     if (
         row.get("tier") != "go"
         or row.get("workspace_tag") != expected
-        or row.get("model") != scoped_model(slot)
+        or row.get("model") != scoped_model(gateway or slot)
         or "short" not in row
         or "week" not in row
     ):
@@ -83,6 +108,21 @@ def register(root, old, auto):
     for slot in slots:
         target = targets[slot]
         w = ids.get(slot)
+        gateway = None
+        operator = False
+        if slot in GO and w:
+            if "workspace_checks" in manifest:
+                gateway = reviewed_gateway(manifest, w)
+                if gateway:
+                    operator = (
+                        manifest["workspace_checks"][identity(w)]["method"]
+                        == "operator"
+                    )
+            elif target.get("matched") is True:
+                gateway = slot
+        elif slot == "omp" and w and manifest.get("ultra_match") == identity(w):
+            gateway = "omp"
+        model = scoped_model(gateway or slot)
         directory = root if slot == "omp" else root / slot
         reason = None
         if not w or not (directory / "profile/config.json").is_file():
@@ -100,7 +140,7 @@ def register(root, old, auto):
                 }.get(stage, reason)
         elif counts[w] != 1:
             reason = "重复空间"
-        elif target.get("model") != scoped_model(slot):
+        elif target.get("model") != model:
             reason = "模型待复核"
         elif (
             slot in GO
@@ -115,14 +155,19 @@ def register(root, old, auto):
             continue
         tag = identity(w)
         prior = old.get(slot, {})
-        if prior and not prior.get("manual") and prior.get("workspace_tag") != tag:
+        if (
+            prior
+            and not prior.get("manual")
+            and (prior.get("workspace_tag") != tag or prior.get("model") != model)
+        ):
             old.pop(slot, None)
         if slot in GO and auto is not None:
-            auto[(slot,)] = partial(read_go, root, slot, tag)
+            auto[(slot,)] = partial(read_go, root, slot, tag, gateway=gateway)
         candidates[slot] = {
-            "matched": target.get("matched") is True
-            if slot in GO
-            else manifest.get("ultra_match") == tag
+            "matched": gateway is not None and not operator,
+            "operator": operator,
+            "gateway": gateway,
+            "model": model,
         }
     return candidates
 
@@ -133,7 +178,8 @@ def overview(q, inv, candidates, now):
     client = inv.get("clients", {}).get("omp", {})
     for slot, info in candidates.items():
         x = q.get(slot, {})
-        model = scoped_model(slot)
+        model = info.get("model", scoped_model(slot))
+        gateway = info.get("gateway")
         state = info.get("problem") or status(x, now)
         if state == "有效" and (
             x.get("model") != model
@@ -145,6 +191,8 @@ def overview(q, inv, candidates, now):
         proof = inv.get("od_protections", {}).get(slot)
         if state != "有效":
             reason = state
+        elif info.get("operator"):
+            reason = "待核对密钥前缀"
         elif not info.get("matched"):
             reason = "密钥待核对"
         elif not client.get("matches") or not client.get("model", "").endswith(
@@ -155,14 +203,26 @@ def overview(q, inv, candidates, now):
             reason = decision(x, client["model"], now, proof)
         if not reason:
             routes[slot] = proof
+        wallet = "未知"
+        if state == "有效" and x.get("source") == "vela" and not x.get("manual"):
+            if x.get("wallet_enabled") is True:
+                wallet = "已启用"
+            elif x.get("wallet_enabled") is False:
+                wallet = "已关闭"
+        binding = "前缀匹配" if info.get("matched") else "待核对"
+        if info.get("operator"):
+            binding = "用户确认"
+        route = "1214" if gateway in ("omp", "go03") else "默认 / 1214"
         rows.append(
             {
                 "slot": slot,
                 "label": LABEL[slot],
                 "state": state,
                 "model": model,
-                "binding": "前缀匹配" if info.get("matched") else "待核对",
-                "route": "1214" if slot in ("omp", "go03") else "默认 / 1214",
+                "binding": binding,
+                "gateway": ("多用途" if gateway == "omp" else LABEL.get(gateway, "—")),
+                "route": route if gateway else "—",
+                "api_wallet_preview": wallet,
                 "reason": reason,
                 "protected": not reason,
                 **{
@@ -242,10 +302,12 @@ def table(data):
         )
         fields = [
             r["label"],
+            r.get("gateway", "—"),
             r["route"],
             r["binding"],
             window(r, "short"),
             window(r, "week"),
+            r.get("api_wallet_preview", "未知"),
         ]
         items.append(
             "<tr>"
@@ -253,7 +315,7 @@ def table(data):
             + f'<td><span data-end="{end}">{escape(reason)}</span></td></tr>'
         )
     return f"""<div style="overflow-x:auto;margin:12px 0 5px">
-<b>OpenDesign · {sum(r["slot"] in GO for r in rows)} Go + 1 Ultra</b>　<small style="display:inline">额度有效 {live}/{len(rows)} · 剩余比例与本机重置时间</small>
+<b>OpenDesign · {sum(r["slot"] in GO for r in rows)} Go + 1 Ultra</b>　<small style="display:inline">额度有效 {live}/{len(rows)} · 通过路由核验 {sum(r["protected"] for r in rows)}/{len(rows)} · 剩余比例与本机重置时间</small>
 <table style="border-collapse:collapse;width:100%;font-size:12px;text-align:left;white-space:nowrap;line-height:2">
-<thead style="color:#536c6d;background:#f6f8fa"><tr><th>套餐</th><th>网关路由</th><th>密钥核对</th><th>5 小时</th><th>7 天</th><th>推荐状态</th></tr></thead>
+<thead style="color:#536c6d;background:#f6f8fa"><tr><th>监控编号</th><th>网关密钥</th><th>网关路由</th><th>密钥核对</th><th>5 小时</th><th>7 天</th><th>API 钱包预查</th><th>推荐状态</th></tr></thead>
 <tbody>{"".join(items)}</tbody></table></div>"""
