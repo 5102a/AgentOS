@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import display
 import main
+import panel
 import policy
 import sources
 
@@ -60,6 +61,83 @@ class Advisor(unittest.TestCase):
 
     def pick(self, k="research", **opts):
         return policy.suggest(k, self.inv, self.q, self.now, **opts)["recommendation"]
+
+    def test_home_panel(self):
+        self.q["agy"]["short_reset"] = self.now + 20
+        main.write(self.root / "quota.json", self.q)
+        with (
+            patch.object(main, "inventory", return_value=self.inv),
+            patch.object(main, "collect", return_value=self.q),
+        ):
+            main.run(main.parser().parse_args(["quota", "--event"]), self.root)
+        page = self.desk / "额度面板.html"
+        html = page.read_text()
+        self.assertEqual(page.stat().st_mode & 0o077, 0)
+        for label in (
+            "调度推荐",
+            "OpenDesign",
+            "Codex",
+            "AGY",
+            "OpenRouter",
+            "demo / sample",
+            "仅推荐",
+            "读仓与分析",
+        ):
+            self.assertIn(label, html)
+        self.assertNotIn(self.task["next"], html)
+        self.assertNotIn(str(self.desk), html)
+        self.assertIn(f'data-limit="{self.now + 20}"', html)
+        script = html.split("<script>")[1].split("</script>")[0]
+        self.assertIn("sha256-" + panel.digest(script), html)
+        self.assertNotIn("unsafe-eval", html)
+
+    def test_pause_automatic_only(self):
+        def command(flag):
+            return main.run(main.parser().parse_args(["quota", flag]), self.root)
+
+        with (
+            patch.object(main, "inventory", return_value=self.inv),
+            patch.object(main, "collect", return_value=self.q) as collect,
+        ):
+            self.assertTrue(command("--pause")["paused"])
+            self.assertIn("自动刷新已暂停", (self.desk / "额度面板.html").read_text())
+            for flag in ("--event", "--tick"):
+                self.assertIsNone(command(flag))
+            collect.assert_not_called()
+            self.assertFalse(command("--resume")["paused"])
+            self.assertIsNotNone(command("--tick"))
+            self.assertEqual(collect.call_count, 2)
+
+    def test_early_refresh(self):
+        def source():
+            return {"codex": {"week": 80}}
+
+        probes = {("codex",): source}
+        with patch.object(main.time, "time", return_value=self.now + 90):
+            self.assertEqual(main.collect(self.q, probes), self.q)
+            self.assertEqual(
+                main.collect(self.q, probes, early=105)["codex"]["week"], 80
+            )
+        self.q["codex"].update(blocked=True)
+        with patch.object(main.time, "time", return_value=self.now + 121):
+            self.assertEqual(main.collect(self.q, probes)["codex"]["week"], 80)
+
+    def test_panel_untrusted_and_failure(self):
+        args = main.parser().parse_args(["quota"])
+        with (
+            patch.object(main, "inventory", side_effect=OSError),
+            patch.object(main, "collect", return_value=self.q),
+        ):
+            data = main.run(args, self.root)
+        self.assertIn("已暂停推荐", (self.desk / "额度面板.html").read_text())
+        task = main.task_row(self.task, self.inv, self.q, self.now)
+        task["task"] = "</script><svg/onload=alert(0)>"
+        task["blockers"] = ["<img src=x>"]
+        data["inventory_error"] = False
+        html = panel.panel(data, [task], [])
+        self.assertNotIn("<svg", html)
+        self.assertNotIn("<img", html)
+        self.assertIn("&lt;svg", html)
 
     def test_fit(self):
         self.assertEqual(self.pick(), "agy")

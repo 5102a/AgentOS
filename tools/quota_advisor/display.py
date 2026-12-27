@@ -79,7 +79,7 @@ def summary(data):
             )
         lines.append("AGY 第三方组未绑定。OpenRouter 仅用于专用判断。")
         if data.get("paused"):
-            lines.append("工作台事件刷新已暂停，手动查询仍可用")
+            lines.append("自动刷新已暂停，手动查询仍可用")
         if "active_count" in data:
             lines.append(f"工作台已更新 {data['active_count']} 条进行中任务建议")
     else:
@@ -161,14 +161,14 @@ const tick=()=>{
  }
  const tip=document.getElementById('notice');
  if(n>=Number(tip.dataset.limit)){
-  tip.textContent='推荐已过期，以下仅为历史快照。运行 agentos quota 后重新载入本页。';
+  tip.textContent='推荐已过期，以下仅为历史快照。请返回工作台首页查看最新建议。';
   for(const item of document.querySelectorAll('.pick'))item.style.color='#82654a'
  }
 };tick();setInterval(tick,5000);
 """
 
 
-def dashboard(data, plans, examples):
+def valid_until(data):
     q = data["quota"]
     # Invalidate the recommendations as soon as a contributing source expires.
     deadlines = [data["at"] + 120]
@@ -181,6 +181,11 @@ def dashboard(data, plans, examples):
             )
     if q.get("omp", {}).get("state") == "有效" and q["omp"].get("generated"):
         deadlines.append(q["omp"]["generated"] + 120)
+    return min(deadlines)
+
+
+def dashboard(data, plans, examples):
+    q = data["quota"]
     tip = (
         "客户端状态读取失败，已暂停推荐。"
         if data["inventory_error"]
@@ -193,13 +198,13 @@ def dashboard(data, plans, examples):
     elif q.get("omp", {}).get("auto_failed") or q.get("omp", {}).get("error"):
         tip += " OpenDesign 自动读取失败，请检查登录及网络。"
     if data.get("paused"):
-        tip += " 工作台事件刷新已暂停。"
+        tip += " 自动刷新已暂停。"
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
 <title>AgentOS · 额度与推荐</title><style>{STYLE}</style>
 <header><b>AgentOS　/　工作台</b><small>本地快照　{clock(data["at"])}　设备时间</small></header>
-<h1>额度与推荐</h1><small>新建、更新任务或刷新工作台后自动生成建议。已打开的页面需重新载入。</small>
-<div id="notice" data-limit="{min(deadlines)}">{tip}</div>
+<h1>额度与推荐</h1><small>工作台首页自动更新。此详情页展示打开时的快照。</small>
+<div id="notice" data-limit="{valid_until(data)}">{tip}</div>
 <div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2>{"".join(map(line, examples))}

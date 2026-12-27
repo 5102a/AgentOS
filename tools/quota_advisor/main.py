@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from display import dashboard, summary
 from opendesign_billing import vela
+from panel import panel
 from policy import CLIENTS, KINDS, classify, suggest
 from sources import TTL, agy, codex, manual, private, probe, router, stamp, status
 
@@ -78,7 +79,7 @@ def inventory(config, root):
     }
 
 
-def collect(old, sources, force=False):
+def collect(old, sources, force=False, *, early=0):
     updated = old.copy()
     now = int(time.time())
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -88,7 +89,10 @@ def collect(old, sources, force=False):
                 not force
                 and not ("omp" in keys and old.get("omp", {}).get("needs_login"))
                 and all(
-                    status(old.get(k), now) in ("有效", "服务限制")
+                    (
+                        status(old.get(k), now + early) in ("有效", "服务限制")
+                        and now + early < old[k]["at"] + old[k]["ttl"]
+                    )
                     or (
                         k in old
                         and old[k].get("error")
@@ -133,14 +137,16 @@ def parser():
         )
         a.add_argument("--json", action="store_true")
         if cmd == "quota":
+            refresh.add_argument("--event", action="store_true", help=argparse.SUPPRESS)
+            refresh.add_argument("--tick", action="store_true", help=argparse.SUPPRESS)
             refresh.add_argument(
                 "--watch", action="store_true", help="前台每两分钟检查，Ctrl+C 停止"
             )
             refresh.add_argument(
-                "--pause", action="store_true", help="暂停工作台事件触发，不影响执行"
+                "--pause", action="store_true", help="暂停工作台自动刷新，不影响执行"
             )
             refresh.add_argument(
-                "--resume", action="store_true", help="恢复工作台事件触发"
+                "--resume", action="store_true", help="恢复工作台自动刷新"
             )
             a.add_argument(
                 "--manual-od",
@@ -232,6 +238,8 @@ def calculate(args, root, conf):
     now = int(time.time())
     desk = Path(conf["desk"])
     if args.cmd == "quota":
+        if (args.tick or args.event) and (root / "paused").exists():
+            return None
         if args.pause:
             if args.manual_od:
                 raise ValueError()
@@ -276,7 +284,9 @@ def calculate(args, root, conf):
                 auto[("omp",)] = lambda: vela(od)
             else:
                 old["omp"] = {**old.get("omp", {}), "needs_login": True}
-        old = collect(old, auto, args.refresh)
+        old = collect(
+            old, auto, args.refresh, early=105 if getattr(args, "tick", False) else 0
+        )
         write(root / "quota.json", old)
     try:
         inv = inventory(conf, root)
@@ -332,6 +342,7 @@ def calculate(args, root, conf):
             root / "recommendations.json",
             {"at": now, "mode": "observe", "plans": plans},
         )
+        write(desk / "额度面板.html", panel(data, plans, examples))
         write(desk / "额度与推荐.html", dashboard(data, plans, examples))
         # Bounded, anonymous observations for auditing future tuning. No task content or paths.
         try:
@@ -384,6 +395,8 @@ def main():
         p.error("请指定 项目 任务 或 --type")
     while True:
         data = run(args, HERE)
+        if data is None or getattr(args, "tick", False):
+            return
         print(
             json.dumps(data, ensure_ascii=False, allow_nan=False)
             if args.json
