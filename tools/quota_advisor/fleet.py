@@ -73,6 +73,17 @@ def register(root, old, auto):
         reason = None
         if not w or not (directory / "profile/config.json").is_file():
             reason = "待授权"
+            if slot in GO:
+                try:
+                    stage = private(root / (slot + ".status"), 128).decode().strip()
+                except (OSError, ValueError):
+                    stage = ""
+                reason = {
+                    "free_confirmed": "上次核验为 Free",
+                    "review_account": "已登录，待复核账号",
+                    "review_snapshot": "已登录，待复核账单",
+                    "expired_or_failed": "待重新授权",
+                }.get(stage, reason)
         elif counts[w] != 1:
             reason = "重复空间"
         elif target.get("model") != scoped_model(slot):

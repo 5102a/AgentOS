@@ -173,6 +173,15 @@ class Fleet(unittest.TestCase):
             with self.assertRaises(enroll_go.Stop):
                 enroll_go.verify(self.root, stage, "new", "go02")
 
+    def test_free_workspace_not_counted(self):
+        (self.root / "go02/target.json").unlink()
+        main.write(self.root / "go02.status", "free_confirmed")
+        rows, routes = self.views()
+        self.assertEqual(rows[0]["state"], "上次核验为 Free")
+        self.assertNotIn("go02", self.q)
+        self.assertNotIn("go02", routes)
+        self.assertNotIn("week", rows[0])
+
     def test_render_and_pin(self):
         main.write(self.base / "settings.json", {"desk": str(self.base)})
         main.write(self.base / "quota.json", self.q)
