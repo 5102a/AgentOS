@@ -15,6 +15,24 @@ def name(a):
 
 
 def readings(k, x):
+    if k == "omp" and x.get("source") == "vela":
+        val = f"7 天余 {x['week']:.2f}%" if "week" in x else "编程窗口未知"
+        if "short" in x:
+            val += f" · 5h 余 {x['short']:.2f}%"
+        more = "Vela · 周重置 " + clock(x.get("reset"))
+        label = {
+            "coding_plan": "编程额度",
+            "gateway": "网关决定",
+            "wallet": "钱包",
+        }.get(x.get("funding"), "未知")
+        more += " · 预查 " + label
+        if "display_balance" in x:
+            more += f" · 返回余额 ${x['display_balance']:.4f}"
+        if x.get("needs_login"):
+            more += " · 请重新登录"
+        if x.get("check") == "insufficient" or x.get("task_check") == "insufficient":
+            more += " · 额度不足"
+        return val, more
     if not x or "at" not in x:
         return "暂无数据", "检查登录与连接"
     if k == "router":
@@ -29,6 +47,10 @@ def readings(k, x):
         val += f" · 5h 余 {x['short']:.2f}%"
         more += " · 短窗 " + clock(x.get("short_reset"))
     if k == "omp":
+        if x.get("needs_login"):
+            more += " · Vela 待登录"
+        elif x.get("auto_failed"):
+            more += " · 自动查询失败"
         val += f" · 赠送 ${x['gift']:.2f}"
         more += " · 月余量 " + (
             f"${x['monthly']:g}" if x.get("monthly") is not None else "待核实"
@@ -85,6 +107,8 @@ def card(key, x):
         [x.get("at", 0) + x.get("ttl", 0)]
         + [x[k] for k in ("reset", "short_reset", "until") if x.get(k)]
     )
+    if x.get("generated"):
+        end = min(end, x["generated"] + 120)
     meter = (
         f'<meter min="0" max="100" value="{x["week"]}"></meter>' if "week" in x else ""
     )
@@ -155,11 +179,19 @@ def dashboard(data, plans, examples):
             deadlines.extend(
                 row[v] for v in ("reset", "short_reset", "until") if row.get(v)
             )
+    if q.get("omp", {}).get("state") == "有效" and q["omp"].get("generated"):
+        deadlines.append(q["omp"]["generated"] + 120)
     tip = (
         "客户端状态读取失败，已暂停推荐。"
         if data["inventory_error"]
         else "仅观察 · 不修改负责人、模型与权限。任务分别估算，未预留额度。"
     )
+    if q.get("omp", {}).get("needs_login"):
+        tip += (
+            " OpenDesign 等待登录，请运行工作台目录下的「OpenDesign额度登录.command」。"
+        )
+    elif q.get("omp", {}).get("auto_failed") or q.get("omp", {}).get("error"):
+        tip += " OpenDesign 自动读取失败，请检查登录及网络。"
     if data.get("paused"):
         tip += " 工作台事件刷新已暂停。"
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -174,5 +206,5 @@ def dashboard(data, plans, examples):
 <footer><b>如何复查</b><p>刷新额度 <code>agentos quota --refresh</code>　按任务查询 <code>agentos recommend 项目 任务</code></p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗是演示估计，尚未以真实结果校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
-<small>AGY 第三方组当前未绑定。OpenDesign 采用人工快照，需核实月余量、扣费归属及钱包保护。OpenRouter 仅供专用判断。</small></footer>
+<small>AGY 第三方组当前未绑定。OpenDesign 优先读取 Vela 实时预查，手动读数另行标明。预查不锁定额度，不能保证后续不扣钱包。OpenRouter 仅供专用判断。</small></footer>
 <script>{SCRIPT}</script></html>"""

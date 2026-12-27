@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from display import dashboard, summary
+from opendesign_billing import vela
 from policy import CLIENTS, KINDS, classify, suggest
 from sources import TTL, agy, codex, manual, private, probe, router, stamp, status
 
@@ -80,15 +81,21 @@ def inventory(config, root):
 def collect(old, sources, force=False):
     updated = old.copy()
     now = int(time.time())
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = {}
         for keys, loader in sources.items():
-            if not force and all(
-                status(old.get(k), now) in ("有效", "服务限制")
-                or (
-                    k in old and old[k].get("error") and 0 <= now - old[k]["error"] < 30
+            if (
+                not force
+                and not ("omp" in keys and old.get("omp", {}).get("needs_login"))
+                and all(
+                    status(old.get(k), now) in ("有效", "服务限制")
+                    or (
+                        k in old
+                        and old[k].get("error")
+                        and 0 <= now - old[k]["error"] < 30
+                    )
+                    for k in keys
                 )
-                for k in keys
             ):
                 continue
             jobs[keys] = pool.submit(loader)
@@ -102,6 +109,11 @@ def collect(old, sources, force=False):
                     updated[k] = {**values[k], "at": now, "ttl": TTL}
                 else:
                     updated[k] = {**old.get(k, {}), "error": now}
+                    if k == "omp":
+                        updated[k].pop("needs_login", None)
+                        if updated[k].get("manual"):
+                            updated[k].pop("error", None)
+                            updated[k]["auto_failed"] = True
     return updated
 
 
@@ -256,6 +268,14 @@ def calculate(args, root, conf):
             ),
             ("router",): lambda: router(Path(conf["router_key"])),
         }
+        od = root / "opendesign"
+        if (od / "target.json").is_file() and not (
+            args.cmd == "quota" and args.manual_od
+        ):
+            if (od / "profile/config.json").is_file():
+                auto[("omp",)] = lambda: vela(od)
+            else:
+                old["omp"] = {**old.get("omp", {}), "needs_login": True}
         old = collect(old, auto, args.refresh)
         write(root / "quota.json", old)
     try:
@@ -275,7 +295,19 @@ def calculate(args, root, conf):
         result["sources"] = {
             key: {
                 fld: v.get(fld)
-                for fld in ("at", "state", "week", "short", "reset", "short_reset")
+                for fld in (
+                    "at",
+                    "state",
+                    "week",
+                    "short",
+                    "reset",
+                    "short_reset",
+                    "source",
+                    "funding",
+                    "check",
+                    "task_check",
+                    "covered",
+                )
             }
             for key, v in q.items()
             if key in CLIENTS

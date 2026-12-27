@@ -35,11 +35,18 @@ def stamp(s):
 def status(item, now):
     if not item:
         return "缺少读数"
+    if item.get("needs_login") and not item.get("manual"):
+        return "需登录 Vela"
     if item.get("error"):
         return "读取失败 · 旧值停用"
+    if item.get("unavailable"):
+        return "未返回周窗口"
     if item.get("blocked"):
         return "服务限制"
-    if not 0 <= now - item["at"] < item["ttl"]:
+    if (
+        not 0 <= now - item["at"] < item["ttl"]
+        or now - item.get("generated", now) >= TTL
+    ):
         return "已过期"
     if any(
         item.get(key) is not None and item[key] <= now
@@ -65,7 +72,7 @@ def private(path, limit=1048576):
         return f.read(limit + 1)
 
 
-def probe(argv, cwd, rpc=False, seconds=22):
+def probe(argv, cwd, rpc=False, seconds=22, *, amr_home=None):
     # Children receive no task text, project cwd, inherited API keys or caller stdio.
     env = {
         k: os.environ[k]
@@ -73,6 +80,8 @@ def probe(argv, cwd, rpc=False, seconds=22):
         if k in os.environ
     }
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if amr_home is not None:
+        env.update(AMR_HOME=str(amr_home), VELA_PROFILE="prod")
     end = time.monotonic() + seconds
     with sp.Popen(
         argv,

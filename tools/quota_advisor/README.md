@@ -25,3 +25,13 @@ Cache and output files are atomic. The observation log keeps up to 1000 aggregat
 ## Test
 
 Run `python3 -IB tools/quota_advisor/test_advisor.py` in the worktree. Tests use temporary synthetic workspaces, offline probe doubles and an isolated client RPC fixture. For local bridge acceptance also compare native passthrough arguments before and after, check start/update/done with a disposable workbench and simulate worker startup failure. Do not send real prompts or use production credentials in tests.
+
+## Optional OpenDesign provider
+
+Install the Vela CLI version pinned by the upstream [OpenDesign development tools](https://github.com/nexu-io/open-design/blob/main/tools/dev/package.json) as opendesign/vela under the private operator extension directory. The private directory, profile subdirectory and executable must all be owned by the operator with no group or other access. Use the CLI's prod profile and set AMR_HOME to that profile subdirectory for device login. The operator must authorize the login locally. Do not collect the login URL or device code in telemetry. The advisor never reads credential contents, signs in, changes subscription settings or starts an agent run.
+
+The owner-only opendesign/target.json contains the verified workspace identifier in workspace and the exact public model identifier in model. The latter must correspond to the current gateway binding. Never commit the file. The client calls the [official billing preview](https://github.com/nexu-io/open-design/blob/main/apps/daemon/src/integrations/vela-billing.ts) using funding-check, or preflight on CLI failure. A negative structured response is final. Probes carry neither task text nor an external model prompt. The results are scoped and the two-minute cache respects window boundaries. An unconfirmed funding source, model mismatch, stale response, malformed credits, exhausted window or missing reset time cannot produce a positive OpenDesign recommendation.
+
+A preview is not a reservation. If the local gateway workspace and wallet controls have not been verified, the recommendation is explicitly conditional. Never infer that every key in a load-balanced gateway belongs to the signed-in workspace. Do not equate an undifferentiated balanceUsd with gift credits or the API wallet. The last manual snapshot is labeled as such until a valid automatic response replaces it. Failed reads after that invalidate automatic advice.
+
+Run both offline suites with `python3 -IB -m unittest discover -s tools/quota_advisor`.
