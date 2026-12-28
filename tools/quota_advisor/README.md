@@ -225,3 +225,34 @@ gap above one hour. Freeze predictions only near the start of new tasks.
 Expose both absolute error and underestimation counts separately for verified
 and observational samples. Missing outcomes and stale data cannot authorize a
 promotion. Review the results manually, even after two complete windows.
+
+## Gemini two-window budget comparison
+
+Install gemini_capture.py and gemini_meter.py with the private advisor. Use
+the existing PostInvocation receiver and an isolated Python statusLine
+command for the CLI, with stack_with_default enabled. The command takes only
+metadata on stdin and produces no UI or client actions. Preserve any existing
+custom status line. Recognize the installed model IDs and their UI labels.
+Bind only fresh, active agy task entries. Ambiguous events go to one shared
+log. Keep child counts separate from their possible parent totals and split
+counter series at pauses or disputed ownership. Do not assume a nonzero
+opening snapshot belongs to the task. Missing CLI counters are expected on
+clients without the status callback, including some headless workflows.
+
+Keep the original recommendation and the decision payload independent of
+gemini-shadow.json. A forecast stores both budgets for the six allowed
+model/effort combinations, before the result is known. Separate the 5-hour
+and weekly targets, verified observations and unverified window movements.
+Use recent accepted outcomes in matching groups. Three usable observations
+per window are required for an estimate. With three paired usage readings,
+learn each window's conversion independently. Unpriced parallel work may
+inform a workload median but cannot establish a conversion. Never apportion
+the complete shared quota delta by default. Do not add the two percentages.
+Report mean absolute errors and underestimates for prospective comparisons.
+A warm-up fragment does not count toward the two complete weekly windows.
+Stop freezing new forecasts after the second complete week. Retain passive
+monitoring and require an operator decision before any promotion.
+
+The existing compact panel, detailed sections and CLI feedback carry the
+additional diagnostics. Keep all local evidence, settings and snapshots
+outside the repository. Run the synthetic tests without user data or clients.

@@ -499,6 +499,23 @@ def text(r):
         lines.append(
             f"已观测 {r['tokens_observed']:,} tokens · 有计量 {r['metered_attempts']}/{r['attempts']} · 与订阅窗口分开"
         )
+    if r.get("gemini_cost"):
+        from display import gemini_label, gemini_values
+
+        g = r["gemini_cost"]
+        for k, v in g.get("levels", {}).items():
+            lines.append(
+                f"{gemini_label(k)} · {v.get('calls', 0)} 次调用 · "
+                + (f"{v['tokens']:,} tokens" if "tokens" in v else "用量未知")
+            )
+        if g.get("flags"):
+            lines.append("分项不完整 · " + "、".join(g["flags"]))
+        if g.get("prediction"):
+            lines.append("事前预算 / 对照（百分点） " + gemini_values(g["prediction"]))
+        for n, v in g.get("estimates", {}).items():
+            lines.append(
+                f"{'周' if n == 'week' else '5 小时'}估算 {v:g} 个百分点，仅对照"
+            )
     if r.get("codex_cost"):
         info = r["codex_cost"]
         for effort, v in info["levels"].items():

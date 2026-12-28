@@ -98,6 +98,8 @@ def marker(root, project, task, client, check, active, now):
     uid = task_key(project, task)
     entry = {"at": now, "event": "task", "active": active}
     thread = os.environ.get("CODEX_THREAD_ID")
+    if active and client == "agy" and os.environ.get("AGY_CONVERSATION_ID"):
+        entry["thread"] = digest(os.environ["AGY_CONVERSATION_ID"])
     if active and client == "codex" and thread:
         entry["thread"] = digest(thread)
     if check in CHECKS:
@@ -189,15 +191,10 @@ def normalize(client, data, catalog):
             return None
         model = data.get("modelName", "")
         session = data.get("conversationId")
-        dirs = data.get("workspacePaths", [])
-        effort = data.get("effort")
-        for level in (*LEVELS, "low", "none"):
-            if model.endswith("-" + level):
-                effort = level
-                model = model.removesuffix("-" + level)
-                break
-        if model == "gemini-4-helium":
-            model = "gemini-helium"
+        from gemini_capture import level
+
+        dirs = [*(data.get("workspacePaths") or []), data.get("cwd")]
+        model, effort = level(model, data.get("effort"))
         tokens = count(data.get("usage"))
     elif client == "codex":
         if data.get("hook_event_name") != "PostModelRequest":
@@ -243,6 +240,10 @@ def normalize(client, data, catalog):
     attempt = data.get("request_id") or data.get("messageId")
     if attempt:
         item["attempt"] = digest(str(session) + "/" + str(attempt))
+    if client == "agy":
+        from gemini_capture import extend
+
+        extend(item, data)
     return dirs, item
 
 
@@ -256,6 +257,11 @@ def receive(root, client, data, now):
     if not parsed:
         return
     dirs, item = parsed
+    if client == "agy":
+        from gemini_capture import save
+
+        save(root, index, dirs, item, now)
+        return
     keys = set()
     for d in dirs:
         if not isinstance(d, str) or not os.path.isabs(d):
@@ -522,6 +528,12 @@ def enrich(root, items, profile, now, home=HOME):
         }
         if r["state"] == "active":
             tree = t.get("tree")
+            if r["actor"] == "agy":
+                threads.update(
+                    e["thread"]
+                    for e in rows
+                    if e.get("thread") and e["event"] in ("call", "agy_total")
+                )
             index[uid] = {
                 "actor": r["actor"],
                 "threads": sorted(threads),

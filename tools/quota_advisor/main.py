@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cost_meter
+import gemini_meter
 import hybrid
 import outcomes
 import receipts
@@ -360,6 +361,12 @@ def feedback(args, root, desk, q, now):
             result["codex_cost"] = detail.get(cost_meter.key(r))
         except Exception:  # noqa: BLE001 - evidence collection must not block feedback
             result["cost_error"] = True
+        if r.get("actor") == "agy":
+            try:
+                _, details, _ = gemini_meter.compare(gemini_meter.read(root), rows)
+                result["gemini_cost"] = details.get(cost_meter.key(r))
+            except Exception:  # noqa: BLE001 - observer is optional
+                result["gemini_error"] = True
         return result
     except (ValueError, KeyError, TypeError, OSError) as exc:
         safe = str(exc)
@@ -499,6 +506,19 @@ def calculate(args, root, conf):
         except Exception:  # noqa: BLE001 - isolate the shadow observer
             meter = {"error": True}
 
+    agy_learning, agy_meter = None, {}
+    if profile and not results.get("error"):
+        try:
+            agy_learning, _, agy_meter = gemini_meter.refresh(
+                root,
+                rows,
+                q,
+                now,
+                write if args.cmd == "quota" and not args.cached else None,
+            )
+        except Exception:  # noqa: BLE001 - isolate both observers and route scoring
+            agy_meter = {"error": True}
+
     def parallel(task, cli=None, kind=None):
         row = (
             task_row(task, inv, q, now, cli) if not kind else suggest(kind, inv, q, now)
@@ -559,6 +579,13 @@ def calculate(args, root, conf):
             row["budget_comparison"] = cost_meter.preview(learning, row["hybrid"])
         except Exception:  # noqa: BLE001 - never replace a valid recommendation
             row["budget_comparison"] = []
+        if agy_learning:
+            try:
+                row["gemini_comparison"] = gemini_meter.preview(
+                    agy_learning, row["hybrid"]
+                )
+            except Exception:  # noqa: BLE001 - preserve ranking
+                row["gemini_comparison"] = {}
         return row
 
     if args.cmd == "recommend":
@@ -630,6 +657,7 @@ def calculate(args, root, conf):
                 result["comparison_log_error"] = True
         result["outcomes"] = results
         result["codex_meter"] = meter
+        result["gemini_meter"] = agy_meter
         result["at"] = now
         result["opendesign_policy"] = guard
         result["opendesign_accounts"] = accounts
@@ -660,6 +688,7 @@ def calculate(args, root, conf):
         "at": now,
         "quota": q,
         "codex_meter": meter,
+        "gemini_meter": agy_meter,
         "outcomes": results,
         "attention": outcomes.attention(rows, desk)
         if profile and not results.get("error")
@@ -696,6 +725,7 @@ def calculate(args, root, conf):
                 "plans": plans,
                 "examples": examples,
                 "codex_meter": meter,
+                "gemini_meter": agy_meter,
                 "history": data.get("history", {}),
                 "outcomes": results,
                 "opendesign_policy": guard,

@@ -125,6 +125,8 @@ def summary(data):
                 lines.append(f"  等待 · 偏好 {h['wait']:.1f}%　相对偏好不代表成功率")
     if data.get("codex_meter"):
         lines.append(meter_text(data))
+    if data.get("gemini_meter"):
+        lines.append(gemini_text(data))
     if data.get("outcomes"):
         lines.append(outcomes_text(data["outcomes"]))
     return "\n".join(lines)
@@ -250,7 +252,7 @@ def dashboard(data, plans, examples):
 <p>{escape(history_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2><small>原推荐与混合方案并行展示。偏好仅在同一次决策内比较，非成功率。自动刷新不发起模型评分。</small>{"".join(map(line, examples))}
-{meter_table(data)}{attention_table(data)}{outcome_table(data)}
+{meter_table(data)}{gemini_table(data)}{attention_table(data)}{outcome_table(data)}
 <footer><b>如何复查</b><p>任务实绩 <code>agentos feedback 项目 任务</code> · 按实际执行模型填写验收结果，未知用量不归因。</p><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗为预算估计，达到同类实耗样本门槛后校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
@@ -313,6 +315,11 @@ def comparison(row, compact=False):
     comparison_rows = row.get("budget_comparison", [])
     if comparison_rows:
         text += "　" + budget_text(comparison_rows, compact)
+    if row.get("gemini_comparison"):
+        text += "　Gemini 原预算 / 对照（百分点） " + " · ".join(
+            gemini_label(k) + " " + gemini_values(v)
+            for k, v in row["gemini_comparison"].items()
+        )
     return text
 
 
@@ -471,4 +478,72 @@ def meter_table(data):
         + "".join(sections)
         + f"""<small>分项含历史记录 · 下一次周重置 {clock(m["window"].get("reset"))} · 校准依据 {basis}（{m["calibration_n"]} 项） · 已记录事前预算 {m["frozen"]} 项</small>
     <small>{error_text("独立核实", m["confirmed"])}　{error_text("窗口观察", m["observational"])} · 估计不等于账单，期满不会自动切换。</small>"""
+    )
+
+
+def gemini_label(k):
+    return (
+        k.replace("gemini-4-neon/", "Neon ")
+        .replace("gemini-helium/", "Helium ")
+        .replace("unknown", "未分档")
+        .replace("xhigh", "XHigh")
+    )
+
+
+def gemini_values(v):
+    def fmt(x):
+        new = x["shadow_pp"]
+        return f"{x['baseline_pp']:g} / " + (
+            f"{new:g}" if new is not None else "待采样"
+        )
+
+    return "周 " + fmt(v["week"]) + "，5h " + fmt(v["short"])
+
+
+def gemini_text(data):
+    m = data.get("gemini_meter")
+    if not m:
+        return ""
+    if m.get("error"):
+        return "Gemini 计量暂不可用 · 原推荐继续"
+    phase = (
+        "待复核"
+        if m["completed"] >= 2
+        else ("观察中" if m["week"].get("full") else "预热")
+    )
+    return f"Gemini 双窗口对照 · {phase} {m['completed']}/2 周 · {m['tasks']} 项任务 · {m['partial']} 项分项不完整 · 仅观察"
+
+
+def gemini_table(data):
+    m = data.get("gemini_meter")
+    if not m:
+        return ""
+    heading = f"<h2>Gemini 分档计量</h2><small>{escape(gemini_text(data))}</small>"
+    if m.get("error"):
+        return heading
+    rows = []
+
+    def val(v, k):
+        return f"{v[k]:,}" if k in v else "—"
+
+    for k, v in m["levels"].items():
+        rows.append(f"""<section><div>{escape(gemini_label(k))}<small>{v.get("calls", 0)} 次调用</small></div>
+        <div>累计 token {val(v, "tokens")}<small>输入 {val(v, "input")} · 输出 {val(v, "output")}</small></div>
+        <div>已核实周用量 {val(v, "week_verified_pp")}<small>已核实 5h 用量 {val(v, "short_verified_pp")} · 单位为百分点</small></div></section>""")
+
+    def delta(r):
+        if not r["n"]:
+            return "待采样"
+        return f"{r['n']} 项 · 误差 {r['baseline_mae']:g} / {r['shadow_mae']:g} · 低估 {r['baseline_under']} / {r['shadow_under']} 次"
+
+    for name, label in (("week", "周额度"), ("short", "5 小时额度")):
+        d = m["errors"][name]
+        rows.append(f"""<section><div>{label}<small>{clock(m[name].get("reset"))} 重置</small></div>
+        <div>独立核实<small>{delta(d["verified"])}</small></div><div>窗口观察<small>{delta(d["window"])}</small></div></section>""")
+    shared = sum(x.get("calls", 0) for x in m["shared"].get("levels", {}).values())
+    return (
+        heading
+        + f"""<small>两款模型共享额度 · 已锁定 {m["frozen"]} 项事前预算 · {shared} 次调用未分摊 · 缺失用量显示为 —</small>"""
+        + "".join(rows)
+        + "<small>误差为平均绝对误差（原预算 / 对照，百分点）。窗口变化不能证明单项扣费。两周后只复核，不自动替换。</small>"
     )
