@@ -72,8 +72,19 @@ def coordinated(text):
 def classify(text):
     # Guardrails scan the entire instruction, even when the verb comes first.
     text = text.strip()
+    # A narrow linguistic exception for combining review conclusions. Keep
+    # scanning the entire instruction for code merges and other side effects.
+    guard_text = re.sub(
+        r"合并(?:评审|审查|复核|验收)?结论(?=$|[，。；、,.;！!？?\n])", "汇总结论", text
+    )
+    if guard_text != text and re.search(
+        r"\bgit\b|\bPR\b|分支|主干|提交到|仓库操作|代码合并|结论[.][A-Za-z]",
+        text,
+        re.IGNORECASE,
+    ):
+        guard_text = text
     for name, pat in RULES[:4]:
-        if re.search(pat, text, re.IGNORECASE):
+        if re.search(pat, guard_text, re.IGNORECASE):
             return name
     lead = re.split(
         r"[。！？\n]|\.\s",

@@ -3,6 +3,7 @@
 from datetime import datetime
 from html import escape
 
+import jury
 import ultra_gift
 from fleet import LABEL, table, window
 from outcomes import describe as outcomes_text
@@ -93,6 +94,9 @@ def summary(data):
         lines.append(
             f"{data['label']} · {MODES[x['mode']]} · {STRATEGIES[x['strategy']]} · {x['reason']}"
         )
+        if x.get("panel"):
+            lines.extend(jury.describe(x))
+            return "\n".join(lines)
         for index, p in enumerate(x["selected"], 1):
             lines.append(f"{index}. " + option_text(p))
             for pool, windows in {

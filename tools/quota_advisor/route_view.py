@@ -181,6 +181,9 @@ def entry(row):
         channel += f" · 路由耗时 {row['duration_ms']} ms"
     if row.get("count"):
         channel += f" · 请求 {row['count']} · 缺口 {row.get('shortfall', 0)}"
+    if row.get("panel"):
+        counts = row["panel"]
+        channel += f" · 初评 {counts['initial_count']}/{counts['initial_target']} 家 · 另留终评缺 {counts['final_shortfall']} · 规划并发 {counts['planned_parallel']} · 已核验可执行 {counts['verified_parallel']}"
     if row.get("baseline"):
         channel += " · 原推荐 " + row["baseline"]
     if row.get("alternate"):

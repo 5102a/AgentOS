@@ -464,3 +464,43 @@ model on missing roles, unknown projects, sensitive operations or stale
 inputs. The response never grants execution. No caller should dispatch a
 model from the output. This planning view is isolated from legacy
 recommendations, dispatch, workspace grants and client authentication.
+
+## Vendor-independent review and design
+
+Use `agentos route PROJECT --stdin --type review --author codex --select panel -n 5 --evidence method --json`.
+For design use `--type architecture` without an invented author. Omit -n for
+up to five initial vendors. `--reserve-final` adds one independent vendor
+outside that cap. It preserves at least one initial seat. A missing final
+reviewer stays vacant. Extra recusals use repeatable --exclude-vendor.
+Independent strategy also requires disjoint pools. --max-parallel limits
+each planned wave. All modes remain advisory. This mode rejects --decide.
+The native channel must pass existing screening and capacity checks.
+Vela previews, gifts and unbound third-party credits have no seats.
+
+Read selection.selected[0].parts only when present. Each entry has a seat,
+stage, source, vendor, pool and effort. Initial reviewers work from the
+same anonymized inputs. Seal all reports before anonymized cross-checks.
+The cross-review ring rechecks evidence without voting again. Recheck
+authorization, capacity and quota before each stage. A final reviewer must
+qualify separately on reasoning and the task domain, with a 60-point mean,
+a primary pool above tight capacity and High or stronger. This cutoff is a
+planning prior. Selection.panel carries gaps, exclusions, standby variants,
+wave limits and execution blockers. Planned concurrency is an upper bound.
+Confirmed execution capacity is zero under advice-only operation. Real
+concurrency is unknown until independently observed.
+
+Method assesses implementation and methodology. Images requires a trusted
+exact-model capability record. Mixed requires image evidence for picture
+judgments and permits method-only roles. Store reviewed evidence locally in
+owner-only panel-evidence.json, version 1. The images map uses canonical
+IDs and entries with client, verified=true, effort (exact level or model for
+model-level evidence) and until (review deadline, Unix seconds). No receipt
+can enable a model or grant execution. Missing evidence blocks visual seats.
+
+The project_state field distinguishes a registered task from a runtime
+workspace, its client allowlist, role mapping, filesystem read access and
+native role grants. A registered client alone is insufficient. The native
+runtime launch command has separate checks from the factory role mapping.
+Never call register to fill missing routing metadata automatically. A
+reviewed image record may specify also_verified for additional independently
+attested levels on the same client and model. This never changes enrollment.

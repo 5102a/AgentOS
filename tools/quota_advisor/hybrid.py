@@ -459,6 +459,15 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     if lock.get("conflict") or screen.get("exact", {}).get("conflict"):
         return None
     task = task_features(screen, text, focus)
+    if screen.get("assessment"):
+        if "swarm" not in task["tags"]:
+            task["tags"].append("swarm")
+        if screen["assessment"] == "method":
+            task["axes"] = [k for k in task["axes"] if k != "visual"]
+        elif "visual" not in task["axes"]:
+            task["axes"].append("visual")
+        if screen["assessment"] != "images":
+            task["axes"] = list(dict.fromkeys([*DEFAULTS[task["kind"]], *task["axes"]]))
     if lock:
         task["exact"] = lock
     if screen.get("vela_only"):

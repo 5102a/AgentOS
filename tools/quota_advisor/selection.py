@@ -4,6 +4,7 @@ import itertools
 import time
 
 import hybrid
+import jury
 import proposals
 
 STRATEGIES = {
@@ -12,7 +13,13 @@ STRATEGIES = {
     "conserve": "保留额度",
     "independent": "独立额度池",
 }
-MODES = {"one": "单模型", "top": "候选列表", "team": "协作组合", "auto": "单独或协作"}
+MODES = {
+    "panel": "多厂商独立评审",
+    "one": "单模型",
+    "top": "候选列表",
+    "team": "协作组合",
+    "auto": "单独或协作",
+}
 ROLES = {
     "build": [
         "方案与接口",
@@ -63,11 +70,14 @@ ROLES = {
 
 
 def arguments(parser):
+    jury.arguments(parser)
     parser.add_argument("--scenario", help="通用任务描述，只在本地提取特征")
     parser.add_argument(
         "--select", choices=MODES, help="单选、多个独立候选、协作组合或自动判断"
     )
-    parser.add_argument("--count", "-n", type=int, help="top 的模型数或 team 的成员数")
+    parser.add_argument(
+        "--count", "-n", type=int, help="top 模型数、team 成员数或 panel 初评厂商上限"
+    )
     parser.add_argument(
         "--strategy",
         choices=STRATEGIES,
@@ -76,6 +86,15 @@ def arguments(parser):
 
 
 def spec(args):
+    if args.select == "panel":
+        return jury.spec(args)
+    if (
+        args.reserve_final
+        or args.evidence
+        or args.max_parallel is not None
+        or args.exclude_vendor
+    ):
+        raise ValueError("评审席位参数仅适用于 --select panel")
     if all(x is None for x in (args.select, args.count, args.strategy, args.scenario)):
         if (
             args.require == "vela"
@@ -313,6 +332,10 @@ def choose(ranked, request, scores):
 def recommend(
     screen, inv, q, now, profile, cache, root, *, text, focus, request, online
 ):
+    if request["mode"] == "panel":
+        if online:
+            raise ValueError("多厂商评审只在本地选型")
+        return jury.recommend(screen, inv, q, now, profile, root, text, focus, request)
     report = {
         **request,
         "selected": [],

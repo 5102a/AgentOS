@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE))
 import cost_meter
 import gemini_meter
 import hybrid
+import jury
 import outcomes
 import policy
 import project_route
@@ -255,6 +256,13 @@ def task_row(task, inv, q, now, args=None, *, screening=False):
     ):
         kind = "build"
     if args:
+        if (
+            args.select == "panel"
+            and not args.type
+            and auto == "unknown"
+            and jury.infer(task.get("next", "")) != "unknown"
+        ):
+            kind = jury.infer(task.get("next", ""))
         kind = args.type or kind
         opts = {
             "size": args.size or project_route.classify_size(task.get("next", "")),
@@ -575,6 +583,7 @@ def calculate(args, root, conf):
     if (
         not getattr(args, "local_only", False)
         and getattr(args, "type", None) != "local"
+        and getattr(args, "select", None) != "panel"
         and getattr(args, "require", None) in (None, "vela")
     ):
         early = (
@@ -676,7 +685,7 @@ def calculate(args, root, conf):
             "reason": "输入、权限或评分校验失败",
         }
         try:
-            if not profile:
+            if not profile and request["mode"] != "panel":
                 raise ValueError()
             chosen = selection.recommend(
                 advisory,
@@ -724,6 +733,10 @@ def calculate(args, root, conf):
                     write(root / "route-cache.json", dict(list(cache.items())[-40:]))
         except Exception:  # noqa: BLE001 - no upstream output
             chosen = failure
+        if request["mode"] == "panel":
+            if "panel" not in chosen:
+                chosen = jury.empty(request, chosen["reason"])
+            jury.finalize(chosen, screen, args.project, inv, task)
         # Shadow meters consume the same candidate set; they cannot replace the pick.
         preview = {
             "plans": chosen.get("candidates", []),
@@ -874,6 +887,10 @@ def main():
             or args.decide
             or args.refresh
             or args.stdin
+            or args.reserve_final
+            or args.evidence
+            or args.max_parallel is not None
+            or args.exclude_vendor
             or args.count is not None
         ):
             p.error("历史查询只读，不能与新任务、刷新或评分混用")

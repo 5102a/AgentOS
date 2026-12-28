@@ -26,6 +26,11 @@ ORIGINS = {
 MODES = {"classic": "原混合推荐", "trial": "专项对照", **selection.MODES}
 STATUS = {"ok": "已推荐", "partial": "部分满足", "wait": "等待", "comparison": "仅对照"}
 PART_FIELDS = [
+    "vendor",
+    "stage",
+    "images",
+    "source",
+    "seat",
     "account",
     "funding",
     "confirmation_required",
@@ -178,6 +183,7 @@ def record(result, task, args, q, at, elapsed, origin):
                 "solo_after_loss",
                 "wait",
                 "generation_note",
+                "panel",
             ),
         ),
     }
