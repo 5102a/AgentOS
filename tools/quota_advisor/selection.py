@@ -265,6 +265,8 @@ def recommend(
     if not initial:
         return stop(" · ".join(screen["blockers"]) or "指定条件冲突或没有合格入口")
     state, deadline = initial
+    report["features"] = {k: state["task"][k] for k in ("tags", "axes")}
+    report["blocked"] = state["blocked"]
     report["until"] = deadline
     state["options"] = rank(options(state, request), request, {})[:12]
     plans = state["options"]

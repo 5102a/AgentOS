@@ -19,8 +19,10 @@ import hybrid
 import outcomes
 import policy
 import receipts
+import route_log
+import route_view
 import selection
-from display import dashboard, summary
+from display import STYLE, dashboard, summary
 from fleet import overview, register
 from opendesign_billing import review, vela
 from panel import panel
@@ -176,6 +178,7 @@ def parser():
                 "--gift-until", type=stamp, help="赠送额度到期时间，需含时区"
             )
         else:
+            route_log.arguments(a)
             selection.arguments(a)
             a.add_argument("project", nargs="?", type=identifier)
             a.add_argument("task", nargs="?", type=identifier)
@@ -376,6 +379,12 @@ def feedback(args, root, desk, q, now):
             outcomes.update(r, args, load(root / "routing.json"))
             write(db, rows[-500:])
         result = outcomes.report(r)
+        if changes:
+            try:
+                if (root / route_log.FILE).is_file():
+                    publish_history(root, desk)
+            except Exception:  # noqa: BLE001 - never invalidate accepted feedback
+                result["history_error"] = True
         try:
             _, detail, _ = cost_meter.compare(cost_meter.read(root), rows)
             result["codex_cost"] = detail.get(cost_meter.key(r))
@@ -409,6 +418,34 @@ def trial_allowed(args):
     )
 
 
+def journal(root, desk, data, task, args, q, started):
+    if args.cached or args.local_only:
+        return data
+    try:
+        event = route_log.record(
+            data,
+            task,
+            args,
+            q,
+            data["at"],
+            round((time.monotonic() - started) * 1000),
+            "request",
+        )
+        with route_log.database(root, True) as db:
+            ident = route_log.save(db, event)
+        data["route_id"] = ident
+        publish_history(root, desk)
+    except Exception:  # noqa: BLE001 - preserve the recommendation
+        data["history_error"] = True
+    return data
+
+
+def publish_history(root, desk):
+    recent = route_log.read(root, load(root / "outcomes.json", []), limit=1000)
+    write(desk / "路由历史.html", route_view.page(recent, STYLE, int(time.time())))
+    return route_log.stats(recent)
+
+
 def calculate(args, root, conf):
     now = int(time.time())
     desk = Path(conf["desk"])
@@ -422,6 +459,8 @@ def calculate(args, root, conf):
             args.cached = True
         if args.resume:
             (root / "paused").unlink(missing_ok=True)
+    if args.cmd == "recommend" and args.history:
+        return route_log.report(root, args, load(root / "outcomes.json", []))
     request = selection.spec(args) if args.cmd == "recommend" else None
     old = load(root / "quota.json", {})
     if args.cmd == "feedback":
@@ -635,6 +674,7 @@ def calculate(args, root, conf):
             if not task or task["project"] != args.project or task["id"] != args.task:
                 raise ValueError()
         if request:
+            started = time.monotonic()
             if args.scenario:
                 task["next"] = args.scenario
             screen = task_row(task, inv, q, now, args, screening=True)
@@ -689,13 +729,21 @@ def calculate(args, root, conf):
                         )
             except Exception:  # noqa: BLE001 - no upstream output
                 chosen = failure
-            return {
-                "mode": "observe",
-                "at": now,
-                "kind": screen["kind"],
-                "label": screen["label"],
-                "selection": chosen,
-            }
+            return journal(
+                root,
+                desk,
+                {
+                    "mode": "observe",
+                    "at": now,
+                    "kind": screen["kind"],
+                    "label": screen["label"],
+                    "selection": chosen,
+                },
+                task,
+                args,
+                q,
+                started,
+            )
         if (
             args.task
             and not args.cached
@@ -793,7 +841,7 @@ def calculate(args, root, conf):
             if key in CLIENTS
         }
         result["inventory_error"] = bool(inv.get("error"))
-        return result
+        return journal(root, desk, result, task, args, q, started)
     data = {
         "mode": "observe",
         "at": now,
@@ -815,7 +863,25 @@ def calculate(args, root, conf):
         except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
             data["history"] = {}
     if not args.cached or args.pause:
-        plans = [parallel(task) for task in active(desk)]
+        tasks = active(desk)
+        plans = [parallel(task) for task in tasks]
+        try:
+            starts = (
+                {r["task"]: r["start"] for r in rows if r.get("end") is None}
+                if profile and not results.get("error")
+                else {}
+            )
+            with route_log.database(root, True) as db:
+                for task, plan in zip(tasks, plans, strict=True):
+                    if profile and not args.cached and not inv.get("error"):
+                        item = route_log.record(plan, task, None, q, now, None, "panel")
+                        if item["task_key"] in starts:
+                            item["round_start"] = starts[item["task_key"]]
+                        if plan.get("hybrid", {}).get("source") != "混合评分暂停":
+                            route_log.save(db, item)
+            data["routing_stats"] = publish_history(root, desk)
+        except Exception:  # noqa: BLE001 - independent of the panel
+            data["history_error"] = True
         examples = [
             parallel({}, kind=k) for k in ("architecture", "research", "batch", "build")
         ]
@@ -892,12 +958,35 @@ def main():
         and (args.monthly is not None or args.gift_until)
     ):
         p.error("请配合 --manual-od 使用")
-    if args.cmd == "recommend":
+    if args.cmd == "recommend" and args.history:
+        if (
+            args.project
+            or args.scenario
+            or args.decide
+            or args.refresh
+            or args.compare_vela
+            or args.count is not None
+        ):
+            p.error("历史查询只读，不能与新任务、刷新或评分混用")
+        if args.limit < 1 or (args.days is not None and args.days < 1):
+            p.error("历史查询天数和条数须为正整数")
+    elif args.cmd == "recommend":
+        if (
+            any(
+                v is not None
+                for v in (args.origin, args.route_id, args.days, args.status)
+            )
+            or args.different
+            or args.limit != 25
+        ):
+            p.error("请配合 --history 查询")
         try:
             selection.spec(args)
         except ValueError as exc:
             p.error(str(exc))
-    if args.cmd == "recommend" and not (args.type or args.task or args.scenario):
+    if args.cmd == "recommend" and not (
+        args.type or args.task or args.scenario or args.history
+    ):
         p.error("请指定 项目 任务 或 --type")
     if args.cmd == "recommend" and args.compare_vela and not trial_allowed(args):
         p.error("Vela 对照仅适用于无项目、无限定的在线通用开发、批量、调研和架构类型")
@@ -912,6 +1001,8 @@ def main():
             if args.json
             else outcomes.text(data)
             if args.cmd == "feedback"
+            else route_log.text(data)
+            if getattr(args, "history", False)
             else summary(data),
             flush=True,
         )

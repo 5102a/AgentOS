@@ -68,6 +68,12 @@ def readings(k, x):
 
 def summary(data):
     lines = ["AgentOS · 仅推荐，不派单　" + clock(data["at"])]
+    if data.get("route_id"):
+        lines.append(
+            f"路由记录 #{data['route_id']} · 查看详情 agentos recommend --history --route-id {data['route_id']}"
+        )
+    if data.get("history_error"):
+        lines.append("路由记录或历史页更新失败，请核查本地历史")
     if "selection" in data:
         x = data["selection"]
         lines.append(
@@ -287,12 +293,12 @@ def dashboard(data, plans, examples):
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
 <title>AgentOS · 额度与推荐</title><style>{STYLE}</style>
 <header><b>AgentOS　/　工作台</b><small>本地快照　{clock(data["at"])}　设备时间</small></header>
-<h1>额度与推荐</h1><small>工作台首页自动更新。此详情页展示打开时的快照。</small>
+<div class="row"><h1>额度与推荐</h1><a href="./路由历史.html">查看路由历史与统计 →</a></div><small>工作台首页自动更新。此详情页展示打开时的快照。</small>
 <div id="notice" data-limit="{valid_until(data)}">{tip}</div>
 <p class="note">{escape(notice(data.get("opendesign_policy")))}</p>
 <div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
 {table(data)}
-<p>{escape(history_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
+<p>{escape(journal_text(data))}</p><p>{escape(history_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2><small>原推荐与混合方案并行展示。偏好仅在同一次决策内比较，非成功率。自动刷新不发起模型评分。</small>{"".join(map(line, examples))}
 {meter_table(data)}{gemini_table(data)}{attention_table(data)}{outcome_table(data)}
@@ -371,6 +377,16 @@ def comparison(row, compact=False):
             for k, v in row["gemini_comparison"].items()
         )
     return text
+
+
+def journal_text(data):
+    if data.get("history_error"):
+        return "路由历史更新失败，旧快照可能已过期"
+    stats = data.get("routing_stats")
+    if not stats:
+        return ""
+    n = stats["origin"]
+    return f"路由历史 · 最近 {stats['total']} 条 · 主动查询 {n.get('request', 0)} · 首页变化 {n.get('panel', 0)} · 详情见「额度详情 → 路由历史」"
 
 
 def history_text(data):

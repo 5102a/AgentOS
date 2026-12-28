@@ -11,6 +11,7 @@ from display import (
     comparison,
     gemini_text,
     history_text,
+    journal_text,
     meter_text,
     name,
     valid_until,
@@ -109,7 +110,8 @@ def panel(data, plans, examples):
 {table(data)}
 <div class="head"><h2>调度推荐 · {len(plans)} 项进行中</h2><span id="fresh">{message}</span><small>仅推荐，不自动派单</small></div>
 {rows}<div class="types">{types}</div>
-<small style="margin-top:8px">{escape(history_text(data))}</small>
+<small style="margin-top:8px">{escape(journal_text(data))}</small>
+<small>{escape(history_text(data))}</small>
 <small>{escape(outcomes_text(data.get("outcomes")))}</small>{attention_table(data, 3)}
 <small>{escape(meter_text(data))}</small>
 <small>{escape(gemini_text(data))}</small>

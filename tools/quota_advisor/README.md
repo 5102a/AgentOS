@@ -369,3 +369,34 @@ ten minutes, subject to refreshed eligibility, resource bands and deadlines.
 A proposal failure leaves local options for the judge. A scoring failure
 retains a local ranking. Neither stage retries through another execution
 model. No selection request dispatches tasks or writes an outcome.
+
+## Routing history view
+
+Operators need to compare a single decision with its eligible alternatives
+and inspect outcomes before changing a policy. Reuse the existing private
+static dashboard, its spacing, system type, colors, native summary/details,
+escaping and script hashing. Add a compact history count in the home panel
+and link the quota detail page to a separate local history snapshot. This
+preserves the read-only file workflow, narrow screen layout and offline
+access without a server or new framework. Keep request, panel transition
+and validation statistics separate. Verify filtering, keyboard controls,
+unknown values, empty and failed reads, escaped content and narrow layouts.
+
+Install route_log.py and route_view.py alongside the advisor modules.
+Use `agentos recommend --history` for an offline report. Combine --days,
+--type, --focus, --select, --strategy, --model, --effort, --origin, --status
+or --different with --json. --route-id retrieves an event. --limit applies
+to details after computing totals across the filtered history. The private
+SQLite journal is append-only in normal operation. Back it up with the
+advisor state. The page displays at most the latest 1,000 entries. Protect
+it as local operational metadata. Cached and local-only lookups, history
+queries, and generic workbench examples create no events. Foreground
+recommendations and changed active-task suggestions have distinct origins.
+Trial rankings have no selected execution model. A task digest and timestamp
+can match one known completed interval in the current outcome ledger.
+Count each linked round once. This does not establish adoption or causation.
+The highest-score comparison excludes wait, missing scores, ties and singletons.
+Model counts include every selected team member or listed alternative.
+Latency measures recommendation work, excluding initial data collection.
+Older records can omit fields or include only the original comparison time.
+History has no path into outcome training or task dispatch.
