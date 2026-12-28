@@ -17,6 +17,7 @@ ASTRA = "gpt-6.3-astra"
 # Separate mode, never selected by ordinary effort fallback.
 PERSISTENT = "persistent"
 FOCUS = {
+    "swarm": r"(?i)(?<![\w-])/swarm\b|多智能体协作|多代理协作|多 Agent 协作",
     "iterative": r"(?:多轮|反复|迭代|长时|长周期|持续排查|跨仓迁移|多阶段|多方案|逐轮|iterat(?:ive|ion)|long.running|multi.stage)",
     "critical": r"关键决策|高风险|不可逆|重大故障|最终裁决|critical decision|high.stakes",
     "system": "架构|系统设计|architecture|分布式",
@@ -49,6 +50,7 @@ AXES = (
     "visual",
 )
 SIGNALS = {
+    "swarm": [],
     "iterative": ["reason", "delivery"],
     "critical": ["system", "reason"],
     "debug": ["system", "reason", "backend"],

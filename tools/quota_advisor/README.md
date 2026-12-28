@@ -256,3 +256,15 @@ monitoring and require an operator decision before any promotion.
 The existing compact panel, detailed sections and CLI feedback carry the
 additional diagnostics. Keep all local evidence, settings and snapshots
 outside the repository. Run the synthetic tests without user data or clients.
+
+## Archived collaborative runs
+
+Use the swarm focus for a coordinated group. A single parent run represents
+one outcome even when multiple children produced work. Keep the child meter
+separate. Match the parent model, effort and counters against its independent
+invocation results before importing anonymous observations. Historical results
+without an acceptance decision can inform a descriptive workload profile but
+must not contribute to the quality adjustment. A process error alone cannot
+establish a failed acceptance. Never synthesize task debits or predictions for
+completed history. Inspect the distinction with a cached recommendation using
+the swarm focus and one without it.

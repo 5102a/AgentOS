@@ -417,6 +417,61 @@ class Comparison(unittest.TestCase):
         self.assertEqual(gm.preview(l, preview)[G], v)
         self.assertEqual(old, preview)
 
+    def test_archived_swarm_isolated(self):
+        rows = [
+            row(
+                i,
+                focus="swarm",
+                reworks=0,
+                overlap=True,
+                seconds=100,
+                active_seconds=100,
+                tokens_observed=150,
+            )
+            for i in range(4)
+        ]
+        rows[-1]["result"] = "pending"
+        profile = {
+            "tasks": {
+                cm.key(r): {
+                    "archive": "swarm",
+                    "execution": "success",
+                    "levels": {G: {"tokens": 150}},
+                    "children": {G: {"tokens": 450}},
+                    "sessions": 4,
+                    "flags": [],
+                }
+                for r in rows
+            }
+        }
+        profile["tasks"]["error.1"] = {
+            **profile["tasks"][cm.key(rows[0])],
+            "execution": "error",
+        }
+        learning, _, m = gm.compare(profile, rows)
+        h = m["swarm_history"]
+        self.assertEqual((h["completed"], h["accepted"], h["children"]), (4, 3, 15))
+        self.assertEqual((h["parent_tokens"], h["child_tokens"]), (750, 2250))
+        self.assertIn("历史协作任务", display.gemini_table({"gemini_meter": m}))
+        normal = learning.predict(G, "build", "medium", [])
+        self.assertEqual(normal["short"]["work_samples"], 0)
+        self.assertNotIn("observed_workload", normal["week"])
+        tags = main.hybrid.task_features(
+            {"kind": "build", "size": "medium", "priority": "normal", "current": "agy"},
+            "/swarm",
+            "swarm",
+        )
+        self.assertEqual(tags["axes"], main.hybrid.DEFAULTS["build"])
+        for name, p in learning.predict(G, "build", "medium", tags["tags"]).items():
+            self.assertEqual(p["work_samples"], 3)
+            self.assertIsNone(p["shadow_pp"])
+            self.assertEqual(p["observed_workload"]["n"], 4)
+            self.assertEqual(m["errors"][name]["verified"]["n"], 0)
+        self.assertNotIn(G + "/agy", main.outcomes.stats(rows, "build", "medium", []))
+        self.assertEqual(
+            main.outcomes.stats(rows, "build", "medium", ["swarm"])[G + "/agy"]["n"], 3
+        )
+
     def test_missing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

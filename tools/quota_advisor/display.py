@@ -526,6 +526,11 @@ def gemini_table(data):
     def val(v, k):
         return f"{v[k]:,}" if k in v else "—"
 
+    hist = m.get("swarm_history")
+    if hist:
+        rows.append(f"""<section><div>历史协作任务 {hist["runs"]} 项<small>成功返回 {hist["completed"]} · 已验收通过 {hist["accepted"]}</small></div>
+        <div>主会话 {hist["parent_tokens"]:,} tokens<small>每组按一项任务学习</small></div>
+        <div>协作会话 {hist["children"]} 个<small>单列 {hist["child_tokens"]:,} tokens · 不分摊额度</small></div></section>""")
     for k, v in m["levels"].items():
         rows.append(f"""<section><div>{escape(gemini_label(k))}<small>{v.get("calls", 0)} 次调用</small></div>
         <div>累计 token {val(v, "tokens")}<small>输入 {val(v, "input")} · 输出 {val(v, "output")}</small></div>

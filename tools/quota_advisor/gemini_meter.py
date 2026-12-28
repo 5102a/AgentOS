@@ -306,9 +306,59 @@ def eligible(r, item):
     )
 
 
+def swarm_history(state, rows):
+    # A parent run is one task. Child tokens are a separate diagnostic.
+    # A completed run establishes workload, not acceptance or account charges.
+    history = {
+        key: x
+        for key, x in state.get("tasks", {}).items()
+        if x.get("archive") == "swarm"
+    }
+    if not history:
+        return {}
+    labels = {cm.key(r): r for r in rows if r.get("focus") == "swarm"}
+    groups = collections.defaultdict(list)
+    completed = accepted = main_tokens = child_tokens = children = 0
+    for key, item in history.items():
+        children += item["sessions"] - 1
+        main_tokens += sum(v["tokens"] for v in item["levels"].values())
+        child_tokens += sum(v["tokens"] for v in item["children"].values())
+        if item.get("execution") != "success":
+            continue
+        completed += 1
+        r = labels.get(key)
+        if r and eligible(r, item):
+            accepted += int(r["result"] == "pass")
+        if r and group(r) in GROUPS and group(r) in item["levels"]:
+            groups[(group(r), r["kind"], r["size"])].append(
+                (r["seconds"], item["levels"][group(r)]["tokens"])
+            )
+    workloads = [
+        {
+            "group": k,
+            "kind": kind,
+            "size": size,
+            "n": len(samples),
+            "median_seconds": statistics.median(x[0] for x in samples),
+            "median_parent_tokens": statistics.median(x[1] for x in samples),
+        }
+        for (k, kind, size), samples in sorted(groups.items())
+    ]
+    return {
+        "runs": len(history),
+        "completed": completed,
+        "accepted": accepted,
+        "children": children,
+        "parent_tokens": main_tokens,
+        "child_tokens": child_tokens,
+        "workloads": workloads,
+    }
+
+
 class Learning:
     def __init__(self, rows, state):
         self.rows = rows
+        self.archive = swarm_history(state, rows)
         self.samples = []
         for r in sorted(rows, key=lambda x: x.get("end") or 0):
             item = state.get("tasks", {}).get(cm.key(r), {})
@@ -368,6 +418,15 @@ class Learning:
                 "pp_per_token": ratio,
                 "work_samples": len(work),
             }
+        if "swarm" in tags:
+            for sample in self.archive.get("workloads", []):
+                if (
+                    sample["group"] == k
+                    and sample["kind"] == kind
+                    and sample["size"] == size
+                ):
+                    for field in WINDOWS:
+                        result[field]["observed_workload"] = sample
         return result
 
 
@@ -523,6 +582,7 @@ def compare(state, rows, update=False):
         since=state.get("since"),
         frozen=len(frozen),
         active_reserve=reserve,
+        swarm_history=learning.archive,
         levels=levels,
         shared=state.get("shared", {}),
         tasks=len(tasks),
