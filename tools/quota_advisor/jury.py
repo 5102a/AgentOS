@@ -613,7 +613,14 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
         return empty(
             req, reason if screen["blockers"] else "请使用评审、调研或方案设计类型"
         )
-    if (infer(text) == "review" or policy.classify(text) == "review") and screen[
+    # A hyphenated identifier in an explicit design brief may contain 'review'.
+    # Keep the original input for every safety check and every actual review.
+    intent = text
+    if screen["kind"] == "architecture" and infer(text) == "architecture":
+        intent = re.sub(
+            r"(?<![a-zA-Z0-9_])review-[a-z][a-z0-9_-]*(?![a-zA-Z0-9_])", "task_id", text
+        )
+    if (infer(text) == "review" or policy.classify(intent) == "review") and screen[
         "kind"
     ] != "review":
         return empty(req, "评审任务不得改为其他类型补位")

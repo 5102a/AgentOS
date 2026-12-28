@@ -128,6 +128,17 @@ class Jury(unittest.TestCase):
         self.assertIn("仅代码", s["selected"][0]["parts"][0]["role"])
         self.assertEqual(self.ask("--evidence", "method", "-n", "1")["status"], "ok")
 
+    def test_design_identifier_is_not_a_review_override(self):
+        brief = "review-example 后续跨项目方案设计"
+        answer = self.ask(kind="architecture", author=None, text=brief)
+        self.assertEqual(answer["panel"]["initial_count"], 2)
+        for ending in ("，需要独立审查。", "，review changes", "，合并代码"):
+            self.assertFalse(
+                self.ask(kind="architecture", author=None, text=brief + ending)[
+                    "selected"
+                ]
+            )
+
     def test_plan(self):
         s = self.ask(
             "--max-parallel",
