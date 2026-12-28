@@ -9,6 +9,7 @@ import time
 import decision
 import outcomes
 import policy
+import ultra_gift
 import vela_routes
 from fleet import GO, LABEL, SLOTS, select
 from sources import TTL, number, status
@@ -98,6 +99,10 @@ def task_features(row, text, focus):
             re.IGNORECASE,
         )
     )
+    if re.search(
+        r"批量|批处理|大批|循环执行|大量生成|重复运行|batch|bulk", text, re.IGNORECASE
+    ):
+        tags.append("bulk_work")
     if complex_scope:
         tags.append("complex_scope")
     return {
@@ -213,6 +218,7 @@ def local_points(fit, margin, delta=0, *, sustained=False, continuity=False):
 
 PRIMARY_POOLS = {"codex", "agy"}
 POLICY_LABEL = {
+    "gift": "高难专项优势明显，须确认只扣 Ultra 赠额",
     "pair": "双池充足，强模型协作",
     "available": "优先余量充足的强模型",
     "selective": "按任务能力分配强模型",
@@ -228,6 +234,8 @@ ORDER = {name: index for index, name in enumerate(POLICY_LABEL)}
 def headroom(part, pools):
     """Use the tightest projected window. A reset near at hand relaxes pacing."""
     pool = part["pool"]
+    if pool == ultra_gift.POOL:
+        return "gift"
     if pool not in PRIMARY_POOLS:
         return "specialist"
     state = "ample"
@@ -273,7 +281,9 @@ def prioritize(state):
         a = parts[0]
         b = parts[-1]
         levels = {r["capacity"] for r in parts}
-        if len(parts) == 1 and a["scope"] == "key":
+        if levels == {"gift"}:
+            band = "gift"
+        elif len(parts) == 1 and a["scope"] == "key":
             band = "partial" if a["pool"] in PRIMARY_POOLS else "secondary"
         elif "specialist" in levels:
             # Specialists can own routine work, or implementation after a
@@ -431,7 +441,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     if screen.get("vela_only"):
         task["vela_only"] = True
     pools = {k: pool_info(k, q.get(k), now) for k in POOLS}
-    caps = profile["models"]
+    caps = {m: c for m, c in profile["models"].items() if m not in ultra_gift.MODELS}
     rows = profile.get("outcomes", [])
     history = outcomes.stats(
         [r for r in profile.get("outcomes", []) if r.get("effort") in LEVELS],
@@ -646,6 +656,26 @@ def build(screen, inv, q, now, profile, text="", focus=None):
             deadline,
             screen.get("vela_slot"),
         )
+        data = inv.get("gift_advice")
+        gift = ultra_gift.candidate(
+            data, task, caps, screen.get("vela_slot"), now, fit_for
+        )
+        if gift:
+            spec, part = gift
+            caps[part["model"]] = spec
+            pools[ultra_gift.POOL] = {
+                "state": "有效",
+                "single_task_only": True,
+                "requires_confirmation": True,
+                "reserve_usd": 100,
+                "max_monthly_usd": 600,
+            }
+            deadline = min(deadline, data["until"], data["config"]["expires"] - 7200)
+            routes.append(part)
+        elif lock.get("model") in ultra_gift.MODELS:
+            blocked[lock["model"]] = (
+                "仅限 Ultra 高难专项，需满足能力优势、赠额保留和预检条件"
+            )
     options = []
 
     def add(parts, score):
@@ -673,6 +703,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
             b
             for b in routes
             if a["pool"] in PRIMARY_POOLS
+            and b["pool"] != ultra_gift.POOL
             and b["effort"] != PERSISTENT
             and b["pool"] != a["pool"]
             and task["kind"] == "build"
@@ -759,7 +790,9 @@ def fingerprint(state, q):
             (
                 p["label"],
                 [
-                    (part["week_estimate_pp"], part["short_estimate_pp"])
+                    (part["envelope_usd"], part["projected"])
+                    if part["pool"] == ultra_gift.POOL
+                    else (part["week_estimate_pp"], part["short_estimate_pp"])
                     for part in p["parts"]
                 ],
             )
@@ -895,7 +928,9 @@ def compare(
         POLICY_LABEL[first["band"]]
         + " · "
         + " · ".join(
-            f"{r.get('account', r['pool'])} 预计周余 {r['projected']['week']:.1f}%"
+            f"赠额预留本次 ${r['envelope_usd']} 后可规划 ${r['projected']['spendable_usd']:.2f}"
+            if r["pool"] == ultra_gift.POOL
+            else f"{r.get('account', r['pool'])} 预计周余 {r['projected']['week']:.1f}%"
             + (
                 f" / 短窗余 {r['projected']['short']:.1f}%"
                 if "short" in r["projected"]

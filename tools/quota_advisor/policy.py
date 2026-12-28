@@ -201,7 +201,7 @@ def suggest(
             block.append("工作区读取未开放")
     else:
         block.append("通用估算，未检查具体项目")
-    if screening and inventory.get("vela_routes"):
+    if screening and (inventory.get("vela_routes") or inventory.get("gift_advice")):
         # Vela is a planning channel only. It cannot expand project roles.
         result["vela_allowed"] = (
             "omp" in eligible
@@ -337,6 +337,8 @@ ALIASES = {
     "deepseek-v4.1-flash-1214": r"deepseek[- ]?v4\.1[- ]?flash[- ]?1214",
     "kimi-k3.2-flash": r"kimi[- ]?k?3\.2[- ]?flash",
     "minimax-m4": r"minimax[- ]?m4",
+    "claude-opus-5.6": r"(?:claude[- ]?)?opus[- ]?5[.]6",
+    "claude-sonnet-5.6": r"(?:claude[- ]?)?sonnet[- ]?5[.]6",
     "glm-5.4": r"glm[- ]?5\.4",
 }
 EFFORT_PATTERN = (

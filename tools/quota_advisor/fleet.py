@@ -310,6 +310,9 @@ def table(data):
             r.get("api_wallet_preview", "未知"),
         ]
         vela_models = "、".join(r.get("vela_models", [])) or "暂无"
+        if r.get("gift_note"):
+            vela_models += " ｜ " + r["gift_note"]
+            end = min(end, r["gift_end"])
         items.append(
             "<tr>"
             + "".join("<td>" + escape(v) + "</td>" for v in fields)

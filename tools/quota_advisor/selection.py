@@ -77,7 +77,11 @@ def arguments(parser):
 
 def spec(args):
     if all(x is None for x in (args.select, args.count, args.strategy, args.scenario)):
-        if args.require == "vela" or args.od_slot:
+        if (
+            args.require == "vela"
+            or args.od_slot
+            or args.model in hybrid.ultra_gift.MODELS
+        ):
             # A Vela-only request has no legacy execution client to display.
             return {"mode": "one", "count": 1, "strategy": "strong"}
         return None
@@ -172,6 +176,8 @@ def options(state, request):
     state["task"]["request"] = request
     valid = [p for p in state["options"] if p["band"] not in ("partial", "secondary")]
     mode = request["mode"]
+    if mode == "team" or request["strategy"] == "conserve":
+        valid = [p for p in valid if p["band"] != "gift"]
     if (mode == "top" and request["count"] > 1) or (
         mode == "team"
         and request["count"]
@@ -290,7 +296,12 @@ def recommend(
     state["options"] = rank(options(state, request), request, {})[:12]
     plans = state["options"]
     if not plans:
-        return stop("没有符合模型、人数、能力和额度限制的完整方案")
+        return stop(
+            state["blocked"].get(
+                state["task"].get("exact", {}).get("model"),
+                "没有符合模型、人数、能力和额度限制的完整方案",
+            )
+        )
     for i, p in enumerate(plans, 1):
         p["id"] = f"p{i}"
     if time.time() >= deadline:

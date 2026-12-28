@@ -28,6 +28,9 @@ STATUS = {"ok": "已推荐", "partial": "部分满足", "wait": "等待", "compa
 PART_FIELDS = [
     "account",
     "funding",
+    "confirmation_required",
+    "envelope_usd",
+    "advantage",
     "wallet_enabled",
     "effort_evidence",
     "recommendation_only",

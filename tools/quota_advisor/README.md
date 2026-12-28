@@ -422,3 +422,30 @@ The dashboard and history separate Vela suggestions from execution grants.
 High is requested only. A funding preview cannot rule out wallet fallback.
 No model runs as a result of account refresh or local selection. Explicit
 online proposal generation and decision scoring can consume credits.
+
+### Ultra gift specialists
+
+The operator may install an owner-only `opendesign/claude-gift.json` after
+reviewing the specific Ultra workspace and gift expiry. The file pins
+`workspace_tag`, `expires`, `recommend_only` (true), and exact-version
+`scores` by model and routing axis. Record ModelDial Max as `modeldial`
+("max") and Decathlon Extra High as `decathlon` ("xhigh"). These results
+are priors. They do not attest to the requested High effort on Vela.
+A new cycle needs a matching billing review and gift policy. Remove the
+policy to disable these suggestions. Never commit the private files.
+
+The shared monthly planning ceiling is $600, with $100 protected from the
+$700 grant. Round the observed excess down to cents. The cycle file keeps
+the lowest observed headroom so credits cannot inflate the budget. Other
+uses such as video can reduce the allowance. The $2 Opus and $1 Sonnet
+single-turn envelopes are conservative planning defaults. A recommendation
+does not reserve money or guarantee a maximum charge. Both models report
+wallet funding. Check the actual payment source before any manual use.
+
+For large or explicitly complex work require an aligned specialty and
+at least 78 points with a three-point lead over other subscription models
+on the same axes, before quota adjustments. Example queries include
+`agentos recommend --type build --size large --focus maintenance --select one --no-score`
+and the same command with `--focus frontend`. At most one Claude candidate
+survives. No team, bulk, sustained or conserve request may include it.
+No model pin bypasses a guard. Legacy OMP and automatic dispatch remain off.

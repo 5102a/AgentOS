@@ -22,6 +22,7 @@ import receipts
 import route_log
 import route_view
 import selection
+import ultra_gift
 import vela_routes
 from display import STYLE, dashboard, summary
 from fleet import overview, register
@@ -568,23 +569,37 @@ def calculate(args, root, conf):
         and getattr(args, "type", None) != "local"
         and getattr(args, "require", None) in (None, "vela")
     ):
-        try:
-            inv["vela_routes"] = vela_routes.refresh(
-                od,
-                candidates,
-                q,
-                None if args.cached else write,
-                force=args.refresh,
-                early=105
-                if getattr(args, "tick", False)
-                else 80
-                if getattr(args, "decide", False)
-                else 0,
-            )
-        except Exception:  # noqa: BLE001 - exclude failed preflights only
-            inv["vela_routes"] = {}
+        early = (
+            105
+            if getattr(args, "tick", False)
+            else 80
+            if getattr(args, "decide", False)
+            else 0
+        )
+        for key, provider in (
+            ("vela_routes", vela_routes),
+            ("gift_advice", ultra_gift),
+        ):
+            try:
+                inv[key] = provider.refresh(
+                    od,
+                    candidates,
+                    q,
+                    None if args.cached else write,
+                    force=args.refresh,
+                    early=early,
+                )
+            except Exception:  # noqa: BLE001 - disable only the affected advisory channel
+                inv[key] = {}
         now = int(time.time())
         for row in accounts:
+            if row["slot"] == "omp" and inv["gift_advice"]:
+                g = inv["gift_advice"]
+                row["gift_note"] = (
+                    " / ".join(m.removeprefix("claude-") for m in g["rows"])
+                    + f" · 高难专项 · 共享可规划 ${g['available']:.2f} · 保留 $100 · wallet 需确认"
+                )
+                row["gift_end"] = g["until"]
             row["vela_models"] = vela_routes.brief(inv["vela_routes"]).get(
                 row["slot"], []
             )
@@ -682,6 +697,7 @@ def calculate(args, root, conf):
                         != task
                     )
                     or not vela_routes.unchanged(od, inv.get("vela_routes"))
+                    or not ultra_gift.unchanged(od, inv.get("gift_advice"))
                     or int(time.time()) >= result["until"]
                 ):
                     raise ValueError()
@@ -759,6 +775,7 @@ def calculate(args, root, conf):
                             != task
                         )
                         or not vela_routes.unchanged(od, inv.get("vela_routes"))
+                        or not ultra_gift.unchanged(od, inv.get("gift_advice"))
                         or int(time.time()) >= chosen["until"]
                     ):
                         raise ValueError()

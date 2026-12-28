@@ -3,6 +3,7 @@
 from datetime import datetime
 from html import escape
 
+import ultra_gift
 from fleet import LABEL, table, window
 from outcomes import describe as outcomes_text
 from plan_only import notice
@@ -86,7 +87,9 @@ def summary(data):
                 r["pool"]: r["projected"] for r in p["parts"]
             }.items():
                 lines.append(
-                    f"   {LABEL.get(pool, pool)} 预计周余 {windows['week']:.1f}%"
+                    f"   预留本次预算后可规划 ${windows['spendable_usd']:.2f}"
+                    if pool == ultra_gift.POOL
+                    else f"   {LABEL.get(pool, pool)} 预计周余 {windows['week']:.1f}%"
                     + (
                         f" · 5h 余 {windows['short']:.1f}%"
                         if "short" in windows
@@ -100,7 +103,13 @@ def summary(data):
         lines.append(f"候选生成 · {x['generator']}　决策评分 · {x['judge']}")
         if x.get("generation_note"):
             lines.append(x["generation_note"])
-        if any(r["client"] == "vela" for p in x["selected"] for r in p["parts"]):
+        if any(p["band"] == "gift" for p in x["selected"]):
+            lines.append(ultra_gift.WARNING)
+        if any(
+            r.get("funding") == "coding_plan" and r["client"] == "vela"
+            for p in x["selected"]
+            for r in p["parts"]
+        ):
             lines.append(WARNING)
         if x.get("wait") is not None:
             lines.append(f"等待偏好 {x['wait']:.1f}% · 偏好不代表成功率")
@@ -122,6 +131,7 @@ def summary(data):
                     "Vela 可推荐 " + "、".join(row["vela_models"])
                     if row.get("vela_models")
                     else "",
+                    *([row["gift_note"]] if row.get("gift_note") else []),
                 ]
             )
         )
@@ -324,7 +334,11 @@ def option_text(plan):
             x
             for x in [
                 r["model"],
-                ("Vela " + r["account"] + " · 请求 High · 钱包回退未排除")
+                (
+                    f"Ultra 赠额 · 请求 High · 分项领先 {r['advantage']:g} · 单次预算 ${r['envelope_usd']} · wallet 须确认"
+                )
+                if r.get("confirmation_required")
+                else ("Vela " + r["account"] + " · 请求 High · 钱包回退未排除")
                 if r["client"] == "vela"
                 else r["effort"],
                 r.get("role", scope),

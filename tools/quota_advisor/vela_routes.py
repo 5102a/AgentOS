@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import fleet
-from opendesign_billing import SHORT, WEEK, parse_preview, window_check
+from opendesign_billing import SHORT, WEEK, member_gift, parse_preview, window_check
 from sources import TTL, private, probe, status
 
 MODELS = (fleet.VARIANT, "kimi-k3.2-flash", "minimax-m4", "glm-5.4")
@@ -57,7 +57,7 @@ def targets(root, candidates):
     return {k: v for k, v in result.items() if list(result.values()).count(v) == 1}
 
 
-def preview(root, slot, workspace, model):
+def preview(root, slot, workspace, model, *, verify_gift=False):
     wd = root if slot == "omp" else root / slot
     raw = probe(
         [
@@ -77,6 +77,8 @@ def preview(root, slot, workspace, model):
     )
     now = int(time.time())
     row = parse_preview(raw, workspace, model, now)
+    if verify_gift:
+        member_gift(root, wd / "profile", workspace, raw, row)
     row.pop("display_balance", None)
     return {
         **row,

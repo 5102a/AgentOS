@@ -112,7 +112,11 @@ def candidate(p, row):
         if p.get(k) is not None:
             lines.append(f"{title} {p[k]}{suffix}")
     for member in p["parts"]:
-        if member.get("client") == "vela":
+        if member.get("confirmation_required"):
+            lines.append(
+                f"赠额 · 仅一次 · 规划 ${member['envelope_usd']} · 分项领先 {member['advantage']} · wallet 须确认"
+            )
+        elif member.get("client") == "vela":
             lines.append("仅推荐 · 钱包回退未排除")
         if member.get("fit") is not None:
             lines.append(f"{member['model']} 匹配 {member['fit']}")
