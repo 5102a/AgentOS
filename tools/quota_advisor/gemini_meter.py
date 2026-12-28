@@ -318,6 +318,7 @@ def swarm_history(state, rows):
         return {}
     labels = {cm.key(r): r for r in rows if r.get("focus") == "swarm"}
     groups = collections.defaultdict(list)
+    failed = first_pass = external_reworks = 0
     completed = accepted = main_tokens = child_tokens = children = 0
     for key, item in history.items():
         children += item["sessions"] - 1
@@ -329,6 +330,9 @@ def swarm_history(state, rows):
         r = labels.get(key)
         if r and eligible(r, item):
             accepted += int(r["result"] == "pass")
+            failed += int(r["result"] == "fail")
+            first_pass += int(r["result"] == "pass" and r.get("reworks") == 0)
+            external_reworks += r.get("external_reworks", 0)
         if r and group(r) in GROUPS and group(r) in item["levels"]:
             groups[(group(r), r["kind"], r["size"])].append(
                 (r["seconds"], item["levels"][group(r)]["tokens"])
@@ -348,6 +352,10 @@ def swarm_history(state, rows):
         "runs": len(history),
         "completed": completed,
         "accepted": accepted,
+        "failed": failed,
+        "pending": completed - accepted - failed,
+        "first_pass": first_pass,
+        "external_reworks": external_reworks,
         "children": children,
         "parent_tokens": main_tokens,
         "child_tokens": child_tokens,
@@ -362,7 +370,11 @@ class Learning:
         self.samples = []
         for r in sorted(rows, key=lambda x: x.get("end") or 0):
             item = state.get("tasks", {}).get(cm.key(r), {})
-            if eligible(r, item) and r["result"] == "pass":
+            if (
+                eligible(r, item)
+                and r["result"] == "pass"
+                and not r.get("external_reworks")
+            ):
                 tokens = (
                     item["levels"][group(r)].get("tokens")
                     if not item["flags"]

@@ -351,6 +351,11 @@ def eligible(r):
     )
 
 
+def first_outcome_known(r):
+    # A rejected original can be identified even without a later retry count.
+    return "reworks" in r or (r["result"] == "fail" and r.get("first_attempt_failed"))
+
+
 def stats(rows, kind, size, tags):
     groups = {}
     for r in rows:
@@ -366,7 +371,9 @@ def stats(rows, kind, size, tags):
     for (model, effort, pool), samples in groups.items():
         recent = sorted(samples, key=lambda v: v["end"])[-30:]
         good = [r for r in recent if r["result"] == "pass"]
-        attempts = [r for r in recent if "reworks" in r]
+        # External repairs count for acceptance but not solo delivery estimates.
+        solo = [r for r in good if not r.get("external_reworks")]
+        attempts = [r for r in recent if first_outcome_known(r)]
         info = {
             "n": len(recent),
             "passed": len(good),
@@ -379,15 +386,15 @@ def stats(rows, kind, size, tags):
             if field == "seconds":
                 values = [
                     r.get("seconds", r["active_seconds"])
-                    for r in good
+                    for r in solo
                     if r.get("seconds", r["active_seconds"]) > 0
                     and ("seconds" in r or not r.get("shared_interval"))
                 ]
-                info["verified_seconds_n"] = sum("seconds" in r for r in good)
+                info["verified_seconds_n"] = sum("seconds" in r for r in solo)
             else:
                 values = [
                     r[field]
-                    for r in (recent if field == "reworks" else good)
+                    for r in (recent if field == "reworks" else solo)
                     if field in r
                     and (
                         field != "tokens_observed"
@@ -412,7 +419,7 @@ def adjustment(stat, history):
     delta = 24 * (stat["passed"] / n - 0.8)
     if stat["attempts_known"] >= 3:
         delta += 8 * (stat["first_pass"] / stat["attempts_known"] - 0.7) - min(
-            6, stat["reworks"] * 2
+            6, stat.get("reworks", 0) * 2
         )
     times = [v["seconds"] for v in history.values() if v["seconds_n"] >= 3]
     if len(times) >= 2 and stat["seconds_n"] >= 3:
@@ -429,7 +436,7 @@ def estimate(stat, field, prior):
 
 def summary(rows):
     usable = [r for r in rows if eligible(r)]
-    checked = [r for r in usable if "reworks" in r]
+    checked = [r for r in usable if first_outcome_known(r)]
     return {
         "tracked": len(rows),
         "automatic": sum(

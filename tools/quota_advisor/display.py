@@ -528,7 +528,12 @@ def gemini_table(data):
 
     hist = m.get("swarm_history")
     if hist:
-        rows.append(f"""<section><div>历史协作任务 {hist["runs"]} 项<small>成功返回 {hist["completed"]} · 已验收通过 {hist["accepted"]}</small></div>
+        detail = (
+            f" · 未通过 {hist['failed']} · 待确认 {hist['pending']}</small><small>一次通过 {hist['first_pass']} · 外部修正 {hist['external_reworks']} 次"
+            if "external_reworks" in hist
+            else ""
+        )
+        rows.append(f"""<section><div>历史协作任务 {hist["runs"]} 项<small>成功返回 {hist["completed"]} · 已验收通过 {hist["accepted"]}{detail}</small></div>
         <div>主会话 {hist["parent_tokens"]:,} tokens<small>每组按一项任务学习</small></div>
         <div>协作会话 {hist["children"]} 个<small>单列 {hist["child_tokens"]:,} tokens · 不分摊额度</small></div></section>""")
     for k, v in m["levels"].items():

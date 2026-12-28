@@ -472,6 +472,47 @@ class Comparison(unittest.TestCase):
             main.outcomes.stats(rows, "build", "medium", ["swarm"])[G + "/agy"]["n"], 3
         )
 
+    def test_external_repair_and_rejected_original(self):
+        rows = [
+            row(1, reworks=0, seconds=100),
+            row(2, reworks=1, external_reworks=1, seconds=200),
+            row(3, result="fail", first_attempt_failed=True),
+            row(4, result="pending"),
+        ]
+        for r in rows:
+            r.update(focus="swarm", tokens_observed=150)
+            r.setdefault("seconds", 100)
+        profile = {
+            "tasks": {
+                cm.key(r): {
+                    "archive": "swarm",
+                    "execution": "success",
+                    "levels": {G: {"tokens": 150}},
+                    "children": {},
+                    "sessions": 1,
+                    "flags": [],
+                }
+                for r in rows
+            }
+        }
+        learning, _, m = gm.compare(profile, rows)
+        h = m["swarm_history"]
+        self.assertEqual((h["accepted"], h["failed"], h["pending"]), (2, 1, 1))
+        self.assertEqual((h["external_reworks"], h["first_pass"]), (1, 1))
+        self.assertIn("外部修正 1 次", display.gemini_table({"gemini_meter": m}))
+        info = main.outcomes.stats(rows, "build", "medium", ["swarm"])[G + "/agy"]
+        self.assertEqual(
+            (info["attempts_known"], info["first_pass"], info["reworks_n"]), (3, 1, 2)
+        )
+        self.assertEqual((info["seconds"], info["tokens_observed_n"]), (100, 1))
+        self.assertEqual(
+            learning.predict(G, "build", "medium", ["swarm"])["week"]["work_samples"], 1
+        )
+        failed = [row(i, result="fail", first_attempt_failed=True) for i in range(3)]
+        negative = main.outcomes.stats(failed, "build", "medium", [])[G + "/agy"]
+        self.assertNotIn("reworks", negative)
+        self.assertLess(main.outcomes.adjustment(negative, {}), 0)
+
     def test_missing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
