@@ -23,6 +23,7 @@ def payload(snapshot, template):
         "options": [
             {
                 "id": p["id"],
+                "resource_priority": p.get("band"),
                 "parts": [
                     {
                         k: v
@@ -44,7 +45,8 @@ def payload(snapshot, template):
             "route": {
                 "type": "choice",
                 "criteria": choices,
-                "instructions": template["instructions"],
+                "instructions": template["instructions"]
+                + " Prefer a capable cross-pool pair on complex builds when both strong pools are ample. Otherwise use the ample strong pool. Preserve tight pools for critical work and favor task-matched specialists for routine work when both are tight. Respect the wait option.",
             }
         },
     }

@@ -210,6 +210,106 @@ def local_points(fit, margin, delta=0, *, sustained=False, continuity=False):
     )
 
 
+PRIMARY_POOLS = {"codex", "agy"}
+POLICY_LABEL = {
+    "pair": "双池充足，强模型协作",
+    "available": "优先余量充足的强模型",
+    "selective": "按任务能力分配强模型",
+    "specialist": "按任务维度选择专项备选",
+    "reserve": "主力余量紧张，保留关键工作",
+    "partial": "只够关键判断，实施待定",
+    "secondary": "仅展示，未满足专项接手条件",
+}
+ORDER = {name: index for index, name in enumerate(POLICY_LABEL)}
+
+
+def headroom(part, pools):
+    """Use the tightest projected window. A reset near at hand relaxes pacing."""
+    pool = part["pool"]
+    if pool not in PRIMARY_POOLS:
+        return "specialist"
+    state = "ample"
+    for name, remaining in part["projected"].items():
+        pace = pools[pool][name]["pace_target"]
+        if name == "week":
+            ample = max(40, 0.60 * pace)
+            tight = max(RESERVE[pool] + 8, 0.35 * pace)
+        else:
+            ample = max(25, 0.45 * pace)
+            tight = max(15, 0.25 * pace)
+        if remaining < tight:
+            return "tight"
+        if remaining < ample:
+            state = "selective"
+    return state
+
+
+def prioritize(state):
+    task = state["task"]
+    protected = (
+        task["kind"] in ("architecture", "review")
+        or task["priority"] == "urgent"
+        or bool({"critical", "debug", "system", "iterative"} & set(task["tags"]))
+    )
+    options = state["options"]
+    for plan in options:
+        for part in plan["parts"]:
+            part["capacity"] = headroom(part, state["pools"])
+    best_specialist = max(
+        (
+            p["parts"][-1]["fit"]
+            for p in options
+            if p["parts"][-1]["capacity"] == "specialist"
+            and p["parts"][-1]["scope"] != "key"
+        ),
+        default=0,
+    )
+    # A cross-pool split is valuable for difficult implementation, not as
+    # a reason to replace an expert with a markedly weaker implementer.
+    for plan in options:
+        parts = plan["parts"]
+        a = parts[0]
+        b = parts[-1]
+        levels = {r["capacity"] for r in parts}
+        if len(parts) == 1 and a["scope"] == "key":
+            band = "partial" if a["pool"] in PRIMARY_POOLS else "secondary"
+        elif "specialist" in levels:
+            # Specialists can own routine work, or implementation after a
+            # strong key decision. They cannot lead a mixed pair.
+            matches = (
+                b["capacity"] == "specialist"
+                and b["fit"] >= max(55, best_specialist - 5)
+                and (len(parts) == 1 or a["pool"] in PRIMARY_POOLS)
+            )
+            if not matches or (protected and len(parts) == 1):
+                band = "secondary"
+            else:
+                band = "specialist"
+        elif len(parts) == 2:
+            if levels == {"ample"} and b["fit"] >= a["fit"] - 15:
+                band = "pair"
+            elif b["capacity"] == "tight":
+                band = "reserve"
+            else:
+                band = "selective"
+        elif a["capacity"] == "ample":
+            band = "available"
+        elif a["capacity"] == "selective" or protected:
+            band = "selective"
+        else:
+            band = "reserve"
+        plan["band"] = band
+
+
+def priority_order(options, scores):
+    # Scores retain their original meaning. They only break ties within
+    # a resource band, including when the external judge is used.
+    return sorted(
+        options,
+        key=lambda p: (ORDER[p["band"]], -(scores[p["id"]] if scores else p["local"])),
+    )
+
+
 def build(screen, inv, q, now, profile, text="", focus=None):
     if screen["kind"] not in DEFAULTS or any(
         b != "通用估算，未检查具体项目" for b in screen["blockers"]
@@ -448,7 +548,8 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         partners = [
             b
             for b in routes
-            if b["effort"] != PERSISTENT
+            if a["pool"] in PRIMARY_POOLS
+            and b["effort"] != PERSISTENT
             and b["pool"] != a["pool"]
             and task["kind"] == "build"
             and a["fit"] >= b["fit"]
@@ -458,7 +559,11 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                 [a, {**b, "scope": "implementation"}],
                 0.55 * a["local"] + 0.45 * b["local"] - 4,
             )
-        if not partners and not any(b["pool"] == a["pool"] for b in routes):
+        if (
+            a["pool"] in PRIMARY_POOLS
+            and not partners
+            and not any(b["pool"] == a["pool"] for b in routes)
+        ):
             add([a], a["local"] - 9)
     if any(r["effort"] == PERSISTENT for r in routes):
         history.update(long_history)
@@ -488,13 +593,18 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         "modeldial": ["backend", "frontend", "maintenance", "delivery", "visual"],
         "decathlon": ["system", "reason", "performance", "interaction"],
     }
+    prioritize(state)
     return state, deadline
 
 
 def fingerprint(state, q):
     # The binding, eligibility and all windows are rechecked on every cache hit.
     key = [
-        "route-v2",
+        "strong-first-v1",
+        [
+            (p["band"], [part["capacity"] for part in p["parts"]])
+            for p in state["options"]
+        ],
         state["task"],
         state["capabilities"],
         state["history"],
@@ -599,9 +709,7 @@ def compare(
     options = state["options"]
     for p in options:
         p["preference"] = scores.get(p["id"])
-    ranked = sorted(
-        options, key=lambda p: scores[p["id"]] if scores else p["local"], reverse=True
-    )
+    ranked = priority_order(options, scores)
     out = {
         "source": source,
         "plans": ranked,
@@ -618,11 +726,19 @@ def compare(
             else "没有通过权限、额度和计费检查的方案"
         )
         return out
+    # A low-fit specialist is informational only, never a forced fallback.
+    if ranked[0]["band"] == "secondary" and not state["task"].get("exact", {}).get(
+        "model"
+    ):
+        out["reason"] = "没有符合任务能力的候选，等待主力额度恢复"
+        return out
     if scores:
         out["until"] = min(deadline, cache[fingerprint(state, q)]["at"] + 600)
         top = ranked[0]["preference"]
         if top - scores["wait"] < 2 or (
-            len(ranked) > 1 and top - ranked[1]["preference"] < 2
+            len(ranked) > 1
+            and ranked[0]["band"] == ranked[1]["band"]
+            and top - ranked[1]["preference"] < 2
         ):
             out["reason"] = "等待或偏好接近，需人工判断"
             return out
@@ -631,20 +747,47 @@ def compare(
     out["first"] = first["id"]
     used = {part["pool"] for part in first["parts"]}
     alternate = next(
-        (p for p in ranked[1:] if not used.intersection(r["pool"] for r in p["parts"])),
+        (
+            p
+            for p in ranked[1:]
+            if p["band"] not in ("secondary", "partial")
+            and not used.intersection(r["pool"] for r in p["parts"])
+        ),
         None,
     )
     if alternate:
         out["alternate"] = alternate["id"]
-    out["reason"] = " · ".join(
-        f"{r['pool']} 预计周余 {r['projected']['week']:.1f}%"
-        + (
-            f" / 短窗余 {r['projected']['short']:.1f}%"
-            if "short" in r["projected"]
-            else ""
+    out["reason"] = (
+        POLICY_LABEL[first["band"]]
+        + " · "
+        + " · ".join(
+            f"{r['pool']} 预计周余 {r['projected']['week']:.1f}%"
+            + (
+                f" / 短窗余 {r['projected']['short']:.1f}%"
+                if "short" in r["projected"]
+                else ""
+            )
+            for r in first["parts"]
         )
-        for r in first["parts"]
     )
+    if len(used) > 1:
+        # A surviving member can only take over if its independently
+        # evaluated whole-task option still fits. It is not an extra pool.
+        out["solo_after_loss"] = {}
+        for lost in sorted(used):
+            solo = next(
+                (
+                    p
+                    for p in ranked
+                    if len(p["parts"]) == 1
+                    and p["parts"][0]["scope"] == "full"
+                    and p["parts"][0]["pool"] in used - {lost}
+                    and p["band"] != "secondary"
+                ),
+                None,
+            )
+            if solo:
+                out["solo_after_loss"][lost] = solo["id"]
     if first["parts"][0]["effort"] == PERSISTENT:
         bounded = next(
             (
@@ -774,14 +917,11 @@ def compare_vela(result, root, q, *, decide=False):
         )
     if now >= deadline:
         return {"status": "快照失效，等待刷新"}
+    prioritize(state)
     source, scores = score(state, deadline, {}, now, root, decide, decide, q)
     if time.time() >= deadline:
         return {"status": "快照失效，等待刷新"}
-    ranking = sorted(
-        state["options"],
-        key=lambda p: scores[p["id"]] if scores else p["local"],
-        reverse=True,
-    )
+    ranking = priority_order(state["options"], scores)
     return {
         "status": "仅对照 · Ultra 可能回退钱包 · Vela High 仅请求，未核实实际档位",
         "source": source,
@@ -790,6 +930,7 @@ def compare_vela(result, root, q, *, decide=False):
         "ranking": [
             {
                 "label": p["label"],
+                "priority_reason": POLICY_LABEL[p["band"]],
                 "local": p["local"],
                 "preference": scores.get(p["id"]),
             }

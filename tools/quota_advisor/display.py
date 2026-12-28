@@ -132,7 +132,7 @@ def summary(data):
                     if x["preference"] is not None
                     else f"本地 {x['local']:.2f}"
                 )
-                lines.append(f"  {x['label']} · {grade}")
+                lines.append(f"  {x['label']} · {grade} · {x['priority_reason']}")
             if trial.get("wait") is not None:
                 lines.append(f"  等待 · 偏好 {trial['wait']:.2f}%")
             for m, why in trial.get("omitted", {}).items():
@@ -316,9 +316,16 @@ def comparison(row, compact=False):
     if first and first["parts"][-1]["scope"] == "key":
         result += "（后续待定）"
     text = "混合 · " + result + " · " + h["source"]
+    if first and first.get("preference") is not None:
+        highest = max(p["preference"] for p in plans.values())
+        if highest > first["preference"]:
+            text += f"　按额度分档优先，其他档最高偏好 {highest:.1f}%"
     if not compact:
         if first:
             text += "　跨池备选 " + (option_text(alt) if alt else "无")
+        for lost, ident in h.get("solo_after_loss", {}).items():
+            if ident in plans:
+                text += f"　{lost} 不可用时复核单独接手 · " + option_text(plans[ident])
         if h.get("bounded") in plans:
             text += "　同池短任务备选 " + option_text(plans[h["bounded"]])
         blocked = h.get("snapshot", {}).get("blocked", {}).get("persistent")

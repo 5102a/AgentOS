@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import display
 import hybrid
 import main
 import outcomes
@@ -238,3 +239,112 @@ class Routing(unittest.TestCase):
                 ["recommend", "--compare-vela", "--type", "build", *arg]
             )
             self.assertFalse(main.trial_allowed(args))
+
+    def test_strong_pair_and_recovery(self):
+        v = self.compare("跨模块集成")
+        winner = v["plans"][0]
+        self.assertEqual(winner["band"], "pair")
+        self.assertEqual({r["pool"] for r in winner["parts"]}, {"codex", "agy"})
+        self.assertNotIn("alternate", v)
+        self.assertEqual(set(v["solo_after_loss"]), {"codex", "agy"})
+        for lost, ident in v["solo_after_loss"].items():
+            solo = next(p for p in v["plans"] if p["id"] == ident)
+            self.assertEqual(len(solo["parts"]), 1)
+            self.assertNotEqual(solo["parts"][0]["pool"], lost)
+            self.assertEqual(solo["parts"][0]["scope"], "full")
+        self.assertEqual(len(self.compare("实现常规功能")["plans"][0]["parts"]), 1)
+        self.q["agy"]["short"] = 20
+        v = self.compare("跨模块集成")
+        self.assertEqual(v["plans"][0]["parts"][0]["pool"], "codex")
+        self.assertEqual(len(v["plans"][0]["parts"]), 1)
+        self.q["agy"]["short"] = 90
+        self.q["codex"]["week"] = 22
+        v = self.compare("跨模块集成")
+        self.assertEqual(v["plans"][0]["parts"][0]["pool"], "agy")
+        self.assertNotIn("alternate", v)
+
+    def test_capacity_accounts_for_pace_and_both_windows(self):
+        p = {"pool": "agy", "projected": {"week": 50, "short": 30}}
+        info = {"agy": {"week": {"pace_target": 100}, "short": {"pace_target": 100}}}
+        self.assertEqual(hybrid.headroom(p, info), "selective")
+        info["agy"]["week"]["pace_target"] = info["agy"]["short"]["pace_target"] = 5
+        self.assertEqual(hybrid.headroom(p, info), "ample")
+        p["projected"]["short"] = 14
+        self.assertEqual(hybrid.headroom(p, info), "tight")
+
+    def test_specialists_only_when_tight_and_matched(self):
+        state = self.compare("前端布局")["snapshot"]
+        specialist = {
+            "id": "s",
+            "local": 99,
+            "parts": [{"client": "omp", "pool": "omp", "fit": 80, "scope": "full"}],
+        }
+        weak = {
+            "id": "w",
+            "local": 100,
+            "parts": [{"client": "omp", "pool": "omp", "fit": 56, "scope": "full"}],
+        }
+        state["options"].extend([weak, specialist])
+        hybrid.prioritize(state)
+        options = state["options"]
+        scores = {p["id"]: 1 for p in options}
+        scores.update(s=42, w=50)
+        self.assertEqual(hybrid.priority_order(options, scores)[0]["band"], "available")
+        for p in options:
+            for r in p["parts"]:
+                if r["pool"] in hybrid.PRIMARY_POOLS:
+                    r["projected"]["short"] = 7
+        hybrid.prioritize(state)
+        self.assertEqual(hybrid.priority_order(options, scores)[0]["id"], "s")
+        self.assertEqual(weak["band"], "secondary")
+        state["task"]["tags"].append("critical")
+        hybrid.prioritize(state)
+        self.assertEqual(specialist["band"], "secondary")
+        self.assertEqual(hybrid.priority_order(options, scores)[0]["band"], "selective")
+
+    def test_preference_and_wait_in_resource_bands(self):
+        args = main.parser().parse_args(["recommend", "--type", "build"])
+        screen = main.task_row(
+            {"next": "跨模块集成"}, self.inv, self.q, self.now, args, screening=True
+        )
+
+        def judge(root, state, deadline):
+            values = {p["id"]: 0 for p in state["options"]}
+            values["wait"] = 10
+            values[next(p["id"] for p in state["options"] if p["band"] == "pair")] = 30
+            values[
+                next(p["id"] for p in state["options"] if p["band"] == "available")
+            ] = 60
+            return values
+
+        def rank():
+            return hybrid.compare(
+                screen,
+                self.inv,
+                self.q,
+                self.now,
+                self.profile,
+                {},
+                Path("."),
+                text="跨模块集成",
+                allow=True,
+            )
+
+        with patch.object(hybrid.decision, "request", side_effect=judge):
+            v = rank()
+            self.assertEqual(v["plans"][0]["band"], "pair")
+            self.assertIn("first", v)
+            for compact in (True, False):
+                self.assertIn(
+                    "其他档最高偏好 60.0%",
+                    display.comparison({"hybrid": v}, compact),
+                )
+
+        def wait(*args):
+            scores = judge(*args)
+            scores.update({k: 0 for k in scores})
+            scores["wait"] = 100
+            return scores
+
+        with patch.object(hybrid.decision, "request", side_effect=wait):
+            self.assertNotIn("first", rank())

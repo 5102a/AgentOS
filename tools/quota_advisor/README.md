@@ -82,15 +82,13 @@ At least two eligible plans and a fresh snapshot are required. A single request
 goes through the separately verified local decisions client and its sole allowed
 model. No retry, chat fallback, or general-purpose API key. A valid preference
 may be reused for up to ten minutes with matching features, options, balances,
-evidence and reset buckets. Live constraints take precedence. A two-point
-near tie or a leading wait option defers the pick. A provider error falls back
+evidence and reset buckets. Live constraints take precedence. A near tie within two points in the preferred resource band or a leading wait option defers the pick. A provider error falls back
 to a visibly labelled local estimate. A failed eligibility check cannot turn
 into a grant.
 
 The decision request contains fixed task tags, capability evidence, anonymous
 pool readings, constraint reasons and options. It excludes raw text, workspace,
-project and task identifiers, accounts, credentials, baseline votes and local
-rankings. These quota and capability summaries are shared externally for scoring.
+project and task identifiers, accounts, credentials, baseline votes and numeric local scores. The judge sees the resource priority and projected capacity. These quota and capability summaries are shared externally for scoring.
 Comparison history keeps up to 500 foreground observations and no raw requests
 or replies. Client agreement does not measure task accuracy. Static cost priors
 are uncalibrated and do not reserve capacity. Do not train on predicted outcomes.
@@ -301,3 +299,28 @@ the primary pick, backups, project grants or training labels. No task text
 is accepted. To request one paid decision for the comparison replace
 '--no-score' with '--decide'. Vela model calls are never launched by this
 command. Its High label is a requested setting, not an effort attestation.
+
+## Strong model preference
+
+Apply authorization, payment controls, exact pins, available efforts, evidence
+and the existing hard reserve checks first. Rank surviving choices by resource
+band, then by the local score or the external preference within that band.
+Keep the wait check. A diagnostic Vela ranking never authorizes a route.
+
+Use the projected balance after the specific part of the task. Let pace be
+the percentage of time remaining until reset, bounded to 100. A primary pool
+is ample when its week has at least max(40, 0.60 × pace) percent left and its
+short window, if present, has at least max(25, 0.45 × pace) percent left.
+It is tight if its weekly projection is below max(weekly reserve + 8, 0.35 ×
+pace) or its short projection below max(15, 0.25 × pace). These are tunable
+starting assumptions. Between those levels prefer task fit and pace.
+
+Prefer a cross-pool decision and implementation pair for splittable work if
+both parts are ample and the implementer trails the lead by at most 15 fit
+points. Avoid splitting simple tasks. Preserve a tight primary pool for
+important decisions. For routine work a specialist with all requested axes,
+at least 55 fit points and within five of the best specialist can outrank
+a tight primary. Numeric thresholds are heuristics, not success rates.
+A surviving member of a pair is a possible solo replacement only when its
+whole-task plan independently qualified. Recheck current capacity before
+use. A true backup must use a disjoint pool.
