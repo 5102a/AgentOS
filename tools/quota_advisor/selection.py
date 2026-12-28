@@ -84,7 +84,7 @@ def spec(args):
         ):
             # A Vela-only request has no legacy execution client to display.
             return {"mode": "one", "count": 1, "strategy": "strong"}
-        return None
+        return {"mode": "auto", "count": 1, "strategy": "strong"}
     kind = args.select or ("top" if args.count is not None else "auto")
     n = (
         args.count
@@ -100,11 +100,9 @@ def spec(args):
             "单选和自动只返回一个方案，列表可选 1–7 个模型，协作可选 2–7 名成员"
         )
     if args.scenario is not None and (
-        args.project or not args.scenario.strip() or len(args.scenario) > 4000
+        args.task or not args.scenario.strip() or len(args.scenario) > 4000
     ):
-        raise ValueError("通用场景需要 1–4000 字，请勿同时指定项目")
-    if args.compare_vela:
-        raise ValueError("专项模型对照请单独查询")
+        raise ValueError("场景需要 1–4000 字，不能和已登记任务同时指定")
     return {"mode": kind, "count": n, "strategy": args.strategy or "strong"}
 
 

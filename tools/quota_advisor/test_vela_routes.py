@@ -66,7 +66,7 @@ class Vela(unittest.TestCase):
 
     def choose(self, *args, project=None):
         opts = main.parser().parse_args(
-            ["recommend", "--type", "batch", "--select", "one", *args]
+            ["route", "--type", "batch", "--select", "one", *args]
         )
         screen = main.task_row(
             {"project": project}, self.inv, self.q, self.now, opts, screening=True
@@ -87,7 +87,7 @@ class Vela(unittest.TestCase):
 
     def test_vela_pins_default_to_advisory_selection(self):
         for pin in (["--require", "vela"], ["--od-slot", "ultra"]):
-            opts = main.parser().parse_args(["recommend", "--type", "batch", *pin])
+            opts = main.parser().parse_args(["route", "--type", "batch", *pin])
             self.assertEqual(selection.spec(opts)["mode"], "one")
 
     def test_exact_matrix(self):

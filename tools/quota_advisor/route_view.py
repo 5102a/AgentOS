@@ -262,5 +262,5 @@ def page(rows, style, now):
 <div id="counts" aria-live="polite"></div><small id="performance"></small><p id="models"></p>
 <small>单击展开候选、额度与实绩。最高分对比仅纳入两侧分数完整且最高分唯一的多候选记录，不含等待项。一次推荐可含多名成员。相对偏好只在同次评分内可比。同一任务轮次只统计一次验收，无法推断是否采纳推荐。</small>
 <hr>{"".join(entry(row) for row in rows) or "尚无记录"}
-<footer>本地时间 · 页面展示生成时的快照，重新加载可查看更新。完整记录请用 <code>agentos recommend --history --json</code> 配合 <code>--limit</code> 查看。</footer>
+<footer>本地时间 · 页面展示生成时的快照，重新加载可查看更新。完整记录请用 <code>agentos route --history --json</code> 配合 <code>--limit</code> 查看。</footer>
 <script>{SCRIPT}</script></html>"""

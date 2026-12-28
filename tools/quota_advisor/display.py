@@ -74,10 +74,20 @@ def summary(data):
     lines = ["AgentOS · 仅推荐，不派单　" + clock(data["at"])]
     if data.get("route_id"):
         lines.append(
-            f"路由记录 #{data['route_id']} · 查看详情 agentos recommend --history --route-id {data['route_id']}"
+            f"路由记录 #{data['route_id']} · 查看详情 agentos route --history --route-id {data['route_id']}"
         )
     if data.get("history_error"):
         lines.append("路由记录或历史页更新失败，请核查本地历史")
+    if data.get("schema") == "agentos.route/v1":
+        lines.append(
+            "项目选型 · " + (data["role"] or "待分类") + " · " + data["size"]
+            if data["scope"] != "generic"
+            else "通用选型 · 未核对项目角色"
+        )
+        if data.get("execution_blockers"):
+            lines.append("执行限制 · " + " · ".join(data["execution_blockers"]))
+        if data.get("notice"):
+            lines.append(data["notice"])
     if "selection" in data:
         x = data["selection"]
         lines.append(
@@ -100,6 +110,12 @@ def summary(data):
                 )
         if any(p.get("band") == "gift_hold" for p in x.get("candidates", [])):
             lines.append("本轮保留 Ultra 赠额 · 专项未获明确评分支持")
+        if x.get("alternate"):
+            alt = next(p for p in x["candidates"] if p["id"] == x["alternate"])
+            lines.append("跨池备选 · " + option_text(alt))
+        for lost, ident in x.get("solo_after_loss", {}).items():
+            solo = next(p for p in x["candidates"] if p["id"] == ident)
+            lines.append(f"{lost} 不可用时复核单独接手 · " + option_text(solo))
         if x["shortfall"]:
             lines.append(f"缺 {x['shortfall']} 个，未用重复模型或不合格方案填充")
         if x["mode"] == "top" and x["shortfall"]:
@@ -142,7 +158,7 @@ def summary(data):
                     "5h " + window(row, "short"),
                     "7 天 " + window(row, "week"),
                     row["reason"] or "可参与排序",
-                    "Vela 可推荐 " + "、".join(row["vela_models"])
+                    "Vela 可查询 " + "、".join(row["vela_models"])
                     if row.get("vela_models")
                     else "",
                     *([row["gift_note"]] if row.get("gift_note") else []),
@@ -166,7 +182,9 @@ def summary(data):
         if data.get("paused"):
             lines.append("自动刷新已暂停，手动查询仍可用")
         if "active_count" in data:
-            lines.append(f"工作台已更新 {data['active_count']} 条进行中任务建议")
+            lines.append(
+                f"工作台已刷新 · {data['active_count']} 项进行中 · 选型请用 agentos route"
+            )
     else:
         if data.get("current"):
             lines.append("当前关联　" + name(data["current"]))
@@ -230,26 +248,11 @@ def card(key, x):
 
 
 def line(p):
-    first = p["recommendation"]
-    title = escape(p["project"] + " / " + p["task"]) if p.get("task") else p["label"]
-    label = p["label"] if p.get("task") else "中等规模"
-    if p.get("current"):
-        label += " · 当前 " + name(p["current"])
-    rows = "".join(
-        f"<p>{name(k)}　{escape(item['reason'])}</p>"
-        for k, item in p["reasons"].items()
-    )
-    warning = escape(" · ".join(p["blockers"]))
-    reason = escape(p["reasons"][first]["reason"]) if first else ""
-    estimate = (
-        f" · 预计消耗 {p['reasons'][first]['estimated_week_pp']} 个百分点"
-        if first and p["reasons"][first].get("estimated_week_pp") is not None
-        else ""
-    )
-    return f"""<section><div><b>{title}</b><small>{label}</small></div>
-    <div><small>原推荐</small><b class="pick">{name(first) if first else "暂不推荐"}</b><small>备选 {name(p["alternate"])}</small></div>
-    <div><details><summary>{reason or "查看原因"}{estimate}</summary>{rows or "单独核验，不走通用排序"}</details>
-    <small class="pick">{escape(comparison(p))}</small><small class="note">{warning}</small></div></section>"""
+    title = escape(p["project"] + " / " + p["task"])
+    current = name(p.get("current"))
+    last = escape(p.get("last_request", "尚未查询"))
+    return f"""<section><div><b>{title}</b><small>{escape(p["label"])} · 当前 {current}</small></div>
+        <div>最近查询 · 历史快照</div><div>{last}</div></section>"""
 
 
 STYLE = """
@@ -273,7 +276,7 @@ const tick=()=>{
  }
  const tip=document.getElementById('notice');
  if(n>=Number(tip.dataset.limit)){
-  tip.textContent='推荐已过期，以下仅为历史快照。请返回工作台首页查看最新建议。';
+  tip.textContent='额度快照已过期，请重新查询。';
   for(const item of document.querySelectorAll('.pick'))item.style.color='#82654a'
  }
 };tick();setInterval(tick,5000);
@@ -328,11 +331,11 @@ def dashboard(data, plans, examples):
 <p class="note">{escape(notice(data.get("opendesign_policy")))}</p>
 <div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
 {table(data)}
-<p>{escape(journal_text(data))}</p><p>{escape(history_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
+<p>{escape(journal_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
-<h2>通用任务参考</h2><small>原推荐与混合方案并行展示。偏好仅在同一次决策内比较，非成功率。自动刷新不发起模型评分。</small>{"".join(map(line, examples))}
+<small>仅展示本次任务最近一次主动查询的历史记录，额度刷新不重新选型。请用 agentos route 查询当前建议。</small>
 {meter_table(data)}{gemini_table(data)}{attention_table(data)}{outcome_table(data)}
-<footer><b>如何复查</b><p>任务实绩 <code>agentos feedback 项目 任务</code> · 按实际执行模型填写验收结果，未知用量不归因。</p><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
+<footer><b>如何复查</b><p>任务实绩 <code>agentos feedback 项目 任务</code> · 按实际执行模型填写验收结果，未知用量不归因。</p><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos route 项目 任务 --cached</code> · 仅显式 --decide 会请求模型评分，可能计费</p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗为预算估计，达到同类实耗样本门槛后校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
 <small>AGY 第三方组当前未绑定。OpenDesign 优先读取 Vela 实时预查，手动读数另行标明。仅套餐策略约束推荐。独立调用与网关执行仍须单独保护。OpenRouter 仅供专用判断。</small></footer>
@@ -422,7 +425,7 @@ def journal_text(data):
     if not stats:
         return ""
     n = stats["origin"]
-    return f"路由历史 · 最近 {stats['total']} 条 · 主动查询 {n.get('request', 0)} · 首页变化 {n.get('panel', 0)} · 详情见「额度详情 → 路由历史」"
+    return f"路由历史 · 最近 {stats['total']} 条 · 主动查询 {n.get('request', 0)} · 旧版首页记录 {n.get('panel', 0)} · 详情见「额度详情 → 路由历史」"
 
 
 def history_text(data):

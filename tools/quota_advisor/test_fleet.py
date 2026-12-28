@@ -317,9 +317,12 @@ class Fleet(unittest.TestCase):
         ):
             for cmd in (
                 ["quota"],
-                ["recommend", "--type", "batch", "--cached", "--require", "omp"],
+                ["route", "--type", "batch", "--cached", "--require", "omp"],
             ):
                 data = main.run(main.parser().parse_args(cmd), self.base)
+                if cmd[0] == "route":
+                    self.assertEqual(data["selection"]["status"], "wait")
+                    continue
                 self.assertEqual(len(data["opendesign_accounts"]), 5)
                 self.assertFalse(data["opendesign_policy"]["protected"])
                 self.assertIsNone(data.get("recommendation"))

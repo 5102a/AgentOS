@@ -35,12 +35,12 @@ class Journal(unittest.TestCase):
         }
 
     def history(self, *options):
-        return self.cmd("recommend", "--history", *options)
+        return self.cmd("route", "--history", *options)
 
     def test_queries_only_and_filters(self):
         for mode in ("one", "team", "top", "auto"):
             d = self.cmd(
-                "recommend",
+                "route",
                 "--scenario",
                 "实现前端 SECRET_MARK",
                 "--select",
@@ -74,9 +74,7 @@ class Journal(unittest.TestCase):
             patch.object(main, "collect", side_effect=AssertionError),
             patch.object(main, "write", side_effect=AssertionError),
         ):
-            d = main.run(
-                main.parser().parse_args(["recommend", "--history"]), self.root
-            )
+            d = main.run(main.parser().parse_args(["route", "--history"]), self.root)
         self.assertEqual(d["stats"]["total"], 0)
         self.assertFalse((self.root / log.FILE).exists())
 
@@ -125,7 +123,7 @@ class Journal(unittest.TestCase):
         for results in ([a, a], [{**a, "multiple": True}], [{**a, "end": None}]):
             self.assertEqual(log.stats(log.read(self.root, results))["rounds"], 0)
 
-    def test_classic_and_cache(self):
+    def test_route_and_cache(self):
         self.env.rec()
         self.env.rec()
         report = self.history()
@@ -133,7 +131,7 @@ class Journal(unittest.TestCase):
         self.assertEqual(report["stats"]["compared"], 2)
         self.assertEqual(report["stats"]["different"], 2)
         self.assertTrue(report["events"][0]["options"])
-        self.assertEqual(report["events"][0]["baseline"], "codex")
+        self.assertIsNone(report["events"][0]["baseline"])
         self.assertIn("agy", report["events"][0]["quota"])
 
     def test_import_limited_fields(self):
@@ -181,7 +179,7 @@ class Journal(unittest.TestCase):
     def test_failures(self):
         with patch.object(log, "save", side_effect=OSError("private")):
             d = self.env.rec("--no-score")
-        self.assertIn("first", d["hybrid"])
+        self.assertTrue(d["selection"]["selected"])
         self.assertTrue(d["history_error"])
         self.assertNotIn("private", display.summary(d))
 

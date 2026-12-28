@@ -75,38 +75,44 @@ class Shadow(unittest.TestCase):
             return main.run(main.parser().parse_args(argv), self.root)
 
     def rec(self, *argv):
-        return self.cmd("recommend", "--type", "architecture", *argv)
+        if not {"--no-score", "--local-only", "--cached"}.intersection(argv):
+            argv = (*argv, "--decide")
+        with patch("proposals.generate", side_effect=ValueError):
+            return self.cmd("route", "--type", "architecture", *argv)
 
     def test_parallel(self):
         row = self.rec()
         self.assertEqual(row["mode"], "observe")
-        self.assertEqual(row["recommendation"], "codex")
-        h = row["hybrid"]
-        self.assertEqual(h["first"], "p2")
+        h = row["selection"]
+        self.assertEqual(h["selected"][0]["id"], "p2")
         self.assertEqual(h["alternate"], "p1")
         self.assertIn("偏好 70", display.summary(row))
-        self.assertIn("缓存", self.rec()["hybrid"]["source"])
+        self.assertIn("缓存", self.rec()["selection"]["judge"])
         self.send.assert_called_once()
         self.q["agy"]["short"] = 2
-        h = self.rec()["hybrid"]
-        self.assertEqual(len(h["plans"]), 1)
+        h = self.rec()["selection"]
+        self.assertEqual(len(h["candidates"]), 1)
         self.assertNotIn("alternate", h)
-        self.assertIn("d", h["snapshot"]["blocked"])
+        self.assertIn("d", h["blocked"])
         self.send.assert_called_once()
 
     def test_history(self):
         self.rec()
         self.rec()
         result = self.cmd("quota", "--tick")
-        self.assertEqual(result["history"]["scored"], 1)
-        self.assertEqual(result["history"]["agree"], 0)
-        self.assertEqual(result["history"]["comparable"], 2)
-        self.assertIn("历史评分", display.history_text(result))
-        self.assertIn("历史评分", (self.desk / "额度面板.html").read_text())
+        self.assertEqual(result["history"]["scored"], 0)
+        self.assertEqual(self.cmd("route", "--history")["stats"]["total"], 2)
+        self.assertIn("agentos route", (self.desk / "额度面板.html").read_text())
         self.send.assert_called_once()
 
+    def snapshot(self):
+        screen = main.task_row(
+            {"next": "架构"}, self.inv, self.q, self.now, screening=True
+        )
+        return hybrid.build(screen, self.inv, self.q, self.now, self.profile)[0]
+
     def test_isolated_gateway(self):
-        state = self.rec("--cached")["hybrid"]["snapshot"]
+        state = self.snapshot()
         with (
             patch.object(decision, "private", side_effect=PermissionError),
             patch.object(decision.http.client, "HTTPConnection") as conn,
@@ -121,8 +127,8 @@ class Shadow(unittest.TestCase):
         self.rec("--local-only")
         self.cmd("quota", "--tick")
         self.cmd("quota", "--event")
-        self.assertIn("混合路由对照", (self.desk / "额度面板.html").read_text())
-        self.assertIn("原推荐", (self.desk / "额度与推荐.html").read_text())
+        self.assertIn("不重新选型", (self.desk / "额度面板.html").read_text())
+        self.assertNotIn("原推荐", (self.desk / "额度与推荐.html").read_text())
         self.send.assert_not_called()
 
     def test_shadow_failure_cannot_change_plans(self):
@@ -130,10 +136,8 @@ class Shadow(unittest.TestCase):
             before = self.rec("--cached", "--no-score")
             with patch.object(main.cost_meter, "refresh", side_effect=ValueError()):
                 after = self.rec("--cached", "--no-score")
-        self.assertEqual(before["hybrid"], after["hybrid"])
-        self.assertEqual(before["recommendation"], after["recommendation"])
-        self.assertTrue(after["codex_meter"]["error"])
-        self.assertNotIn("codex_meter", json.dumps(before["hybrid"]))
+        self.assertEqual(before["selection"], after["selection"])
+        self.assertNotIn("codex_meter", json.dumps(before["selection"]))
         self.send.assert_not_called()
 
     def test_blockers_and_review(self):
@@ -144,14 +148,18 @@ class Shadow(unittest.TestCase):
             ["--type", "hold"],
             ["--type", "media"],
         ]:
-            self.assertFalse(self.rec(*extra)["hybrid"]["plans"])
+            self.assertFalse(
+                self.rec(*extra).get("selection", {}).get("candidates", [])
+            )
         self.send.assert_not_called()
-        h = self.rec("--type", "review", "--author", "agy")["hybrid"]
-        self.assertEqual([p["parts"][0]["client"] for p in h["plans"]], ["codex"])
+        h = self.rec("--type", "review", "--author", "agy")["selection"]
+        self.assertEqual([p["parts"][0]["client"] for p in h["candidates"]], ["codex"])
 
     def test_grants(self):
         self.assertFalse(
-            self.cmd("recommend", "demo", "--type", "build")["hybrid"]["plans"]
+            self.cmd("route", "demo", "--type", "build")
+            .get("selection", {})
+            .get("candidates", [])
         )
         self.inv["spaces"]["demo"] = {
             "agents": ["codex", "agy"],
@@ -159,7 +167,9 @@ class Shadow(unittest.TestCase):
             "read": True,
         }
         self.assertFalse(
-            self.cmd("recommend", "demo", "--type", "build")["hybrid"]["plans"]
+            self.cmd("route", "demo", "--type", "build")
+            .get("selection", {})
+            .get("candidates", [])
         )
         self.send.assert_not_called()
 
@@ -172,8 +182,8 @@ class Shadow(unittest.TestCase):
     def test_combo_and_minimum(self):
         self.q["codex"]["week"] = 22
         self.persist()
-        row = self.cmd("recommend", "--type", "build", "--focus", "debug", "--cached")
-        opts = row["hybrid"]["plans"]
+        row = self.cmd("route", "--type", "build", "--focus", "debug", "--cached")
+        opts = row.get("selection", {}).get("candidates", [])
         self.assertTrue(any(len(p["parts"]) == 2 for p in opts))
         for p in opts:
             self.assertEqual(len({r["pool"] for r in p["parts"]}), len(p["parts"]))
@@ -185,33 +195,31 @@ class Shadow(unittest.TestCase):
     def test_resets_and_stale(self):
         self.q["codex"]["at"] -= 121
         self.q["agy"]["short_reset"] = self.now
-        self.assertFalse(self.rec()["hybrid"]["plans"])
+        self.assertFalse(self.rec().get("selection", {}).get("candidates", []))
         self.send.assert_not_called()
 
     def test_low_only(self):
         for row in self.profile["models"].values():
             row["efforts"] = ["low"]
         self.persist()
-        self.assertFalse(self.rec()["hybrid"]["plans"])
+        self.assertFalse(self.rec().get("selection", {}).get("candidates", []))
         self.send.assert_not_called()
 
     def test_expiry(self):
         self.profile["review_at"] = self.now + 90
         self.persist()
-        self.assertEqual(
-            self.rec("--cached")["hybrid"]["snapshot"]["ultra_unlimited"], "excluded"
-        )
+        self.assertEqual(self.snapshot()["ultra_unlimited"], "excluded")
 
     def test_wait(self):
         self.send.return_value = {"p1": 15, "p2": 5, "p3": 10, "wait": 70}
-        self.assertNotIn("first", self.rec()["hybrid"])
+        self.assertFalse(self.rec()["selection"]["selected"])
 
     def test_failure(self):
         self.send.side_effect = RuntimeError("hide-this")
         row = self.rec()
-        self.assertIn("不可用", row["hybrid"]["source"])
+        self.assertIn("不可用", row["selection"]["judge"])
         self.assertNotIn("hide-this", str(row))
-        self.assertEqual(row["recommendation"], "codex")
+        self.assertEqual(row["selection"]["selected"][0]["parts"][0]["client"], "codex")
         self.send.assert_called_once()
 
     def test_contract(self):
@@ -236,7 +244,7 @@ class Shadow(unittest.TestCase):
     def test_mismatch(self):
         self.inv["clients"]["codex"]["matches"] = False
         self.inv["clients"]["agy"]["model"] = "different"
-        self.assertFalse(self.rec()["hybrid"]["plans"])
+        self.assertFalse(self.rec().get("selection", {}).get("candidates", []))
 
     def test_no_raw_text(self):
         task = {
@@ -266,18 +274,21 @@ class Shadow(unittest.TestCase):
         self.profile["models"]["b"]["scores"]["delivery"] = 40
         self.profile["models"]["c"]["scores"]["delivery"] = 50
         self.persist()
-        self.cmd("recommend", "--type", "batch")
+        self.cmd("route", "--type", "batch")
         self.send.assert_not_called()
 
     def test_changed_grant(self):
         live = {**self.inv, "roles": {"changed": True}}
         with (
             patch.object(main, "inventory", side_effect=[self.inv, live]),
+            patch("proposals.generate", side_effect=ValueError),
             patch.object(main, "collect", return_value=self.q),
         ):
             row = main.run(
-                main.parser().parse_args(["recommend", "--type", "architecture"]),
+                main.parser().parse_args(
+                    ["route", "--decide", "--type", "architecture"]
+                ),
                 self.root,
             )
-        self.assertNotIn("first", row["hybrid"])
+        self.assertFalse(row["selection"]["selected"])
         self.assertFalse((self.root / "route-cache.json").exists())

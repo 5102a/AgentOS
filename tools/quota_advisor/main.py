@@ -18,6 +18,7 @@ import gemini_meter
 import hybrid
 import outcomes
 import policy
+import project_route
 import receipts
 import route_log
 import route_view
@@ -145,10 +146,21 @@ def parser():
         hybrid.FOCUS,
         (*hybrid.LEVELS, hybrid.PERSISTENT),
     )
-    for cmd in ("quota", "recommend"):
+    for cmd in ("quota", "route"):
         a = sub.add_parser(
-            cmd, help="查看额度" if cmd == "quota" else "只给建议，不执行"
+            cmd,
+            allow_abbrev=False,
+            help="查看额度" if cmd == "quota" else "只给建议，不执行",
         )
+        if cmd == "route":
+            a.description = (
+                "按需查询 · 默认本地评估，不派单。项目或任务名称按登记填写。"
+            )
+            a.add_argument(
+                "--stdin",
+                action="store_true",
+                help="从标准输入读取脱敏场景，最多 4000 字",
+            )
         refresh = a.add_mutually_exclusive_group()
         refresh.add_argument(
             "--refresh", action="store_true", help="立即刷新可自动查询的额度"
@@ -186,7 +198,9 @@ def parser():
             a.add_argument("task", nargs="?", type=identifier)
             a.add_argument("--type", choices=KINDS)
             a.add_argument(
-                "--size", choices=["small", "medium", "large"], default="medium"
+                "--size",
+                choices=["small", "medium", "large"],
+                default=None if cmd == "route" else "medium",
             )
             a.add_argument(
                 "--priority",
@@ -214,23 +228,15 @@ def parser():
                 choices=hybrid.FOCUS,
                 help="iterative 表示有验收标准的多轮任务，critical 表示单次关键判断。仅用于混合推荐",
             )
-            a.add_argument(
-                "--compare-vela",
-                action="store_true",
-                help="仅通用类型，另列 Vela 套餐模型对照。仅 --decide 触发外部评分",
-            )
             mode = a.add_mutually_exclusive_group()
             mode.add_argument(
                 "--decide",
                 action="store_true",
-                help="请求 D1.3 评分。新选型模式还会请求 DeepSeek 1214 生成候选，可能计费",
+                help="请求 D1.3 评分。多候选时会请求 DeepSeek 1214 生成候选，可能计费",
             )
             mode.add_argument(
                 "--no-score", action="store_true", help="仅做本地比较，不发起决策请求"
             )
-    sub.choices[
-        "recommend"
-    ].epilog = "启用混合对照时，主动查询的复杂或接近方案可能产生一次 OpenRouter 决策费用。--cached 只读缓存，--no-score 不新增评分。"
     return p
 
 
@@ -241,13 +247,17 @@ def task_row(task, inv, q, now, args=None, *, screening=False):
     if (
         screening
         and auto == "unknown"
-        and re.search(r"迁移|调优|迭代修正|migrat", task.get("next", ""), re.IGNORECASE)
+        and re.search(
+            r"迁移|调优|迭代修正|前端|页面|布局|交互|组件|联调|migrat|frontend",
+            task.get("next", ""),
+            re.IGNORECASE,
+        )
     ):
         kind = "build"
     if args:
         kind = args.type or kind
         opts = {
-            "size": args.size,
+            "size": args.size or project_route.classify_size(task.get("next", "")),
             "priority": args.priority,
             "author": args.author,
             "pin": "vela" if getattr(args, "od_slot", None) else args.require,
@@ -415,21 +425,6 @@ def feedback(args, root, desk, q, now):
         raise SystemExit("反馈未保存 · " + safe) from None
 
 
-def trial_allowed(args):
-    return args.type in ("build", "batch", "research", "architecture") and not any(
-        (
-            args.cached,
-            args.local_only,
-            args.task,
-            args.project,
-            args.require,
-            args.od_slot,
-            args.model,
-            args.effort,
-        )
-    )
-
-
 def journal(root, desk, data, task, args, q, started):
     if args.cached or args.local_only:
         return data
@@ -443,6 +438,9 @@ def journal(root, desk, data, task, args, q, started):
             round((time.monotonic() - started) * 1000),
             "request",
         )
+        event["schema"] = data["schema"]
+        if task.get("id"):
+            event["task_updated"] = task.get("updated")
         with route_log.database(root, True) as db:
             ident = route_log.save(db, event)
         data["route_id"] = ident
@@ -471,9 +469,20 @@ def calculate(args, root, conf):
             args.cached = True
         if args.resume:
             (root / "paused").unlink(missing_ok=True)
-    if args.cmd == "recommend" and args.history:
+    if args.cmd == "route" and args.history:
         return route_log.report(root, args, load(root / "outcomes.json", []))
-    request = selection.spec(args) if args.cmd == "recommend" else None
+    request = selection.spec(args) if args.cmd == "route" else None
+    task = {}
+    if request:
+        task = {"project": args.project}
+        if args.task:
+            task = load(desk / "tasks" / args.project / args.task / "task.json")
+            if not task or task["project"] != args.project or task["id"] != args.task:
+                raise ValueError()
+        if args.scenario:
+            task["next"] = args.scenario
+        if classify(task.get("next", "")) == "local" or args.type == "local":
+            args.local_only = True
     old = load(root / "quota.json", {})
     if args.cmd == "feedback":
         return feedback(args, root, desk, old, now)
@@ -507,7 +516,7 @@ def calculate(args, root, conf):
             ),
             ("router",): lambda: router(Path(conf["router_key"])),
         }
-        if args.cmd == "recommend":
+        if args.cmd == "route":
             auto.pop(("router",))  # A decision needs no general-purpose wallet key.
         candidates = register(od, old, auto)
         if (od / "target.json").is_file() and not (
@@ -564,8 +573,7 @@ def calculate(args, root, conf):
         if routes:
             guard["expires"] = min(p.expires for p in routes.values())
     if (
-        not getattr(args, "compare_vela", False)
-        and not getattr(args, "local_only", False)
+        not getattr(args, "local_only", False)
         and getattr(args, "type", None) != "local"
         and getattr(args, "require", None) in (None, "vela")
     ):
@@ -625,7 +633,7 @@ def calculate(args, root, conf):
             results = {"error": True}
             profile["outcomes"] = []
 
-    learning = None
+    learning = agy_learning = None
     meter = {}
     if profile and not results.get("error"):
         try:
@@ -636,7 +644,7 @@ def calculate(args, root, conf):
         except Exception:  # noqa: BLE001 - isolate the shadow observer
             meter = {"error": True}
 
-    agy_learning, agy_meter = None, {}
+    agy_meter = {}
     if profile and not results.get("error"):
         try:
             agy_learning, _, agy_meter = gemini_meter.refresh(
@@ -649,28 +657,29 @@ def calculate(args, root, conf):
         except Exception:  # noqa: BLE001 - isolate both observers and route scoring
             agy_meter = {"error": True}
 
-    def parallel(task, cli=None, kind=None):
-        row = (
-            task_row(task, inv, q, now, cli) if not kind else suggest(kind, inv, q, now)
-        )
-        if profile is None:
-            return row
+    if request:
+        started = time.monotonic()
+        if not args.size:
+            args.size = project_route.classify_size(task.get("next", ""))
+        screen = task_row(task, inv, q, now, args, screening=True)
+        advisory = project_route.local_fit(screen, inv, task)
+        online = args.decide and not (args.cached or args.local_only or args.no_score)
+        if any(b != "通用估算，未检查具体项目" for b in screen["blockers"]):
+            online = False
+        failure = {
+            **request,
+            "selected": [],
+            "shortfall": request["count"],
+            "status": "wait",
+            "generator": "—",
+            "judge": "—",
+            "reason": "输入、权限或评分校验失败",
+        }
         try:
-            screen = (
-                task_row(task, inv, q, now, cli, screening=True)
-                if not kind
-                else suggest(kind, inv, q, now, screening=True)
-            )
-            allow = bool(
-                cli
-                and not cli.cached
-                and not cli.local_only
-                and not cli.no_score
-                and not cli.compare_vela
-                and (cli.decide or profile.get("score_on_recommend") is True)
-            )
-            result = hybrid.compare(
-                screen,
+            if not profile:
+                raise ValueError()
+            chosen = selection.recommend(
+                advisory,
                 inv,
                 q,
                 now,
@@ -678,13 +687,17 @@ def calculate(args, root, conf):
                 cache,
                 root,
                 text=task.get("next", ""),
-                focus=cli.focus if cli else None,
-                allow=allow,
-                force=bool(cli and cli.decide),
+                focus=args.focus,
+                request=request,
+                online=online,
             )
-            row["hybrid"] = result
-            if result["source"] == "D1.3 Ultra":
-                # Refresh grants after the round trip, before publishing any model choice.
+            if (
+                args.task
+                and load(desk / "tasks" / args.project / args.task / "task.json")
+                != task
+            ):
+                raise ValueError()
+            if (online or args.project) and chosen.get("candidates"):
                 live = inventory(conf, root)
                 if (
                     any(
@@ -692,212 +705,64 @@ def calculate(args, root, conf):
                         for k in ("clients", "spaces", "roles")
                     )
                     or (
-                        cli.task
-                        and load(desk / "tasks" / cli.project / cli.task / "task.json")
+                        args.task
+                        and load(
+                            desk / "tasks" / args.project / args.task / "task.json"
+                        )
                         != task
                     )
-                    or not vela_routes.unchanged(od, inv.get("vela_routes"))
-                    or not ultra_gift.unchanged(od, inv.get("gift_advice"))
-                    or int(time.time()) >= result["until"]
+                    or (
+                        online and not vela_routes.unchanged(od, inv.get("vela_routes"))
+                    )
+                    or (online and not ultra_gift.unchanged(od, inv.get("gift_advice")))
+                    or int(time.time()) >= chosen["until"]
                 ):
                     raise ValueError()
-                write(root / "route-cache.json", dict(list(cache.items())[-40:]))
-        except Exception:  # noqa: BLE001 - keep the baseline independent
-            row["hybrid"] = {
-                "source": "混合评分暂停",
-                "plans": [],
-                "reason": "输入或评分校验失败",
-            }
-        try:
-            row["budget_comparison"] = cost_meter.preview(learning, row["hybrid"])
-        except Exception:  # noqa: BLE001 - never replace a valid recommendation
-            row["budget_comparison"] = []
-        if agy_learning:
-            try:
-                row["gemini_comparison"] = gemini_meter.preview(
-                    agy_learning, row["hybrid"]
-                )
-            except Exception:  # noqa: BLE001 - preserve ranking
-                row["gemini_comparison"] = {}
-        return row
-
-    if args.cmd == "recommend":
-        task = {"project": args.project}
-        if args.task:
-            task = load(desk / "tasks" / args.project / args.task / "task.json")
-            if not task or task["project"] != args.project or task["id"] != args.task:
-                raise ValueError()
-        if request:
-            started = time.monotonic()
-            if args.scenario:
-                task["next"] = args.scenario
-            screen = task_row(task, inv, q, now, args, screening=True)
-            online = args.decide and not (
-                args.cached or args.local_only or args.no_score
-            )
-            failure = {
-                **request,
-                "selected": [],
-                "shortfall": request["count"],
-                "status": "wait",
-                "generator": "—",
-                "judge": "—",
-                "reason": "输入、权限或评分校验失败",
-            }
-            try:
-                if not profile:
-                    raise ValueError()
-                chosen = selection.recommend(
-                    screen,
-                    inv,
-                    q,
-                    now,
-                    profile,
-                    cache,
-                    root,
-                    text=task.get("next", ""),
-                    focus=args.focus,
-                    request=request,
-                    online=online,
-                )
-                if online and chosen.get("candidates"):
-                    live = inventory(conf, root)
-                    if (
-                        any(
-                            live.get(k) != inv.get(k)
-                            for k in ("clients", "spaces", "roles")
-                        )
-                        or (
-                            args.task
-                            and load(
-                                desk / "tasks" / args.project / args.task / "task.json"
-                            )
-                            != task
-                        )
-                        or not vela_routes.unchanged(od, inv.get("vela_routes"))
-                        or not ultra_gift.unchanged(od, inv.get("gift_advice"))
-                        or int(time.time()) >= chosen["until"]
-                    ):
-                        raise ValueError()
-                    if chosen["judge"] == "D1.3 Ultra" or chosen.get("proposed_axes"):
-                        write(
-                            root / "route-cache.json", dict(list(cache.items())[-40:])
-                        )
-            except Exception:  # noqa: BLE001 - no upstream output
-                chosen = failure
-            return journal(
-                root,
-                desk,
-                {
-                    "mode": "observe",
-                    "at": now,
+                if online and (
+                    chosen["judge"] == "D1.3 Ultra" or chosen.get("proposed_axes")
+                ):
+                    write(root / "route-cache.json", dict(list(cache.items())[-40:]))
+        except Exception:  # noqa: BLE001 - no upstream output
+            chosen = failure
+        # Shadow meters consume the same candidate set; they cannot replace the pick.
+        preview = {
+            "plans": chosen.get("candidates", []),
+            "snapshot": {
+                "task": {
                     "kind": screen["kind"],
-                    "label": screen["label"],
-                    "selection": chosen,
-                },
-                task,
-                args,
-                q,
-                started,
-            )
-        if (
-            args.task
-            and not args.cached
-            and not args.local_only
-            and task.get("state") == "active"
-            and profile
-            and not results.get("error")
-            and (args.type or args.focus or args.size != "medium")
-        ):
-            try:
-                record = outcomes.observe(
-                    rows, task, desk / "tasks" / args.project / args.task, q, now
-                )
-                if record["result"] == "pending" and not record.get("model"):
-                    if args.type in hybrid.DEFAULTS:
-                        record["kind"] = args.type
-                    if args.focus and record.get("focus") != "swarm":
-                        record["focus"] = args.focus
-                    if args.size != "medium":
-                        record["size"] = args.size
-                    write(db, rows[-500:])
-            except (ValueError, KeyError, TypeError, OSError):
-                results = {"error": True}
-        started = time.monotonic()
-        result = parallel(task, args)
-        if args.compare_vela:
-            result["vela_comparison"] = {"status": "对照不可用"}
-            if trial_allowed(args) and result.get("hybrid", {}).get("snapshot"):
-                try:
-                    result["vela_comparison"] = hybrid.compare_vela(
-                        result["hybrid"], root, q, decide=args.decide
-                    )
-                except Exception:  # noqa: BLE001 - isolate optional preview
-                    result["vela_comparison"] = {"status": "对照校验失败"}
-        elif not args.cached and not args.local_only and "hybrid" in result:
-            try:
-                path = root / "route-comparisons.json"
-                samples = load(path, [])
-                h = result["hybrid"]
-                pick = next((p for p in h["plans"] if p["id"] == h.get("first")), None)
-                # Observations are paired predictions, never training labels.
-                samples.append(
-                    {
-                        "at": now,
-                        "kind": result["kind"],
-                        "size": result["size"],
-                        "priority": result["priority"],
-                        "baseline": result["recommendation"],
-                        "hybrid": [
-                            [r["client"], r["model"], r["scope"]] for r in pick["parts"]
-                        ]
-                        if pick
-                        else [],
-                        "efforts": [r["effort"] for r in pick["parts"]] if pick else [],
-                        "source": h["source"],
-                        "preference": pick["preference"] if pick else None,
-                        "alternate": next(
-                            (
-                                p["parts"][0]["model"]
-                                for p in h["plans"]
-                                if p["id"] == h.get("alternate")
-                            ),
-                            None,
-                        ),
-                        "latency_ms": round((time.monotonic() - started) * 1000),
-                    }
-                )
-                write(path, samples[-500:])
-            except (OSError, ValueError, TypeError, AttributeError):
-                result["comparison_log_error"] = True
-        result["outcomes"] = results
-        result["codex_meter"] = meter
-        result["gemini_meter"] = agy_meter
-        result["at"] = now
-        result["opendesign_policy"] = guard
-        result["opendesign_accounts"] = accounts
-        result["sources"] = {
-            key: {
-                fld: v.get(fld)
-                for fld in (
-                    "at",
-                    "state",
-                    "week",
-                    "short",
-                    "reset",
-                    "short_reset",
-                    "source",
-                    "funding",
-                    "check",
-                    "task_check",
-                    "covered",
-                )
-            }
-            for key, v in q.items()
-            if key in CLIENTS
+                    "size": screen["size"],
+                    "tags": chosen.get("features", {}).get("tags", []),
+                }
+            },
         }
-        result["inventory_error"] = bool(inv.get("error"))
-        return journal(root, desk, result, task, args, q, started)
+        comparisons = {}
+        for key, module, learner in (
+            ("budget_comparison", cost_meter, learning),
+            ("gemini_comparison", gemini_meter, agy_learning),
+        ):
+            if learner:
+                try:
+                    comparisons[key] = module.preview(learner, preview)
+                except Exception:  # noqa: BLE001 - meter failure is non-blocking
+                    comparisons.setdefault("meter_errors", []).append(key)
+        return journal(
+            root,
+            desk,
+            {
+                "mode": "observe",
+                "at": now,
+                "kind": screen["kind"],
+                "label": screen["label"],
+                "selection": chosen,
+                **comparisons,
+                **project_route.describe(screen, request, chosen, online, args),
+                "current": screen.get("current"),
+            },
+            task,
+            args,
+            q,
+            started,
+        )
     data = {
         "mode": "observe",
         "at": now,
@@ -920,43 +785,20 @@ def calculate(args, root, conf):
             data["history"] = {}
     if not args.cached or args.pause:
         tasks = active(desk)
-        plans = [parallel(task) for task in tasks]
+        plans = [project_route.mirror(t) for t in tasks]
         try:
-            starts = (
-                {r["task"]: r["start"] for r in rows if r.get("end") is None}
-                if profile and not results.get("error")
-                else {}
-            )
-            with route_log.database(root, True) as db:
-                for task, plan in zip(tasks, plans, strict=True):
-                    if profile and not args.cached and not inv.get("error"):
-                        item = route_log.record(plan, task, None, q, now, None, "panel")
-                        if item["task_key"] in starts:
-                            item["round_start"] = starts[item["task_key"]]
-                        if plan.get("hybrid", {}).get("source") != "混合评分暂停":
-                            route_log.save(db, item)
+            if not inv.get("error"):
+                project_route.last_requests(root, tasks, plans)
             data["routing_stats"] = publish_history(root, desk)
         except Exception:  # noqa: BLE001 - independent of the panel
             data["history_error"] = True
-        examples = [
-            parallel({}, kind=k) for k in ("architecture", "research", "batch", "build")
-        ]
         data["active_count"] = len(plans)
-        data["hybrid_until"] = min(
-            [now + TTL]
-            + [
-                p["hybrid"]["until"]
-                for p in plans + examples
-                if "until" in p.get("hybrid", {})
-            ]
-        )
         write(
             root / "recommendations.json",
             {
                 "at": now,
                 "mode": "observe",
                 "plans": plans,
-                "examples": examples,
                 "codex_meter": meter,
                 "gemini_meter": agy_meter,
                 "history": data.get("history", {}),
@@ -965,8 +807,8 @@ def calculate(args, root, conf):
                 "opendesign_accounts": accounts,
             },
         )
-        write(desk / "额度面板.html", panel(data, plans, examples))
-        write(desk / "额度与推荐.html", dashboard(data, plans, examples))
+        write(desk / "额度面板.html", panel(data, plans, []))
+        write(desk / "额度与推荐.html", dashboard(data, plans, []))
         # Bounded, anonymous observations for auditing future tuning. No task content or paths.
         try:
             path = root / "observations.json"
@@ -1008,6 +850,11 @@ def main():
     os.umask(0o077)
     p = parser()
     args = p.parse_args()
+    if args.cmd == "route":
+        try:
+            project_route.prepare(args, sys.stdin)
+        except ValueError as exc:
+            p.error(str(exc))
     if (
         args.cmd == "quota"
         and not args.manual_od
@@ -1015,24 +862,24 @@ def main():
     ):
         p.error("请配合 --manual-od 使用")
     if (
-        args.cmd == "recommend"
+        args.cmd == "route"
         and args.od_slot
         and (args.history or args.require not in (None, "vela"))
     ):
         p.error("--od-slot 只能用于 Vela 推荐")
-    if args.cmd == "recommend" and args.history:
+    if args.cmd == "route" and args.history:
         if (
             args.project
-            or args.scenario
+            or args.scenario is not None
             or args.decide
             or args.refresh
-            or args.compare_vela
+            or args.stdin
             or args.count is not None
         ):
             p.error("历史查询只读，不能与新任务、刷新或评分混用")
         if args.limit < 1 or (args.days is not None and args.days < 1):
             p.error("历史查询天数和条数须为正整数")
-    elif args.cmd == "recommend":
+    elif args.cmd == "route":
         if (
             any(
                 v is not None
@@ -1046,13 +893,11 @@ def main():
             selection.spec(args)
         except ValueError as exc:
             p.error(str(exc))
-    if args.cmd == "recommend" and not (
+    if args.cmd == "route" and not (
         args.type or args.task or args.scenario or args.history
     ):
-        p.error("请指定 项目 任务 或 --type")
-    if args.cmd == "recommend" and args.compare_vela and not trial_allowed(args):
-        p.error("Vela 对照仅适用于无项目、无限定的在线通用开发、批量、调研和架构类型")
-    if args.cmd == "recommend" and args.decide and (args.cached or args.local_only):
+        p.error("请指定项目和任务，或使用 --stdin、--scenario、--type")
+    if args.cmd == "route" and args.decide and (args.cached or args.local_only):
         p.error("离线查询不允许请求决策评分")
     while True:
         data = run(args, HERE)

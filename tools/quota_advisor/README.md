@@ -4,7 +4,7 @@ Optional Python 3.11+ operator tool for an existing local Python workbench. It r
 
 ## Wiring
 
-The trusted operator installs main.py, policy.py, sources.py, opendesign_billing.py, panel.py, selection.py, proposals.py and display.py in a private quota-advisor directory adjacent to the local workbench script. Keep home.js alongside bridge.py when building the adapter. The bridge.patch function returns a modified copy of a supported workbench source and rejects incompatible templates. Keep a backup, review the diff and replace the script atomically. To disconnect, restore the backup after checking for intervening edits and regenerate the local dashboard. The runtime and its policy files do not need restoration.
+The trusted operator installs main.py, project_route.py, policy.py, sources.py, opendesign_billing.py, panel.py, selection.py, proposals.py and display.py in a private quota-advisor directory adjacent to the local workbench script. Keep home.js alongside bridge.py when building the adapter. The bridge.patch function returns a modified copy of a supported workbench source and rejects incompatible templates. Keep a backup, review the diff and replace the script atomically. To disconnect, restore the backup after checking for intervening edits and regenerate the local dashboard. The runtime and its policy files do not need restoration.
 
 The adapter expects a private settings.json (directory mode 0700, files mode 0600). The following are field names only. Never put a real configuration in source control.
 
@@ -16,13 +16,13 @@ The adapter expects a private settings.json (directory mode 0700, files mode 060
 | router_key | Path to a private operator-owned OpenRouter key file. The advisor queries only the official credits and current-key endpoints, without redirects |
 | od_week_value | Weekly program value for sizing gift-funded work. The legacy od_verified flag is ignored. |
 
-Use agentos quota --help and agentos recommend --help. Successful start, update, release and status calls submit an asynchronous refresh after the desk lock is released. Polling with --watch is foreground only. The local homepage checks its sandboxed panel every ten seconds while visible and on returning to the overview. The panel shares only its layout height and revision with the parent. Both scripts are pinned with CSP hashes. No web listener is needed. The detailed report is a separate static snapshot.
+Use agentos quota --help and agentos route --help. Successful start, update, release and status calls submit an asynchronous refresh after the desk lock is released. Polling with --watch is foreground only. The local homepage checks its sandboxed panel every ten seconds while visible and on returning to the overview. The panel shares only its layout height and revision with the parent. Both scripts are pinned with CSP hashes. No web listener is needed. The detailed report is a separate static snapshot.
 
 For continuous monitoring, configure a per-user macOS LaunchAgent with RunAtLoad, ProcessType Background and StartInterval 90. Pass an absolute trusted Python interpreter followed by -I, -B, the absolute installed main.py path, quota and --tick as separate ProgramArguments. This runs even with the page closed. Ticks check readings due within 105 seconds to cover the next interval and page refresh. The original two-minute freshness limit still applies. Events and ticks share a lock and check the pause marker inside it. Use agentos quota --pause or --resume to suspend or resume both triggers. Manual queries remain available. To remove periodic sampling, unload the job from the user GUI domain and archive its plist before restoring the previous adapter.
 
 The sources are queried without task data. Only the operator's local task metadata is classified. Unknown type, missing review author, forced-client unavailability, conditional billing or stale quota can suppress ranking. A technical ranking can coexist with execution blockers. The caller must not discard blockers or use this output as an execution plan. Numeric costs are illustrative priors. Quota percentages belong to separate windows and must not be added.
 
-Cache and output files are atomic. The observation log keeps up to 1000 aggregate samples without task text, project names or account IDs. The latest recommendations and private dashboard include active task identifiers. Keep them local. Do not turn observation data into a spend estimate without reconciling concurrent outside use.
+Cache and output files are atomic. The observation log keeps up to 1000 aggregate samples without task text, project names or account IDs. The latest task mirrors and private dashboard include active task identifiers. Keep them local. Do not turn observation data into a spend estimate without reconciling concurrent outside use.
 
 ## Test
 
@@ -52,49 +52,32 @@ Enrollment uses a short-lived local device-login receiver, isolated AMR_HOME per
 
 The private workspace_checks map links workspace digests to the digests of reviewed, masked console prefixes. Match these independently against prefix_checks. Never infer a gateway account from a login slot number. The dashboard shows the two labels separately. A missing or ambiguous review leaves the key unconfirmed. Update the private model target when the mapped routing pool changes. Refresh the review after any rotation. The wallet column reports a Vela preview, which cannot authorize a route.
 
-## Hybrid comparison (operator opt-in)
+## One advisory interface
 
-Install hybrid.py and decision.py alongside the other Python modules including
-fleet.py and plan_only.py. Without an owner-only routing.json the existing
-recommendation is the only result. This profile holds the reviewed model map
-outside the repository. Decision wording is loaded from an owner-only
-decision-template.json containing instructions and wait strings. Each model has a client, reviewed parent bindings, pools,
-supported efforts, per-axis scores and optional tested effort and Go multiplier.
-Use an empty effort list where the requested level is unverified. Set review_at
-to a conservative Unix timestamp for the next promotional entitlement review.
-The comparator does not infer free usage. OpenDesign execution still needs the exact
-binding, positive account-specific protection and fresh plan checks. No
-OpenDesign gifts, API wallet, other execution providers or shadow dispatch.
+Use `agentos route` for every new request and `agentos route --history`
+for inspection. Upgrade an existing advisor adapter using bridge.add_route.
+The old recommend verb and standalone comparison option are retired. Old
+comparison and panel records remain available for historical analysis.
+Dashboard and lifecycle refreshes collect quota and feedback and only
+display the last explicit request for an unchanged active task. They
+never score, select or append decision records.
 
-The original recommendation and alternate remain authoritative for existing
-readers. The separate hybrid object contains available plans and a relative
-preference or a local heuristic. Only the operator can act on these suggestions.
-An option may describe just the key decision, leaving implementation pending.
-Current client bindings remain unchanged. A suggested variant or effort would
-need a manual switch. A second pool is required for a quota backup.
+Install hybrid.py, decision.py, route_log.py and route_view.py alongside
+the other modules. Keep the reviewed model map in private routing.json.
+Missing configuration yields wait. Model bindings, supported efforts,
+pool identity, capability scores and entitlement review timestamps must
+come from reviewed evidence. No output permits dispatch or reserves quota.
+The local result uses one selection object in the agentos.route/v1 schema.
+Use a different pool for a quota backup. A surviving primary can take over
+only if an independent whole-task candidate qualifies.
 
-For a preview use `agentos recommend --cached --type build --focus integration --json`.
-Use --no-score to refresh quota without new inference. The homepage, scheduled
-checks, task events, local-only and cached queries never call the model. A
-foreground recommendation can use paid scoring for a difficult or close choice
-when score_on_recommend is true. Otherwise --decide explicitly requests scoring.
-At least two eligible plans and a fresh snapshot are required. A single request
-goes through the separately verified local decisions client and its sole allowed
-model. No retry, chat fallback, or general-purpose API key. A valid preference
-may be reused for up to ten minutes with matching features, options, balances,
-evidence and reset buckets. Live constraints take precedence. A near tie within two points in the preferred resource band or a leading wait option defers the pick. A provider error falls back
-to a visibly labelled local estimate. A failed eligibility check cannot turn
-into a grant.
-
-The decision request contains fixed task tags, capability evidence, anonymous
-pool readings, constraint reasons and options. It excludes raw text, workspace,
-project and task identifiers, accounts, credentials, baseline votes and numeric local scores. The judge sees the resource priority and projected capacity. These quota and capability summaries are shared externally for scoring.
-Comparison history keeps up to 500 foreground observations and no raw requests
-or replies. Client agreement does not measure task accuracy. Static cost priors
-are uncalibrated and do not reserve capacity. Do not train on predicted outcomes.
-To disable paid automatic comparison set score_on_recommend to false in the
-private profile. To disable the entire shadow view move the profile aside and
-let the normal refresh regenerate the dashboard.
+Preview with `agentos route --cached --type build --focus integration --json`.
+Only an explicit --decide request may ask for model inference. The legacy
+score_on_recommend setting is ignored. Never transmit project text, account
+identifiers or credentials. Use the private decision-template.json and
+reviewed candidate generation settings. Keep D1.3 preference separate from
+acceptance rates. The passive usage meters can observe the same plans
+without affecting the choice.
 
 ## Actual task feedback
 
@@ -270,7 +253,7 @@ the swarm focus and one without it.
 ## Checking a constrained recommendation
 
 For an exact candidate use the canonical model id and effort, e.g.
-'agentos recommend --cached --type build --model gemini-4-neon --effort high'.
+'agentos route --cached --type build --model gemini-4-neon --effort high'.
 The client filter alone permits variants. The two optional flags constrain
 every part of a plan including the backup. An explicit text restriction such
 as "Use Gemini 4 Neon High only" is also recognized. Prefer the structured
@@ -284,21 +267,8 @@ can use extra-high reasoning. Iteration with validation is still required
 for Persistent. A coordinated run and a single-worker run belong to separate
 cohorts for quality, duration and both shadow meters.
 
-The local fast path now uses a two-point trigger for ordinary comparisons.
-Large, complex, critical, split and materially conflicting choices can still
-request a decision. A three-point or larger competence gap to the local winner
-counts as a conflict. The existing uncertainty check on returned preferences
-is separate. Dashboard refresh never buys a decision. External validation via
-a different provider is not an OMP binding or a final acceptance outcome.
-
-For a separate capability comparison use
-'agentos recommend --type build --focus frontend --compare-vela --no-score'.
-This manual view checks fresh Ultra funding previews for named variants.
-The ranking is advisory only, excludes missing evidence, and cannot change
-the primary pick, backups, project grants or training labels. No task text
-is accepted. To request one paid decision for the comparison replace
-'--no-score' with '--decide'. Vela model calls are never launched by this
-command. Its High label is a requested setting, not an effort attestation.
+For a Vela-specific selection use `agentos route --type build --require vela`.
+A requested effort is not an effort attestation. Review funding separately.
 
 ## Strong model preference
 
@@ -327,7 +297,7 @@ use. A true backup must use a disjoint pool.
 
 ## Explicit selection requests
 
-Use `agentos recommend` with a registered project and task, a generic
+Use `agentos route` with a registered project and task, a generic
 `--type`, or a generic `--scenario`. A scenario is classified locally.
 Do not include secrets in command arguments. The new selection surface returns
 a recommendation in `selection` with status `ok`, `partial` or `wait`.
@@ -341,7 +311,7 @@ The latter may include choices below the wait threshold.
 | --select team -n 2 | One complete two-member allocation, or wait |
 | --select auto | One complete single or split choice from the existing hybrid policy |
 
-The current allowlist has seven model IDs. The top default is three and
+Request up to seven entries per list or team. The top default is three and
 team defaults to two. Supplying only -n implies top. Team checks sum the
 full projected costs by shared pool except for already priced key stages.
 One lead per subset is considered with supporting roles ordered by local
@@ -351,8 +321,8 @@ Use --strategy strong (default), fit or conserve for local ranking and to
 guide the judge within each capacity band. Independent requires different
 pools. Explicit model and effort constraints still apply to every member.
 
-New selection requests stay local unless --decide is explicit. Classic
-queries and the homepage retain their previous behavior. With multiple
+New selection requests stay local unless --decide is explicit. The homepage
+mirrors prior queries without generating options. With multiple
 options, the online path uses a fresh Vela Ultra funding check and one
 isolated DeepSeek V4.1 Flash 1214 proposal turn, followed by D1.3 Ultra
 scoring. Install the matching trusted OpenCode binary as opendesign/opencode
@@ -383,15 +353,14 @@ and validation statistics separate. Verify filtering, keyboard controls,
 unknown values, empty and failed reads, escaped content and narrow layouts.
 
 Install route_log.py and route_view.py alongside the advisor modules.
-Use `agentos recommend --history` for an offline report. Combine --days,
+Use `agentos route --history` for an offline report. Combine --days,
 --type, --focus, --select, --strategy, --model, --effort, --origin, --status
 or --different with --json. --route-id retrieves an event. --limit applies
 to details after computing totals across the filtered history. The private
 SQLite journal is append-only in normal operation. Back it up with the
 advisor state. The page displays at most the latest 1,000 entries. Protect
 it as local operational metadata. Cached and local-only lookups, history
-queries, and generic workbench examples create no events. Foreground
-recommendations and changed active-task suggestions have distinct origins.
+queries and dashboard refreshes create no events. The panel origin only occurs in historical records.
 Trial rankings have no selected execution model. A task digest and timestamp
 can match one known completed interval in the current outcome ledger.
 Count each linked round once. This does not establish adoption or causation.
@@ -413,11 +382,11 @@ Go profiles support DeepSeek V4.1 Flash 1214, Kimi K3.2 Flash and MiniMax M4.
 Ultra also supports GLM-5.4. Each subscription has one shared budget across
 its models. No promotional or unlimited coverage is inferred.
 
-Use `agentos recommend --type batch --require vela --no-score` for one pick.
+Use `agentos route --type batch --require vela --no-score` for one pick.
 Add `--select top -n 4` for alternatives or `--select team -n 4 --strategy independent`
 for distinct pools. Narrow a request with `--od-slot ultra --model glm-5.4`.
 Unpinned hybrid requests keep the strong-model policy. The original OMP
-execution checks and the isolated `--compare-vela` diagnostic are unchanged.
+execution checks remain in force. Use --require vela for advisory options.
 The dashboard and history separate Vela suggestions from execution grants.
 High is requested only. A funding preview cannot rule out wallet fallback.
 No model runs as a result of account refresh or local selection. Explicit
@@ -445,7 +414,7 @@ wallet funding. Check the actual payment source before any manual use.
 For large or explicitly complex work require an aligned specialty and
 at least 78 points with a three-point lead over other subscription models
 on the same axes, before quota adjustments. Example queries include
-`agentos recommend --type build --size large --focus maintenance --select one --no-score`
+`agentos route --type build --size large --focus maintenance --select one --no-score`
 and the same command with `--focus frontend`. At most one Claude candidate
 survives. No team, bulk, sustained or conserve request may include it.
 No model pin bypasses a guard. Legacy OMP and automatic dispatch remain off.
@@ -473,3 +442,25 @@ permissions, exact models, quota windows and gift eligibility before reuse.
 A planner cache hit avoids a request. Only provider-reported cached input
 tokens are evidence of a model-side cache read. Never infer a billing discount
 from latency, or record a regression probe as a completed delivery.
+
+### On-demand project routing
+
+Use the shared CLI as the client interface. Keep the existing workbench,
+native invocation, task lifecycle and global client settings unchanged.
+`agentos route PROJECT TASK --json` uses the registered next step.
+Before creating a task, use `agentos route PROJECT --stdin --json` with
+a short description on standard input. Without a project the result is a
+generic estimate. Use the existing select, strategy, author, model and
+effort flags. Only an explicit online decision can ask an external model.
+The local recommendation history stores structured choices, not task text.
+Use `--cached` to avoid refresh and history writes.
+
+A registered project with a matching role can get a local suitability
+estimate even when worktree reading or native execution is unavailable.
+The estimate is based on task registry metadata and uses the intersection
+of workspace, role and client allowlists. Keep every execution constraint
+visible, forbid online inference for a blocked project, and return no
+model on missing roles, unknown projects, sensitive operations or stale
+inputs. The response never grants execution. No caller should dispatch a
+model from the output. This planning view is isolated from legacy
+recommendations, dispatch, workspace grants and client authentication.

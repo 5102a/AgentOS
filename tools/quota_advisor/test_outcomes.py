@@ -333,7 +333,7 @@ class Results(unittest.TestCase):
         q["agy"] = {**q["codex"], "short": 95, "short_reset": self.now + 1200}
         main.write(self.root / "quota.json", q)
         main.write(self.root / "routing.json", self.profile)
-        cmd = main.parser().parse_args(["recommend", "--type", "build", "--cached"])
+        cmd = main.parser().parse_args(["route", "--type", "build", "--cached"])
 
         def trial():
             with (
@@ -341,9 +341,9 @@ class Results(unittest.TestCase):
                 patch.object(hybrid.decision, "request", side_effect=AssertionError),
             ):
                 r = main.run(cmd, self.root)
-                return r["recommendation"], r["hybrid"]["plans"][0]["parts"][0][
-                    "client"
-                ]
+                return r["execution_allowed"], r["selection"]["selected"][0]["parts"][
+                    0
+                ]["client"]
 
         old = trial()
         self.assertEqual(old[1], "codex")

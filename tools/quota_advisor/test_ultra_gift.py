@@ -95,7 +95,7 @@ class Gift(unittest.TestCase):
     def choose(self, *args, text="", size="large", focus="maintenance", kind="build"):
         a = main.parser().parse_args(
             [
-                "recommend",
+                "route",
                 "--select",
                 "one",
                 "--type",

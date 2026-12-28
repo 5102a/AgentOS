@@ -59,7 +59,7 @@ class Routing(unittest.TestCase):
         self.profile = {"models": self.models, "review_at": self.now + 10000}
 
     def compare(self, text, *opts):
-        args = main.parser().parse_args(["recommend", "--type", "build", *opts])
+        args = main.parser().parse_args(["route", "--type", "build", *opts])
         screen = main.task_row(
             {"next": text}, self.inv, self.q, self.now, args, screening=True
         )
@@ -119,7 +119,7 @@ class Routing(unittest.TestCase):
 
     def test_default_binding_pin(self):
         task = {"next": "只用 Gemini Helium High"}
-        args = main.parser().parse_args(["recommend", "--type", "build"])
+        args = main.parser().parse_args(["route", "--type", "build"])
         row = main.task_row(task, self.inv, self.q, self.now, args)
         self.assertIsNone(row["recommendation"])
         self.assertIsNone(row["alternate"])
@@ -235,10 +235,10 @@ class Routing(unittest.TestCase):
             ["--type", "review"],
             ["demo"],
         ):
-            args = main.parser().parse_args(
-                ["recommend", "--compare-vela", "--type", "build", *arg]
-            )
-            self.assertFalse(main.trial_allowed(args))
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                main.parser().parse_args(
+                    ["route", "--compare-vela", "--type", "build", *arg]
+                )
 
     def test_strong_pair_and_recovery(self):
         v = self.compare("跨模块集成")
@@ -303,7 +303,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(hybrid.priority_order(options, scores)[0]["band"], "selective")
 
     def test_preference_and_wait_in_resource_bands(self):
-        args = main.parser().parse_args(["recommend", "--type", "build"])
+        args = main.parser().parse_args(["route", "--type", "build"])
         screen = main.task_row(
             {"next": "跨模块集成"}, self.inv, self.q, self.now, args, screening=True
         )

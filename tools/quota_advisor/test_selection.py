@@ -28,7 +28,7 @@ class Requests(unittest.TestCase):
         self.addCleanup(mock.stop)
 
     def route(self, *args):
-        return self.env.cmd("recommend", "--type", "build", *args)["selection"]
+        return self.env.cmd("route", "--type", "build", *args)["selection"]
 
     def test_shape(self):
         for args in (
@@ -37,12 +37,15 @@ class Requests(unittest.TestCase):
             ("-n", "0"),
             ("-n", "8"),
             ("--scenario", " "),
-            ("--select", "top", "--compare-vela"),
+            ("demo", "job", "--scenario", "实现功能"),
         ):
             with self.assertRaises(ValueError):
-                selection.spec(main.parser().parse_args(["recommend", *args]))
-        self.assertIsNone(
-            selection.spec(main.parser().parse_args(["recommend", "--type", "build"]))
+                selection.spec(main.parser().parse_args(["route", *args]))
+        self.assertEqual(
+            selection.spec(main.parser().parse_args(["route", "--type", "build"]))[
+                "mode"
+            ],
+            "auto",
         )
 
     def test_local_one_top_and_independent(self):
@@ -176,7 +179,7 @@ class Requests(unittest.TestCase):
 
     def test_cli_team(self):
         row = self.env.cmd(
-            "recommend", "--scenario", "实现前端布局", "--select", "team", "--no-score"
+            "route", "--scenario", "实现前端布局", "--select", "team", "--no-score"
         )
         self.assertIn("方案与接口", display.summary(row))
         self.assertEqual(row["mode"], "observe")
@@ -221,7 +224,7 @@ class Requests(unittest.TestCase):
     def test_no_dispatch_on_ambiguous_or_unverified_context(self):
         for label in ("生成视频", "只在本地调研", "部署上线"):
             result = self.env.cmd(
-                "recommend", "--scenario", label, "--select", "one", "--decide"
+                "route", "--scenario", label, "--select", "one", "--decide"
             )
             self.assertEqual(result["selection"]["status"], "wait")
         self.env.send.assert_not_called()

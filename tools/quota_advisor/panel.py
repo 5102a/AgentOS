@@ -8,15 +8,13 @@ from html import escape
 from display import (
     attention_table,
     card,
-    comparison,
     gemini_text,
-    history_text,
     journal_text,
     meter_text,
     name,
     valid_until,
 )
-from fleet import LABEL, table
+from fleet import table
 from outcomes import describe as outcomes_text
 from plan_only import notice
 from policy import LABELS
@@ -51,7 +49,7 @@ function tick(){
  }
  if(now>=+root.dataset.limit || now<+root.dataset.at){
   root.classList.add('stale');
-  statusLine.textContent='快照已过期，等待更新后再推荐';
+  statusLine.textContent='额度快照已过期，等待更新';
   statusLine.className='warn';
  }
 }
@@ -67,27 +65,12 @@ def digest(script):
     return base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
 
 
-def pick(plan):
-    first = plan["recommendation"]
-    if not first:
-        return "暂不推荐"
-    return name(first) + (
-        " · " + LABEL[plan["opendesign_slot"]]
-        if first == "omp" and plan.get("opendesign_slot")
-        else ""
-    )
-
-
 def task(plan):
-    current = name(plan["current"]) if plan.get("current") else "未指定"
-    other = name(plan["alternate"])
-    reason = plan["reasons"].get(plan["recommendation"], {}).get("reason", "")
-    note = " · ".join(plan["blockers"])
     title = escape(plan["project"] + " / " + plan["task"])
+    last = escape(plan.get("last_request", "尚未查询"))
     return f"""<div class="task">
-<div><b>{title}</b><small>{escape(plan["label"])} · 当前 {current}</small></div>
-<div><small>原推荐</small><b class="pick">{pick(plan)}</b><small>备选 {other}</small></div>
-<div><b class="pick">{escape(comparison(plan))}</b><small>{escape(reason)}</small><small class="note">{escape(note)}</small></div></div>"""
+<div><b>{title}</b><small>{escape(plan["label"])} · 当前 {name(plan.get("current"))}</small></div>
+<div>最近查询 · 历史快照</div><div>{last}</div></div>"""
 
 
 def panel(data, plans, examples):
@@ -95,27 +78,22 @@ def panel(data, plans, examples):
     when = datetime.fromtimestamp(data["at"]).strftime("%m-%d %H:%M:%S")
     mode = "自动刷新已暂停" if data["paused"] else "自动刷新"
     cards = "".join(card(k, q.get(k, {})) for k in LABELS if k != "third")
-    types = "".join(
-        f'<div><small>{escape(p["label"])}</small><b class="pick">原推荐 · {pick(p)}</b><small>{escape(comparison(p, True))}</small></div>'
-        for p in examples
-    )
     rows = "".join(map(task, plans)) or "<small>暂无进行中任务</small>"
     message = "客户端登记读取失败，已暂停推荐" if data["inventory_error"] else ""
     if data["inventory_error"]:
-        rows = types = ""
+        rows = ""
     note = "OpenRouter 仅供专用判断"
     content = f"""<header><h2>额度监控</h2><small><b>{mode}</b>　{when} 更新</small></header>
 <div class="grid">{cards}</div>
 <small class="note" style="margin-top:9px">{escape(notice(data.get("opendesign_policy")))}</small>
 {table(data)}
 <div class="head"><h2>调度推荐 · {len(plans)} 项进行中</h2><span id="fresh">{message}</span><small>仅推荐，不自动派单</small></div>
-{rows}<div class="types">{types}</div>
+{rows}
 <small style="margin-top:8px">{escape(journal_text(data))}</small>
-<small>{escape(history_text(data))}</small>
 <small>{escape(outcomes_text(data.get("outcomes")))}</small>{attention_table(data, 3)}
 <small>{escape(meter_text(data))}</small>
 <small>{escape(gemini_text(data))}</small>
-<small style="margin-top:8px">混合路由对照 · 本地分与模型偏好分开显示，偏好不代表成功率 · 自动刷新不调用评分模型 · {note}</small>"""
+<small style="margin-top:8px">模型选型仅用 agentos route · 本页自动更新额度和历史记录，不重新选型 · {note}</small>"""
     limit = valid_until(data)
     revision = digest(f"{limit}:{content}:{STYLE}:{SCRIPT}")
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">

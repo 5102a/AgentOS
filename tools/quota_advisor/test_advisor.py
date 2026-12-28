@@ -81,7 +81,7 @@ class Advisor(unittest.TestCase):
             "OpenRouter",
             "demo / sample",
             "仅推荐",
-            "读仓与分析",
+            "agentos route",
         ):
             self.assertIn(label, html)
         self.assertNotIn(self.task["next"], html)
@@ -290,14 +290,14 @@ class Advisor(unittest.TestCase):
         )
 
     def test_preview(self):
-        args = main.parser().parse_args(["recommend", "demo", "sample", "--cached"])
+        args = main.parser().parse_args(["route", "demo", "sample", "--cached"])
         before = self.path.read_bytes()
         with (
             patch.object(main, "inventory", return_value=self.inv),
             patch.object(main, "collect", side_effect=AssertionError),
         ):
             result = main.run(args, self.root)
-        self.assertEqual(result["recommendation"], "codex")
+        self.assertEqual(result["selection"]["status"], "wait")
         self.assertEqual(result["current"], "agy")
         self.assertNotIn("private-example", json.dumps(result))
         self.assertEqual(self.path.read_bytes(), before)
@@ -334,7 +334,7 @@ class Advisor(unittest.TestCase):
             self.assertEqual(f.stat().st_mode & 0o777, 0o600)
             self.assertNotIn("private-example", f.read_text())
         plans = main.load(self.root / "recommendations.json")["plans"]
-        self.assertEqual(plans[0]["recommendation"], "codex")
+        self.assertIsNone(plans[0]["recommendation"])
         plans[0]["task"] = "<script>inject"
         self.assertNotIn("<script>inject", display.line(plans[0]))
 

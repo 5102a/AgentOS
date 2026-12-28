@@ -86,7 +86,7 @@ def patch(text):
     text = text.replace(
         end, end.removesuffix("    return 0") + REFRESH + "    return 0"
     )
-    text = add_observation(integrate(text))
+    text = add_route(add_observation(integrate(text)))
     compile(text, "workbench", "exec")
     return text
 
@@ -134,3 +134,23 @@ def add_observation(text):
     )
     compile(text, "workbench", "exec")
     return text
+
+
+def add_route(text):
+    """Patch only the existing operator passthrough and top-level help."""
+    marker = "    if args and args[0] in ('quota','recommend','feedback'):"
+    option = (
+        "    cmds.add_parser('recommend',help='按项目任务或类型给出建议，不执行任务')"
+    )
+    if (
+        text.count(marker) != 1
+        or text.count(option) != 1
+        or "cmds.add_parser('route'" in text
+    ):
+        raise ValueError("unsupported route adapter")
+    result = text.replace(marker, marker.replace("'recommend'", "'route'")).replace(
+        option,
+        "    cmds.add_parser('route',help='按需查询模型、思考强度、备选、组合及历史，只推荐不派单')",
+    )
+    compile(result, "workbench", "exec")
+    return result
