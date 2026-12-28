@@ -177,6 +177,11 @@ def count(usage):
     return n if type(n) is int and 0 <= n < 10**12 else None
 
 
+def observed_mode(client, model, effort):
+    # A recorded long-running mode is independent of the recommendation ladder.
+    return (client, model, effort) == ("codex", "gpt-6.3-astra", "persistent")
+
+
 def normalize(client, data, catalog):
     session = None
     if client == "agy":
@@ -214,12 +219,13 @@ def normalize(client, data, catalog):
         return None
     spec = catalog.get(model, {})
     valid = spec.get("client") == client
+    supported = effort in LEVELS or observed_mode(client, model, effort)
     item = {
         "event": "call",
         "client": client,
         "model": model if valid else None,
-        "effort": effort if effort in LEVELS else None,
-        "unsupported": effort is not None and effort not in LEVELS,
+        "effort": effort if supported else None,
+        "unsupported": effort is not None and not supported,
         "tokens": tokens,
         "ok": data.get("status") in (None, "completed", "success")
         if client != "codex"
@@ -468,6 +474,13 @@ def bind(r, entries, metadata, profile):
         any(e.get("unsupported") for e in good)
         or len(efforts) != 1
         or not efforts.issubset(spec["efforts"])
+        and not (
+            all(
+                observed_mode(r["actor"], model, e.get("effort"))
+                for e in good + metadata
+            )
+            and spec["pools"] == ["codex"]
+        )
     ):
         r["candidate_model"] = model
         return

@@ -286,7 +286,16 @@ def update(r, args, profile):
             raise ValueError("模型未列入白名单")
         if "pool" not in r and len(spec["pools"]) == 1:
             r["pool"] = spec["pools"][0]
-        if r.get("pool") not in spec["pools"] or r.get("effort") not in spec["efforts"]:
+        observed_only = (
+            receipts.observed_mode(r.get("actor"), r["model"], r.get("effort"))
+            and r.get("model_source") in ("turn_usage", "client_hook")
+            and spec["client"] == r["actor"]
+            and r.get("pool") == "codex"
+            and not (args.model or args.effort or args.pool)
+        )
+        if r.get("pool") not in spec["pools"] or (
+            r.get("effort") not in spec["efforts"] and not observed_only
+        ):
             raise ValueError("请核实实际额度池和思考强度")
     if (
         not 0 < r.get("seconds", 1) <= 315360000
@@ -372,6 +381,7 @@ def stats(rows, kind, size, tags):
                     r.get("seconds", r["active_seconds"])
                     for r in good
                     if r.get("seconds", r["active_seconds"]) > 0
+                    and ("seconds" in r or not r.get("shared_interval"))
                 ]
                 info["verified_seconds_n"] = sum("seconds" in r for r in good)
             else:
@@ -441,7 +451,11 @@ def summary(rows):
         "first_pass": sum(r["result"] == "pass" and not r["reworks"] for r in checked),
         "known": len(checked),
         "usage": sum("week_pp" in r or "short_pp" in r for r in usable),
-        "timed": sum(r.get("seconds", r["active_seconds"]) > 0 for r in usable),
+        "timed": sum(
+            r.get("seconds", r["active_seconds"]) > 0
+            and ("seconds" in r or not r.get("shared_interval"))
+            for r in usable
+        ),
     }
 
 

@@ -200,6 +200,76 @@ class Results(unittest.TestCase):
         self.stage(120, "review")
         self.assertFalse(outcomes.observed(self.see(120, 74)))
 
+    def test_persistent_receipts_are_not_candidates(self):
+        model = "gpt-6.3-astra"
+        self.profile["models"][model] = {**self.spec, "bindings": [model]}
+        main.write(self.root / "routing.json", self.profile)
+        r = self.closed()
+        event = {"model": model, "effort": "persistent", "tokens": 18}
+        outcomes.receipts.bind(r, [], [event], self.profile)
+        self.assertEqual(r["effort"], "persistent")
+        main.write(self.root / "outcomes.json", self.rows)
+        result = self.feedback("--result", "pass", "--reworks", "0")
+        self.assertTrue(result["learnable"])
+        self.assertEqual(result["confirm"], ["额度独占"])
+        rows = [dict(r, task=str(i), result="pass") for i in range(4)]
+        self.assertEqual(outcomes.summary(rows)["groups"][0]["n"], 4)
+        inv = {"clients": {"codex": {"matches": True, "model": model}}}
+        q = self.q(180)
+        screen = policy.suggest("build", inv, q, self.now, screening=True)
+        baseline = hybrid.build(screen, inv, q, self.now, self.profile)[0]
+        self.profile["outcomes"] = rows
+        state = hybrid.build(screen, inv, q, self.now, self.profile)[0]
+        self.assertEqual(baseline, state)
+        self.assertTrue(state["options"])
+        self.assertNotIn("persistent", json.dumps(state))
+        self.assertFalse(self.feedback("--result", "pending")["learnable"])
+
+    def test_persistent_requires_exact_client_and_evidence(self):
+        model = "gpt-6.3-astra"
+        self.profile["models"][model] = self.spec
+        event = {"model": model, "effort": "persistent"}
+        for evidence in [
+            [dict(event, model="alpha")],
+            [event, dict(event, effort="high")],
+            [event, dict(event, effort=None)],
+        ]:
+            r = {"actor": "codex"}
+            outcomes.receipts.bind(r, [], evidence, self.profile)
+            self.assertNotIn("effort", r)
+        r = self.closed()
+        r.update(
+            model=model, pool="codex", effort="persistent", model_source="operator"
+        )
+        args = main.parser().parse_args(["feedback", "demo", "job", "--result", "pass"])
+        with self.assertRaises(ValueError):
+            outcomes.update(r, args, self.profile)
+        raw = {
+            "hook_event_name": "PostModelRequest",
+            "model": model,
+            "reasoning_effort": "persistent",
+            "status": "completed",
+        }
+        _, hook = outcomes.receipts.normalize("codex", raw, self.profile["models"])
+        self.assertEqual(hook["effort"], "persistent")
+        self.assertFalse(hook["unsupported"])
+        outcomes.receipts.bind(r := {"actor": "codex"}, [hook], [], self.profile)
+        self.assertEqual(r["effort"], "persistent")
+
+    def test_shared_interval_is_not_cost_or_latency(self):
+        r = self.closed()
+        r.update(
+            shared_interval=True,
+            model="alpha",
+            pool="codex",
+            effort="high",
+            result="pass",
+        )
+        self.assertEqual(outcomes.summary([r])["timed"], 0)
+        self.assertEqual(outcomes.summary([r])["groups"][0]["seconds_n"], 0)
+        r["seconds"] = 78
+        self.assertEqual(outcomes.summary([r])["groups"][0]["seconds"], 78)
+
     def test_learning(self):
         base = self.closed()
         base.update(

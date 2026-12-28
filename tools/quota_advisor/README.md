@@ -170,3 +170,14 @@ Manual feedback takes precedence. Only explicit operator verdicts or configured
 evidence are accepted. Environment markers help suppress client self-reports
 but are not an authentication boundary. Resubmission after a return counts as
 the same task outcome. Repeated observations do not create additional samples.
+
+### Historical Persistent runs
+
+A Codex client receipt or turn usage record can establish GPT-6.3 Astra's
+Persistent mode. Its own historical group supports acceptance, correction,
+retraction, and performance statistics. Never infer a standard reasoning level
+from a thread's current setting. Keep Persistent outside the recommendation
+ladder, comparison timings, and the decision payload. For historical tasks
+that shared a session interval, omit the shared token counters and mark
+`shared_interval` so the observed wall time cannot calibrate task duration.
+Independent verified durations can still be recorded.

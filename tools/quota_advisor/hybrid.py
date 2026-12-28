@@ -120,7 +120,12 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     pools = {k: pool_info(k, q.get(k), now) for k in POOLS}
     caps = profile["models"]
     history = outcomes.stats(
-        profile.get("outcomes", []), task["kind"], task["size"], task["tags"]
+        # Observation-only modes must not skew cross-model timing or enter
+        # the decision snapshot when they cannot be recommended.
+        [r for r in profile.get("outcomes", []) if r.get("effort") in LEVELS],
+        task["kind"],
+        task["size"],
+        task["tags"],
     )
     deadline = now + TTL
     for k, p in pools.items():
