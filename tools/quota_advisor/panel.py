@@ -7,6 +7,7 @@ from html import escape
 
 from display import card, comparison, history_text, name, valid_until
 from fleet import LABEL, table
+from outcomes import describe as outcomes_text
 from plan_only import notice
 from policy import LABELS
 
@@ -100,6 +101,7 @@ def panel(data, plans, examples):
 <div class="head"><h2>调度推荐 · {len(plans)} 项进行中</h2><span id="fresh">{message}</span><small>仅推荐，不自动派单</small></div>
 {rows}<div class="types">{types}</div>
 <small style="margin-top:8px">{escape(history_text(data))}</small>
+<small>{escape(outcomes_text(data.get("outcomes")))}</small>
 <small style="margin-top:8px">混合路由对照 · 本地分与模型偏好分开显示，偏好不代表成功率 · 自动刷新不调用评分模型 · {note}</small>"""
     limit = valid_until(data)
     revision = digest(f"{limit}:{content}:{STYLE}:{SCRIPT}")

@@ -8,11 +8,12 @@ import hashlib
 import re
 from pathlib import Path
 
-CLI = """    if args and args[0] in ('quota','recommend'):
+CLI = """    if args and args[0] in ('quota','recommend','feedback'):
         tool=Path(__file__).with_name('quota-advisor')/'main.py'
         os.execv(sys.executable,[sys.executable,'-I','-B',str(tool),*args])
 """
-OPTIONS = """    cmds.add_parser('quota',help='查看额度及用量窗口，使用 quota --help 查询')
+OPTIONS = """    cmds.add_parser('feedback',help='登记任务验收、返工与实耗')
+    cmds.add_parser('quota',help='查看额度及用量窗口，使用 quota --help 查询')
     cmds.add_parser('recommend',help='按项目任务或类型给出建议，不执行任务')
 """
 REFRESH = """    if op in ('start','update','status','release'):

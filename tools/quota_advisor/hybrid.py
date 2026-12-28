@@ -6,6 +6,7 @@ import re
 import time
 
 import decision
+import outcomes
 from fleet import GO, SLOTS, select
 from sources import TTL, number, status
 
@@ -88,7 +89,7 @@ def pool_info(slot, x, now):
     return {"state": "有效", **windows}
 
 
-def budget(info, client, cost, priority):
+def budget(info, client, cost, priority, short_cost=None):
     if info["state"] != "有效":
         return None
     margins = []
@@ -97,7 +98,9 @@ def budget(info, client, cost, priority):
         if k not in info:
             continue
         w = info[k]
-        after = w["left"] - cost * mul
+        after = w["left"] - (
+            short_cost if k == "short" and short_cost is not None else cost * mul
+        )
         if after < (0 if priority == "urgent" else line):
             return None
         left[k] = round(after, 3)
@@ -116,6 +119,9 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     task = task_features(screen, text, focus)
     pools = {k: pool_info(k, q.get(k), now) for k in POOLS}
     caps = profile["models"]
+    history = outcomes.stats(
+        profile.get("outcomes", []), task["kind"], task["size"], task["tags"]
+    )
     deadline = now + TTL
     for k, p in pools.items():
         if p["state"] != "有效":
@@ -169,7 +175,25 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         for k in slots:
 
             def option(scope, cost, k=k, client=client, m=m, levels=levels, fit=fit):
-                b = budget(pools[k], client, cost, task["priority"])
+                effort = (
+                    "max"
+                    if difficult and urgent
+                    else "xhigh"
+                    if difficult
+                    else "medium"
+                    if task["size"] == "small"
+                    else "high"
+                )
+                effort = max(
+                    (e for e in levels if LEVELS.index(e) <= LEVELS.index(effort)),
+                    key=LEVELS.index,
+                    default=levels[0],
+                )
+                evidence = history.get(f"{m}/{effort}/{k}") if scope == "full" else None
+                delta = outcomes.adjustment(evidence, history)
+                short_cost = outcomes.estimate(evidence, "short_pp", cost * 2)
+                cost = outcomes.estimate(evidence, "week_pp", cost)
+                b = budget(pools[k], client, cost, task["priority"], short_cost)
                 if b is None:
                     return None
                 if client == "omp":
@@ -185,22 +209,9 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                         != k
                     ):
                         return None
-                effort = (
-                    "max"
-                    if difficult and urgent
-                    else "xhigh"
-                    if difficult
-                    else "medium"
-                    if task["size"] == "small"
-                    else "high"
-                )
-                effort = max(
-                    (e for e in levels if LEVELS.index(e) <= LEVELS.index(effort)),
-                    key=LEVELS.index,
-                    default=levels[0],
-                )
                 score = (
                     fit
+                    + delta
                     + max(-15, min(8, b["pace_margin"] * 0.24))
                     + (2 if task["current"] == client else 0)
                 )
@@ -211,6 +222,9 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                     "effort": effort,
                     "scope": scope,
                     "fit": round(fit, 1),
+                    "experience_delta": delta,
+                    "week_estimate_pp": cost,
+                    "short_estimate_pp": short_cost if "short" in pools[k] else None,
                     "local": round(score, 2),
                     **b,
                 }
@@ -276,7 +290,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         "blocked": blocked,
         "options": options,
         "weekly_cost_pp_prior": full,
-        "history": "unverified",
+        "history": outcomes.aggregate(history),
         "ultra_unlimited": "not_verified"
         if now + {"small": 360, "medium": 1800, "large": 7200}[task["size"]]
         < profile["review_at"]
@@ -296,6 +310,7 @@ def fingerprint(state, q):
     key = [
         state["task"],
         state["capabilities"],
+        state["history"],
         state["blocked"],
         state["ultra_unlimited"],
         [

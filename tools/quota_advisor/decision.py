@@ -24,7 +24,11 @@ def payload(snapshot, template):
             {
                 "id": p["id"],
                 "parts": [
-                    {k: v for k, v in r.items() if k not in ("fit", "local")}
+                    {
+                        k: v
+                        for k, v in r.items()
+                        if k not in ("fit", "local", "experience_delta")
+                    }
                     for r in p["parts"]
                 ],
             }

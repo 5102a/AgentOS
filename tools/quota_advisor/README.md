@@ -97,3 +97,41 @@ are uncalibrated and do not reserve capacity. Do not train on predicted outcomes
 To disable paid automatic comparison set score_on_recommend to false in the
 private profile. To disable the entire shadow view move the profile aside and
 let the normal refresh regenerate the dashboard.
+
+## Actual task feedback
+
+Install outcomes.py and the feedback CLI forwarding rule from bridge.py.
+The local advisor observes task transitions at workbench events and ticks.
+It never infers acceptance from a completed state, a build or a recommendation.
+It measures active wall time excluding pauses and review, not inference latency.
+A fresh active interval following review starts a new round unless the preceding
+round was explicitly returned for rework. Use an absolute rework count to
+correct missed transitions. A changed owner or a multi-stage task requires
+careful attribution. Do not attribute a whole mixed-model run to one model.
+
+Inspect with `agentos feedback PROJECT TASK --json`. Use --result pass, fail,
+rework or pending to record or retract an outcome. Use --model and --effort for
+the actual worker, --pool where necessary, --type, --size and --focus for
+classification, --reworks for the total and --seconds for verified duration.
+Use --round for an earlier retained round. Updates replace that observation.
+An unclassified task or one without a confirmed worker does not train the router.
+This operator command runs under the existing local refresh lock without
+provider calls. The next normal refresh updates both views.
+
+Independent weekly and short-window values are percentage point changes.
+An observed drop is not proof of task cost. Service resets, missing coverage,
+overlapping work and incompatible readings prevent automatic use of a delta.
+Only --confirm-usage for an exclusive measured interval or independently
+verified --week-pp and --short-pp values may provide cost evidence.
+Unknown values are omitted. The private ledger keeps up to 500 records,
+using a task digest and structured fields, without task bodies or raw logs.
+
+The latest 30 similar observations per worker, effort and pool inform the
+shadow estimate. After three relevant observations, bounded adjustments
+use acceptance and first-pass rates, rework and comparable durations.
+Each cost window uses a separately smoothed median for successful tasks.
+Reported seconds take precedence over observed active duration. History in
+the decision request is aggregate only, and a changed aggregate invalidates
+cached preferences. Partial plans have no assumed subtask measurements.
+The original ranking, eligibility, wallet protection and execution remain
+independent of feedback.

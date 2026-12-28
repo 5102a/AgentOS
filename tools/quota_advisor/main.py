@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hybrid
+import outcomes
 from display import dashboard, summary
 from fleet import overview, register
 from opendesign_billing import review, vela
@@ -81,7 +82,7 @@ def inventory(config, root):
     }
 
 
-def collect(old, sources, force=False, *, early=0):
+def collect(old, sources, force=False, *, early=0, boundary=()):
     updated = old.copy()
     now = int(time.time())
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -89,6 +90,7 @@ def collect(old, sources, force=False, *, early=0):
         for keys, loader in sources.items():
             if (
                 not force
+                and not set(keys).intersection(boundary)
                 and not ("omp" in keys and old.get("omp", {}).get("needs_login"))
                 and all(
                     (
@@ -126,6 +128,7 @@ def collect(old, sources, force=False, *, early=0):
 def parser():
     p = argparse.ArgumentParser(prog="agentos")
     sub = p.add_subparsers(dest="cmd", required=True)
+    outcomes.arguments(sub, identifier, hybrid.DEFAULTS, hybrid.FOCUS, hybrid.LEVELS)
     for cmd in ("quota", "recommend"):
         a = sub.add_parser(
             cmd, help="查看额度" if cmd == "quota" else "只给建议，不执行"
@@ -252,6 +255,80 @@ def active(desk):
     return tasks
 
 
+def track(desk, rows, q, now):
+    known = {
+        r["task"]
+        for r in rows
+        if r["end"] is None or not r.get("meter_closed") and now - r["end"] < 2 * TTL
+    }
+    for path in (desk / "tasks").glob("*/*/task.json"):
+        try:
+            task = load(path)
+            if (
+                task["project"] != path.parents[1].name
+                or task["id"] != path.parent.name
+            ):
+                continue
+            if task["state"] != "active" and outcomes.key(task) not in known:
+                continue
+            outcomes.observe(rows, task, path.parent, q, now)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
+            continue
+    outcomes.overlaps(rows)
+
+
+def feedback(args, root, desk, q, now):
+    path = desk / "tasks" / args.project / args.task
+    task = load(path / "task.json")
+    if not task or task["project"] != args.project or task["id"] != args.task:
+        raise SystemExit("未找到对应的 AgentOS 任务。")
+    db = root / "outcomes.json"
+    rows = load(db, [])
+    try:
+        if args.round is not None:
+            r = next(
+                (
+                    v
+                    for v in rows
+                    if v["task"] == outcomes.key(task) and v["round"] == args.round
+                ),
+                None,
+            )
+            if not r:
+                raise SystemExit("没有这轮记录。")
+        else:
+            r = outcomes.observe(rows, task, path, q, now)
+        outcomes.overlaps(rows)
+        changes = (
+            any(
+                getattr(args, k) is not None
+                for k in (
+                    "result",
+                    "model",
+                    "pool",
+                    "type",
+                    "focus",
+                    "effort",
+                    "size",
+                    "reworks",
+                    "week_pp",
+                    "short_pp",
+                    "seconds",
+                )
+            )
+            or args.confirm_usage
+        )
+        if changes:
+            outcomes.update(r, args, load(root / "routing.json"))
+            write(db, rows[-500:])
+        return outcomes.report(r)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        safe = str(exc)
+        if not re.fullmatch("[一-龥，]+", safe):
+            safe = "请核对工作轮次、模型与强度、额度窗口和数值"
+        raise SystemExit("反馈未保存 · " + safe) from None
+
+
 def calculate(args, root, conf):
     now = int(time.time())
     desk = Path(conf["desk"])
@@ -266,6 +343,8 @@ def calculate(args, root, conf):
         if args.resume:
             (root / "paused").unlink(missing_ok=True)
     old = load(root / "quota.json", {})
+    if args.cmd == "feedback":
+        return feedback(args, root, desk, old, now)
     od = root / "opendesign"
     candidates = register(od, old, None)
     if args.cmd == "quota" and args.manual_od:
@@ -306,8 +385,29 @@ def calculate(args, root, conf):
                 auto[("omp",)] = lambda: vela(od)
             else:
                 old["omp"] = {**old.get("omp", {}), "needs_login": True}
+        boundary = set()
+        if getattr(args, "event", False) and (root / "routing.json").is_file():
+            try:
+                current = {outcomes.key(t): t.get("agent") for t in active(desk)}
+                prior = {
+                    r["task"]: r["actor"]
+                    for r in load(root / "outcomes.json", [])
+                    if r["state"] == "active"
+                }
+                boundary = {
+                    actor
+                    for uid in current.keys() ^ prior.keys()
+                    for actor in [current.get(uid) or prior.get(uid)]
+                    if actor in ("codex", "agy")
+                }
+            except (KeyError, OSError, TypeError, ValueError):
+                pass
         old = collect(
-            old, auto, args.refresh, early=105 if getattr(args, "tick", False) else 0
+            old,
+            auto,
+            args.refresh,
+            boundary=boundary,
+            early=105 if getattr(args, "tick", False) else 0,
         )
         write(root / "quota.json", old)
     try:
@@ -333,6 +433,21 @@ def calculate(args, root, conf):
         cache = {k: v for k, v in cache.items() if 0 <= now - v["at"] < 600}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         profile, cache = {}, {}
+
+    results = {}
+    if profile:
+        try:
+            db = root / "outcomes.json"
+            rows = load(db, [])
+            if args.cmd == "quota" and not args.cached:
+                track(desk, rows, q, now)
+                rows = rows[-500:]
+                write(db, rows)
+            results = outcomes.summary(rows)
+            profile["outcomes"] = rows
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            results = {"error": True}
+            profile["outcomes"] = []
 
     def parallel(task, cli=None, kind=None):
         row = (
@@ -398,6 +513,29 @@ def calculate(args, root, conf):
             task = load(desk / "tasks" / args.project / args.task / "task.json")
             if not task or task["project"] != args.project or task["id"] != args.task:
                 raise ValueError()
+        if (
+            args.task
+            and not args.cached
+            and not args.local_only
+            and task.get("state") == "active"
+            and profile
+            and not results.get("error")
+            and (args.type or args.focus or args.size != "medium")
+        ):
+            try:
+                record = outcomes.observe(
+                    rows, task, desk / "tasks" / args.project / args.task, q, now
+                )
+                if record["result"] == "pending" and not record.get("model"):
+                    if args.type in hybrid.DEFAULTS:
+                        record["kind"] = args.type
+                    if args.focus:
+                        record["focus"] = args.focus
+                    if args.size != "medium":
+                        record["size"] = args.size
+                    write(db, rows[-500:])
+            except (ValueError, KeyError, TypeError, OSError):
+                results = {"error": True}
         started = time.monotonic()
         result = parallel(task, args)
         if not args.cached and not args.local_only and "hybrid" in result:
@@ -435,6 +573,7 @@ def calculate(args, root, conf):
                 write(path, samples[-500:])
             except (OSError, ValueError, TypeError, AttributeError):
                 result["comparison_log_error"] = True
+        result["outcomes"] = results
         result["at"] = now
         result["opendesign_policy"] = guard
         result["opendesign_accounts"] = accounts
@@ -464,6 +603,7 @@ def calculate(args, root, conf):
         "mode": "observe",
         "at": now,
         "quota": q,
+        "outcomes": results,
         "opendesign_policy": guard,
         "opendesign_accounts": accounts,
         "paused": (root / "paused").exists(),
@@ -496,6 +636,7 @@ def calculate(args, root, conf):
                 "plans": plans,
                 "examples": examples,
                 "history": data.get("history", {}),
+                "outcomes": results,
                 "opendesign_policy": guard,
                 "opendesign_accounts": accounts,
             },
@@ -560,6 +701,8 @@ def main():
         print(
             json.dumps(data, ensure_ascii=False, allow_nan=False)
             if args.json
+            else outcomes.text(data)
+            if args.cmd == "feedback"
             else summary(data),
             flush=True,
         )

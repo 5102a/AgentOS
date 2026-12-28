@@ -4,6 +4,7 @@ from datetime import datetime
 from html import escape
 
 from fleet import table, window
+from outcomes import describe as outcomes_text
 from plan_only import notice
 from policy import KINDS, LABELS
 
@@ -122,6 +123,8 @@ def summary(data):
             if h.get("wait") is not None:
                 lines.extend("  " + option_text(p) for p in h["plans"])
                 lines.append(f"  等待 · 偏好 {h['wait']:.1f}%　相对偏好不代表成功率")
+    if data.get("outcomes"):
+        lines.append(outcomes_text(data["outcomes"]))
     return "\n".join(lines)
 
 
@@ -242,10 +245,11 @@ def dashboard(data, plans, examples):
 <p class="note">{escape(notice(data.get("opendesign_policy")))}</p>
 <div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
 {table(data)}
-<p>{escape(history_text(data))}</p>
+<p>{escape(history_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2><small>原推荐与混合方案并行展示。偏好仅在同一次决策内比较，非成功率。自动刷新不发起模型评分。</small>{"".join(map(line, examples))}
-<footer><b>如何复查</b><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
+{outcome_table(data)}
+<footer><b>如何复查</b><p>任务实绩 <code>agentos feedback 项目 任务</code> · 按实际执行模型填写验收结果，未知用量不归因。</p><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗是演示估计，尚未以真实结果校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
 <small>AGY 第三方组当前未绑定。OpenDesign 优先读取 Vela 实时预查，手动读数另行标明。仅套餐策略约束推荐。独立调用与网关执行仍须单独保护。OpenRouter 仅供专用判断。</small></footer>
@@ -273,6 +277,9 @@ def option_text(plan):
         if plan["preference"] is not None
         else f" · 本地 {plan['local']:.1f}"
     )
+    delta = plan["parts"][0].get("experience_delta", 0)
+    if delta and plan["preference"] is None:
+        suffix += f"（实绩调整 {delta:+.1f}）"
     return " → ".join(part(r) for r in plan["parts"]) + suffix
 
 
@@ -326,3 +333,37 @@ def _history_text(data):
         if last.get("preference") is not None:
             msg += f"（偏好 {last['preference']:.1f}%）"
     return msg
+
+
+def outcome_table(data):
+    parts = []
+    for r in data.get("outcomes", {}).get("groups", []):
+        known = r["attempts_known"]
+        first = f"{r['first_pass']}/{known}" if known else "—"
+        label = " · ".join(
+            filter(
+                None,
+                [
+                    KINDS[r["kind"]][0],
+                    r["size"],
+                    r["focus"],
+                    r["model"],
+                    r["effort"],
+                    r["pool"],
+                ],
+            )
+        )
+        status = "校准中" if r["n"] >= 3 else "积累样本"
+
+        def metric(key, r=r):
+            return f"{r[key]:g}（{r[key + '_n']}）" if key in r else "—"
+
+        parts.append(f"""<section><div>{escape(label)}<small>{status}</small></div>
+        <div>通过 {r["passed"]}/{r["n"]} · 首次 {first}<small>返工次数 {metric("reworks")}</small></div>
+        <div>用时 {metric("seconds")} 秒<small>周用量 {metric("week_pp")} · 短窗 {metric("short_pp")} 个百分点</small></div></section>""")
+    return (
+        "<h2>按任务和实际模型查看反馈</h2><small>每组最近 30 条。返工取中位数。耗时和用量按通过验收的样本取中位数，括号内为样本数。未核实秒数时采用在办时长。</small>"
+        + "".join(parts)
+        if parts
+        else ""
+    )
