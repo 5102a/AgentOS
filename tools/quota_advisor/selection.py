@@ -71,6 +71,11 @@ ROLES = {
 
 def arguments(parser):
     jury.arguments(parser)
+    parser.add_argument(
+        "--read-only-packet",
+        action="store_true",
+        help="仅评估已登记任务的脱敏评审包，不授权项目操作",
+    )
     parser.add_argument("--scenario", help="通用任务描述，只在本地提取特征")
     parser.add_argument(
         "--select", choices=MODES, help="单选、多个独立候选、协作组合或自动判断"
@@ -86,6 +91,16 @@ def arguments(parser):
 
 
 def spec(args):
+    if args.read_only_packet and not (
+        args.select == "panel"
+        and args.type == "review"
+        and args.author
+        and args.project
+        and args.task
+        and not args.od_slot
+        and args.require in (None, "agy", "codex")
+    ):
+        raise ValueError("只读评审包须指定项目、任务、panel、review、作者和订阅通道")
     if args.select == "panel":
         return jury.spec(args)
     if (

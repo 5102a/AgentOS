@@ -18,6 +18,7 @@ import gemini_meter
 import hybrid
 import jury
 import outcomes
+import planning
 import policy
 import project_route
 import receipts
@@ -59,6 +60,21 @@ def write(path, data):
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def model_id(value):
+    if value in policy.ALIASES:
+        return value
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,78}", value):
+        raise argparse.ArgumentTypeError("型号标识无效")
+    return next(
+        (
+            m
+            for m, alias in policy.ALIASES.items()
+            if re.fullmatch(alias, value, re.IGNORECASE)
+        ),
+        "unlisted",
+    )
 
 
 def identifier(x):
@@ -209,7 +225,9 @@ def parser():
                 default="normal",
             )
             a.add_argument("--author", choices=CLIENTS, help="独立审查时的原作者")
-            a.add_argument("--model", choices=policy.ALIASES, help="精确模型，禁止换模")
+            a.add_argument(
+                "--model", type=model_id, help="精确模型，未知型号只列替代，不换模"
+            )
             a.add_argument(
                 "--effort",
                 choices=(*hybrid.LEVELS, hybrid.PERSISTENT),
@@ -686,7 +704,9 @@ def calculate(args, root, conf):
                 "blockers": [b for b in screen["blockers"] if b != "任务未处于进行中"],
             }
         advisory = project_route.local_fit(metadata, inv, task)
-        online = args.decide and not (args.cached or args.local_only or args.no_score)
+        online = args.decide and not (
+            args.cached or args.local_only or args.no_score or args.model == "unlisted"
+        )
         if any(b != "通用估算，未检查具体项目" for b in screen["blockers"]):
             online = False
         failure = {
@@ -703,6 +723,14 @@ def calculate(args, root, conf):
                 raise ValueError()
             if request["mode"] == "panel" and request["isolated"]:
                 advisory = jury.blind_fit(advisory, inv, args, q, now)
+            if args.read_only_packet:
+                advisory = {
+                    **advisory,
+                    "blockers": [
+                        *advisory["blockers"],
+                        "只读评审包单列，不进入项目席位",
+                    ],
+                }
             chosen = selection.recommend(
                 advisory,
                 inv,
@@ -757,6 +785,54 @@ def calculate(args, root, conf):
             if "panel" not in chosen:
                 chosen = jury.empty(request, chosen["reason"])
             jury.finalize(chosen, screen, args.project, inv, task)
+        packet_result = None
+        if args.read_only_packet:
+            try:
+                packet_result = planning.packet(
+                    args, request, task, inv, q, now, profile, root, screen
+                )
+                if packet_result["seats"]:
+                    live = inventory(conf, root)
+                    if (
+                        any(
+                            live.get(k) != inv.get(k)
+                            for k in ("clients", "spaces", "roles")
+                        )
+                        or load(desk / "tasks" / args.project / args.task / "task.json")
+                        != task
+                        or int(time.time()) >= packet_result["until"]
+                    ):
+                        raise ValueError()
+            except Exception:  # noqa: BLE001 - never release stale or unverified seats
+                packet_result = planning.unverified(request)
+        try:
+            chosen["planning"] = planning.advice(
+                args,
+                request,
+                screen,
+                chosen,
+                task,
+                inv,
+                q,
+                now,
+                profile,
+                root,
+                packet_result,
+            )
+        except Exception:  # noqa: BLE001 - a bad snapshot cannot confer eligibility
+            chosen["planning"] = planning.advice(
+                args,
+                request,
+                screen,
+                chosen,
+                task,
+                {},
+                {},
+                now,
+                {},
+                root,
+                packet_result,
+            )
         # Shadow meters consume the same candidate set; they cannot replace the pick.
         preview = {
             "plans": chosen.get("candidates", []),
@@ -876,7 +952,77 @@ def run(args, root):
         "r+",
     ) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return calculate(args, root, conf)
+        try:
+            return calculate(args, root, conf)
+        except (
+            KeyError,
+            ValueError,
+            OSError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+        ):
+            if args.cmd != "route" or args.history:
+                raise
+            # Never retry collection, inference or scoring. Revalidate identity.
+            desk = Path(conf["desk"])
+            task = {"project": args.project, "next": args.scenario or ""}
+            if args.task:
+                task = load(desk / "tasks" / args.project / args.task / "task.json")
+                if (
+                    not task
+                    or task["project"] != args.project
+                    or task["id"] != args.task
+                ):
+                    raise
+            now = int(time.time())
+            request = selection.spec(args)
+            args.size = args.size or "medium"
+            screen = task_row(
+                task,
+                {"clients": {}, "spaces": {}, "roles": {}, "error": True},
+                {},
+                now,
+                args,
+                screening=True,
+            )
+            reason = "本地快照不可用，仅提供订阅目录建议"
+            screen["blockers"].append(reason)
+            if request["mode"] == "panel":
+                chosen = jury.empty(request, reason)
+                jury.finalize(chosen, screen, args.project, {"error": True}, task)
+            else:
+                chosen = {
+                    **request,
+                    "selected": [],
+                    "status": "wait",
+                    "shortfall": request["count"],
+                    "reason": reason,
+                    "judge": "未请求",
+                    "generator": "本地",
+                }
+            chosen["planning"] = planning.advice(
+                args,
+                request,
+                screen,
+                chosen,
+                task,
+                {},
+                {},
+                now,
+                {},
+                root,
+                planning.unverified(request) if args.read_only_packet else None,
+            )
+            data = {
+                "mode": "observe",
+                "at": now,
+                "kind": screen["kind"],
+                "label": screen["label"],
+                "selection": chosen,
+                **project_route.describe(screen, request, chosen, False, args),
+            }
+            return journal(root, desk, data, task, args, {}, time.monotonic())
 
 
 def main():
@@ -907,6 +1053,7 @@ def main():
             or args.decide
             or args.refresh
             or args.stdin
+            or args.read_only_packet
             or args.reserve_final
             or args.evidence
             or args.max_parallel is not None

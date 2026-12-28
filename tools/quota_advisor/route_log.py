@@ -11,6 +11,7 @@ from datetime import datetime
 from statistics import median
 
 import outcomes
+import planning
 import policy
 import selection
 
@@ -191,6 +192,7 @@ def record(result, task, args, q, at, elapsed, origin):
                 "wait",
                 "generation_note",
                 "panel",
+                "planning",
             ),
         ),
     }
@@ -465,6 +467,7 @@ def text(report):
         lines.append(
             f"#{r['id']} {stamp(r.get('at'))} · {ORIGINS[r['origin']]} · {policy.KINDS[r['kind']][0]} · {MODES[r['mode']]} · {STATUS[r['status']]} · {picks or '—'} · {r.get('judge', '—')}"
         )
+        lines.extend(planning.lines(r.get("planning")))
         if len(report["events"]) == 1:
             lines.append(json.dumps(r, ensure_ascii=False, indent=2))
     return "\n".join(lines)

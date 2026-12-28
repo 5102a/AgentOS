@@ -161,6 +161,16 @@ def last_requests(root, tasks, plans):
                 continue
             parts = route_log.members(event)
             result = "、".join(f"{p['model']} {p['effort']}" for p in parts) or "等待"
+            if not parts and event.get("planning"):
+                advice = event["planning"]
+                options = advice["ranked"] or advice["alternatives"]
+                if options:
+                    tag = "仅规划" if advice["ranked"] else "仅替代"
+                    result = (
+                        tag
+                        + " · "
+                        + "、".join(f"{p['model']} {p['effort']}" for p in options)
+                    )
             plan.update(
                 label=policy.KINDS[event["kind"]][0],
                 last_request=f"#{ident} · {result}",

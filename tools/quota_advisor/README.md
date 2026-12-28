@@ -530,3 +530,35 @@ Review the actual usage after each wave before a new decision.
 A registered pre-merge task in the review state can be assessed only as
 a packet-only panel review. The original inactive execution blocker remains
 visible. Paused and completed tasks cannot use this exception.
+
+### Non-blocking model advice
+
+Use the same route command for all modes. Read selection.planning.ranked
+for ordered model and effort advice and selection.planning.shortfall for
+the unfilled recommendation count. The existing selection.status, selected,
+candidates, shortfall and operation guards retain their admission meaning.
+Neither layer grants execution. A wait can carry useful planning advice.
+A screened row reflects the original subscription recommendation. A
+conditional row lacks at least one check, may require quota recovery and
+must never be dispatched. Alternatives require a new explicit decision.
+If a required model is outside the known directory, requested_model is
+unknown, the original target stays unfilled and no substitution occurs.
+An incompatible request can exclude every known vendor.
+
+Fallback planning uses only the verified first-party subscription directory.
+Available capabilities, quota windows, vendor exclusions and strategy inform
+the order. An unavailable snapshot cannot create a qualified seat. No new
+model or scoring request is made. Original selected statistics and outcome
+learning exclude conditional rows. History events have a separate planning
+field. The workbench mirrors the prior event without rerunning selection.
+
+Use --read-only-packet only with a registered project and task, --select
+panel, --type review and --author. It scopes review to independent, sanitized
+evidence. Compare --evidence images first and mixed only when permitted.
+Only selection.planning.packet.seats and waves describe qualified packet
+advice. Check its status, until, shortfall, role intersection and conditions.
+The parent task may still be guarded. The packet never grants permission
+to perform that action or access the project. Require per-seat authorization,
+isolated copies, no shared history, validated subscription limits, no paid
+fallback or retries. Missing visual proof excludes visual work. Do not
+treat a method seat as visual. Do not count same-vendor seats as extra votes.

@@ -206,6 +206,8 @@ def access(screen, inv, task):
         )
     elif not workspace.get("enabled"):
         state, step = "runtime_disabled", "请负责人核实项目停用状态"
+    elif not screen.get("role"):
+        state, step = "operation_guarded", "操作保护先于角色判断，模型规划另列"
     elif not role:
         state, step = "role_missing", "核实本项目所需角色与客户端清单"
     elif (

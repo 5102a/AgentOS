@@ -4,6 +4,7 @@ from datetime import datetime
 from html import escape
 
 import jury
+import planning
 import ultra_gift
 from fleet import LABEL, table, window
 from outcomes import describe as outcomes_text
@@ -94,7 +95,12 @@ def summary(data):
         lines.append(
             f"{data['label']} · {MODES[x['mode']]} · {STRATEGIES[x['strategy']]} · {x['reason']}"
         )
+        lines.extend(planning.lines(x.get("planning")))
         if x.get("panel"):
+            if x.get("planning", {}).get("packet"):
+                lines.append("原项目准入 · " + x["status"] + " · 不派发原任务")
+                return "\n".join(lines)
+            lines.append("原项目筛选结果")
             lines.extend(jury.describe(x))
             return "\n".join(lines)
         for index, p in enumerate(x["selected"], 1):

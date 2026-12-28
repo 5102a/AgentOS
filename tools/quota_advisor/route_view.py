@@ -4,6 +4,7 @@ import base64
 import hashlib
 from html import escape
 
+import planning
 from hybrid import POLICY_LABEL
 from policy import KINDS
 from route_log import MODES, ORIGINS, STATUS, members, selected, stamp
@@ -180,10 +181,10 @@ def entry(row):
     if row.get("duration_ms") is not None:
         channel += f" · 路由耗时 {row['duration_ms']} ms"
     if row.get("count"):
-        channel += f" · 请求 {row['count']} · 缺口 {row.get('shortfall', 0)}"
+        channel += f" · 请求 {row['count']} · 原准入缺口 {row.get('shortfall', 0)}"
     if row.get("panel"):
         counts = row["panel"]
-        channel += f" · 初评 {counts['initial_count']}/{counts['initial_target']} 席 · {counts.get('initial_vendor_count', counts['initial_count'])} 家 · 另留终评缺 {counts['final_shortfall']} · 规划并发 {counts['planned_parallel']} · 已核验可执行 {counts['verified_parallel']}"
+        channel += f" · 原项目初评 {counts['initial_count']}/{counts['initial_target']} 席 · {counts.get('initial_vendor_count', counts['initial_count'])} 家 · 另留终评缺 {counts['final_shortfall']} · 规划并发 {counts['planned_parallel']} · 已核验可执行 {counts['verified_parallel']}"
     if row.get("baseline"):
         channel += " · 原推荐 " + row["baseline"]
     if row.get("alternate"):
@@ -193,6 +194,14 @@ def entry(row):
     note = " · ".join(
         filter(None, [row.get("reason"), row.get("generation_note"), row.get("note")])
     )
+    advice = planning.lines(row.get("planning"))
+    if advice:
+        note += " · " + " · ".join(advice)
+        if not choice:
+            choice = "规划 · " + " / ".join(
+                r["model"]
+                for r in row["planning"]["ranked"] or row["planning"]["alternatives"]
+            )
     quota = "　".join(
         k + " " + (windows(d) or d.get("state", "未知"))
         for k, d in row.get("quota", {}).items()
