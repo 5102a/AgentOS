@@ -469,7 +469,7 @@ recommendations, dispatch, workspace grants and client authentication.
 
 Use `agentos route PROJECT --stdin --type review --author codex --select panel -n 5 --evidence method --json`.
 For design use `--type architecture` without an invented author. Omit -n for
-up to five initial vendors. `--reserve-final` adds one independent vendor
+up to five initial seats. `--reserve-final` adds one independent vendor
 outside that cap. It preserves at least one initial seat. A missing final
 reviewer stays vacant. Extra recusals use repeatable --exclude-vendor.
 Independent strategy also requires disjoint pools. --max-parallel limits
@@ -480,10 +480,10 @@ Vela previews, gifts and unbound third-party credits have no seats.
 Read selection.selected[0].parts only when present. Each entry has a seat,
 stage, source, vendor, pool and effort. Initial reviewers work from the
 same anonymized inputs. Seal all reports before anonymized cross-checks.
-The cross-review ring rechecks evidence without voting again. Recheck
+Cross-review prioritizes different vendors and never adds votes. Recheck
 authorization, capacity and quota before each stage. A final reviewer must
 qualify separately on reasoning and the task domain, with a 60-point mean,
-a primary pool above tight capacity and High or stronger. This cutoff is a
+a primary pool covering the seat estimate and High or stronger. This cutoff is a
 planning prior. Selection.panel carries gaps, exclusions, standby variants,
 wave limits and execution blockers. Planned concurrency is an upper bound.
 Confirmed execution capacity is zero under advice-only operation. Real
@@ -504,3 +504,29 @@ runtime launch command has separate checks from the factory role mapping.
 Never call register to fill missing routing metadata automatically. A
 reviewed image record may specify also_verified for additional independently
 attested levels on the same client and model. This never changes enrollment.
+
+The default --vendor-policy prefer reserves an independent final when
+requested, maximizes distinct original vendors, then fills gaps with
+distinct base models. Use --vendor-policy strict for one seat per vendor.
+Account, channel and effort variants never earn extra seats. All seats for
+one vendor share a vote group. Inspect initial_vendor_count, waves and
+same_vendor_exceptions in selection.panel. A requested missing final
+blocks sign-off. No route result authorizes execution or sign-off.
+
+For packet-only planning, explicitly provide --panel-space PROJECT-blind.
+Both workspaces must be enabled with separate roots, no reading, writing
+or tools. Both corresponding roles must list AGY without native, tool or
+worktree grants. The isolated workspace and its role must list AGY alone.
+The parent lane still uses the original project checks. Only local screening
+runs. Before any independent use verify fresh consent, sanitized inputs,
+separate sessions, no overage, no retry and no fallback for every seat.
+
+Panel estimates for Codex and AGY aggregate all seats sharing a quota pool.
+Fixed reserve lines inform pacing instead of rejecting a covered seat.
+Missing or stale windows, zero balances and projected deficits block that
+allocation. Under three cost samples the prior is explicitly uncertain.
+Review the actual usage after each wave before a new decision.
+
+A registered pre-merge task in the review state can be assessed only as
+a packet-only panel review. The original inactive execution blocker remains
+visible. Paused and completed tasks cannot use this exception.

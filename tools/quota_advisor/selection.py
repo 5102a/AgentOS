@@ -76,7 +76,7 @@ def arguments(parser):
         "--select", choices=MODES, help="单选、多个独立候选、协作组合或自动判断"
     )
     parser.add_argument(
-        "--count", "-n", type=int, help="top 模型数、team 成员数或 panel 初评厂商上限"
+        "--count", "-n", type=int, help="top 模型数、team 成员数或 panel 初评席位上限"
     )
     parser.add_argument(
         "--strategy",
@@ -93,6 +93,8 @@ def spec(args):
         or args.evidence
         or args.max_parallel is not None
         or args.exclude_vendor
+        or args.vendor_policy
+        or args.panel_space is not None
     ):
         raise ValueError("评审席位参数仅适用于 --select panel")
     if all(x is None for x in (args.select, args.count, args.strategy, args.scenario)):

@@ -671,7 +671,21 @@ def calculate(args, root, conf):
         if not args.size:
             args.size = project_route.classify_size(task.get("next", ""))
         screen = task_row(task, inv, q, now, args, screening=True)
-        advisory = project_route.local_fit(screen, inv, task)
+        metadata = screen
+        # A pre-merge review can plan isolated packets. Never remove the
+        # inactive-task execution blocker from the original project screen.
+        if (
+            request.get("isolated")
+            and request["mode"] == "panel"
+            and args.task
+            and screen["kind"] == "review"
+            and task.get("state") == "review"
+        ):
+            metadata = {
+                **screen,
+                "blockers": [b for b in screen["blockers"] if b != "任务未处于进行中"],
+            }
+        advisory = project_route.local_fit(metadata, inv, task)
         online = args.decide and not (args.cached or args.local_only or args.no_score)
         if any(b != "通用估算，未检查具体项目" for b in screen["blockers"]):
             online = False
@@ -687,6 +701,8 @@ def calculate(args, root, conf):
         try:
             if not profile and request["mode"] != "panel":
                 raise ValueError()
+            if request["mode"] == "panel" and request["isolated"]:
+                advisory = jury.blind_fit(advisory, inv, args, q, now)
             chosen = selection.recommend(
                 advisory,
                 inv,
@@ -724,6 +740,10 @@ def calculate(args, root, conf):
                         online and not vela_routes.unchanged(od, inv.get("vela_routes"))
                     )
                     or (online and not ultra_gift.unchanged(od, inv.get("gift_advice")))
+                    or (
+                        request.get("isolated")
+                        and not jury.isolation_ok(live, args.project, screen["role"])
+                    )
                     or int(time.time()) >= chosen["until"]
                 ):
                     raise ValueError()
@@ -891,6 +911,8 @@ def main():
             or args.evidence
             or args.max_parallel is not None
             or args.exclude_vendor
+            or args.vendor_policy
+            or args.panel_space is not None
             or args.count is not None
         ):
             p.error("历史查询只读，不能与新任务、刷新或评分混用")

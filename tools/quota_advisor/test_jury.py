@@ -83,7 +83,7 @@ class Jury(unittest.TestCase):
         return s
 
     def test_max_partial_and_backup(self):
-        s = self.ask("-n", "5", "--evidence", "method")
+        s = self.ask("-n", "5", "--evidence", "method", "--vendor-policy", "strict")
         self.assertEqual(s["status"], "partial")
         self.assertEqual(s["shortfall"], 4)
         p = s["panel"]
@@ -131,7 +131,7 @@ class Jury(unittest.TestCase):
     def test_design_identifier_is_not_a_review_override(self):
         brief = "review-example 后续跨项目方案设计"
         answer = self.ask(kind="architecture", author=None, text=brief)
-        self.assertEqual(answer["panel"]["initial_count"], 2)
+        self.assertEqual(answer["panel"]["initial_count"], 3)
         for ending in ("，需要独立审查。", "，review changes", "，合并代码"):
             self.assertFalse(
                 self.ask(kind="architecture", author=None, text=brief + ending)[
@@ -141,6 +141,8 @@ class Jury(unittest.TestCase):
 
     def test_plan(self):
         s = self.ask(
+            "--vendor-policy",
+            "strict",
             "--max-parallel",
             "1",
             kind="architecture",
@@ -265,7 +267,7 @@ class Jury(unittest.TestCase):
         self.e.cmd("quota", "--tick")
         report = self.env.go("--history", "--select", "panel")
         self.assertEqual(report["stats"]["total"], 1)
-        self.assertEqual(report["events"][0]["panel"]["initial_count"], 1)
+        self.assertEqual(report["events"][0]["panel"]["initial_count"], 2)
         self.assertNotIn("SECRET_TOKEN", str(report))
         self.assertIn("规划并发", (self.e.desk / "路由历史.html").read_text())
 
@@ -304,3 +306,241 @@ class Jury(unittest.TestCase):
         self.assertEqual(len(jury.seats(parts, req, pools)[0]), 4)
         parts[1].update(pool="1", vendor="0", short_estimate_pp=5)
         self.assertEqual(len(jury.seats(parts, req, pools)[0]), 4)
+
+    def test_prefer_fills_real_gaps_only(self):
+        s = self.ask("--evidence", "mixed", "--reserve-final")
+        p = s["panel"]
+        self.assertEqual(
+            (p["initial_count"], p["initial_vendor_count"], p["total_vendor_count"]),
+            (2, 1, 1),
+        )
+        self.assertEqual(p["visual_seats"], ["B1"])
+        self.assertEqual(p["waves"], [["B1"], ["B2"]])
+        self.assertEqual(p["same_vendor_exceptions"][0]["seat"], "B2")
+        self.assertFalse(p["cross_vendor_ready"])
+        self.assertTrue(p["final_shortfall"])
+        self.assertFalse(p["release_allowed"])
+        self.assertTrue(
+            all(
+                pair["same_vendor"]
+                and pair["scope"] == "method"
+                and not pair["new_vote"]
+                for pair in p["cross_review"]
+            )
+        )
+        self.assertEqual(len({r["base_model"] for r in s["selected"][0]["parts"]}), 2)
+        self.assertEqual(
+            self.ask("--strategy", "independent")["panel"]["initial_count"], 1
+        )
+        for n in (2, 5):
+            s = self.ask(
+                "-n", str(n), kind="architecture", author=None, text="方案设计"
+            )
+            p = s["panel"]
+            self.assertEqual(p["initial_vendor_count"], 2)
+            self.assertEqual(p["initial_count"], min(n, 3))
+            self.assertTrue(all(not r["same_vendor"] for r in p["cross_review"]))
+        s = self.ask(
+            "--reserve-final", kind="architecture", author=None, text="方案设计"
+        )
+        p = s["panel"]
+        self.assertEqual(p["final_seat"], "F1")
+        parts = s["selected"][0]["parts"]
+        self.assertNotIn(parts[-1]["vendor"], {r["vendor"] for r in parts[:-1]})
+
+    def isolated(self):
+        e = self.e
+        inv = e.inv
+        parent = inv["spaces"]["demo"]
+        paths = [e.desk / "main", e.desk / "blind"]
+        for path in paths:
+            path.mkdir()
+        parent.update(agents=["codex"], write=[], tools=[], root=str(paths[0]))
+        inv["spaces"]["demo-blind"] = {
+            **parent,
+            "agents": ["agy"],
+            "root": str(paths[1]),
+        }
+        grant = {"agents": ["agy"], "tools": [], "native": False, "worktrees": []}
+        inv["roles"]["demo"]["reviewer"] = grant.copy()
+        inv["roles"]["demo"]["planner"].update(agents=["codex", "agy"], tools=[])
+        inv["roles"]["demo-blind"] = {k: grant.copy() for k in ("planner", "reviewer")}
+        return ("--panel-space", "demo-blind")
+
+    def test_strict_text(self):
+        self.assertEqual(
+            self.ask(text="独立评审，同一模型原厂只占一席")["panel"]["initial_count"], 1
+        )
+
+    def test_packet_is_opt_in(self):
+        opts = self.isolated()
+        self.assertFalse(self.ask()["selected"])
+        s = self.ask(*opts)
+        self.assertTrue(s["panel"]["project_state"]["dual_role_verified"])
+        self.assertEqual(s["panel"]["initial_count"], 2)
+        self.assertTrue(all(x["packet_only"] for x in s["selected"][0]["parts"]))
+        for flags in (
+            ["--require", "codex"],
+            ["--require", "vela"],
+            ["--od-slot", "ultra"],
+            ["--local-only"],
+            ["--model", hybrid.ASTRA],
+        ):
+            self.assertFalse(self.ask(*opts, *flags)["selected"])
+        self.assertFalse(self.ask(*opts, author="agy")["selected"])
+        self.assertFalse(self.ask(*opts, author=None)["selected"])
+        self.assertFalse(self.ask(*opts, text="合并代码")["selected"])
+        self.assertEqual(
+            self.ask(*opts, kind="architecture", author=None, text="方案设计")["panel"][
+                "initial_vendor_count"
+            ],
+            2,
+        )
+        for flags in (
+            ["--panel-space", "demo-blind"],
+            ["--vendor-policy", "strict"],
+            ["--select", "panel", "--panel-space", "alien"],
+        ):
+            with self.assertRaises(ValueError):
+                main.selection.spec(main.parser().parse_args(["route", "demo", *flags]))
+        main.write(
+            self.env.path, {**self.env.task, "state": "review", "next": "独立审查"}
+        )
+        result = self.env.go(
+            "demo", "job", "--select", "panel", "--author", "codex", *opts
+        )
+        self.assertTrue(result["selection"]["selected"])
+        self.assertFalse(result["execution_allowed"])
+        self.assertIn("任务未处于进行中", result["execution_blockers"])
+        for stage in ("done", "paused"):
+            main.write(
+                self.env.path, {**self.env.task, "state": stage, "next": "独立审查"}
+            )
+            result = self.env.go(
+                "demo", "job", "--select", "panel", "--author", "codex", *opts
+            )
+            self.assertFalse(result["selection"]["selected"])
+
+    def test_isolation_deny(self):
+        opts = self.isolated()
+        inv = self.e.inv
+        for name in ("demo", "demo-blind"):
+            for field, value in [
+                ("enabled", False),
+                ("read", True),
+                ("write", ["x"]),
+                ("tools", ["x"]),
+                ("root", str(self.e.desk)),
+            ]:
+                with patch.dict(inv["spaces"][name], {field: value}):
+                    self.assertFalse(self.ask(*opts)["selected"], field)
+            for field, value in [
+                ("native", True),
+                ("agents", []),
+                ("tools", ["x"]),
+                ("worktrees", ["x"]),
+            ]:
+                with patch.dict(inv["roles"][name]["reviewer"], {field: value}):
+                    self.assertFalse(self.ask(*opts)["selected"], field)
+        with patch.dict(inv["clients"]["agy"], matches=False):
+            self.assertFalse(self.ask(*opts)["selected"])
+        del inv["spaces"]["demo-blind"]
+        self.assertFalse(self.ask(*opts)["selected"])
+
+    def test_tight_is_not_empty(self):
+        q = self.e.q["agy"]
+        q.update(
+            week=1.5, short=2.5, short_reset=self.e.now + 300, reset=self.e.now + 600
+        )
+
+        def small():
+            return self.ask("--size", "small", "--priority", "background")
+
+        s = small()
+        self.assertEqual(s["panel"]["initial_count"], 1)
+        part = s["selected"][0]["parts"][0]
+        self.assertEqual(part["projected"], {"week": 0.5, "short": 0.5})
+        self.assertEqual(part["capacity"], "tight")
+        self.assertTrue(s["panel"]["budget"][part["model"]]["uncertain"])
+        self.assertIn("共享额度", "".join(s["blocked"].values()))
+        self.assertTrue(
+            any(
+                x["final_eligible"]
+                for x in s["panel"]["models"].values()
+                if x.get("selected")
+            )
+        )
+        self.assertIsNone(
+            hybrid.budget(hybrid.pool_info("agy", q, self.e.now), "agy", 1, "normal", 2)
+        )
+        q.update(week=2, short=4)
+        self.assertEqual(small()["panel"]["initial_count"], 2)
+        for left, reason in ((1.9, "预计不足"), (0, "已耗尽"), (None, "不可核实")):
+            q["short"] = left
+            s = small()
+            self.assertFalse(s["selected"])
+            self.assertIn(reason, s["blocked"]["gemini-4-neon"])
+
+    def test_duplicate_effort_and_channel_cannot_fill_a_gap(self):
+        pool = hybrid.pool_info("agy", self.e.q["agy"], self.e.now)
+        item = {
+            "pool": "agy",
+            "vendor": "google",
+            "model": "gemini-4-neon",
+            "client": "agy",
+            "quality": 90,
+            "week_estimate_pp": 1,
+            "short_estimate_pp": 2,
+            "effort": "high",
+            "final_eligible": True,
+        }
+        parts = [
+            item,
+            {
+                **item,
+                "effort": "xhigh",
+                "pool": "alternate",
+                "client": "codex",
+                "account": "second",
+            },
+        ]
+        req = {
+            "strategy": "strong",
+            "reserve_final": True,
+            "limit": 5,
+            "count": 5,
+            "evidence": "method",
+            "vendor_policy": "prefer",
+        }
+        initial, final, parallel = jury.seats(
+            parts, req, {"agy": pool, "alternate": pool}
+        )
+        self.assertEqual((len(initial), final, parallel), (1, None, 1))
+
+    def test_tight_final_is_usable_and_author_exclusion_wins(self):
+        self.e.q["agy"].update(week=10, short=20)
+        self.e.q["codex"].update(week=10)
+        result = self.ask(
+            "-n",
+            "1",
+            "--reserve-final",
+            kind="architecture",
+            author=None,
+            text="方案设计",
+        )
+        self.assertTrue(result["panel"]["independent_final_ready"])
+        self.assertEqual(result["selected"][0]["parts"][-1]["capacity"], "tight")
+        self.assertEqual(self.ask("--reserve-final")["panel"]["final_shortfall"], 1)
+
+    def test_review_metadata_exception_only_for_scoped_packets(self):
+        opts = self.isolated()
+        main.write(
+            self.env.path, {**self.env.task, "state": "review", "next": "独立审查"}
+        )
+        for flags in (
+            ["--select", "one"],
+            ["--select", "panel"],
+            ["--select", "panel", *opts, "--local-only"],
+        ):
+            result = self.env.go("demo", "job", "--author", "codex", *flags)
+            self.assertFalse(result["selection"]["selected"])

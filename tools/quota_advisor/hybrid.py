@@ -137,7 +137,8 @@ def pool_info(slot, x, now):
     return {"state": "有效", **windows}
 
 
-def budget(info, client, cost, priority, short_cost=None):
+def budget(info, client, cost, priority, short_cost=None, *, flex=False):
+    flex = flex and client in PRIMARY_POOLS
     if info["state"] != "有效":
         return None
     margins = []
@@ -149,12 +150,12 @@ def budget(info, client, cost, priority, short_cost=None):
         after = w["left"] - (
             short_cost if k == "short" and short_cost is not None else cost * mul
         )
-        if after < (0 if priority == "urgent" else line):
+        if after < (0 if flex or priority == "urgent" else line):
             return None
         left[k] = round(after, 3)
         margins.append(after - w["pace_target"])
     pace = min(margins)
-    if priority == "background" and pace <= 0:
+    if not flex and priority == "background" and pace <= 0:
         return None
     return {"projected": left, "pace_margin": round(pace, 2)}
 
@@ -525,6 +526,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     routes = []
     key_only = []
     blocked = {}
+    estimates = {}
     for m, model in caps.items():
         if lock.get("model", m) != m:
             blocked[m] = "不符合指定模型"
@@ -598,7 +600,41 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                 delta = outcomes.adjustment(evidence, group)
                 short_cost = outcomes.estimate(evidence, "short_pp", cost * 2)
                 cost = outcomes.estimate(evidence, "week_pp", cost)
-                b = budget(pools[k], client, cost, task["priority"], short_cost)
+                flexible = bool(
+                    screen.get("assessment") and k in PRIMARY_POOLS and not sustained
+                )
+                b = budget(
+                    pools[k], client, cost, task["priority"], short_cost, flex=flexible
+                )
+                if flexible and scope == "full":
+                    info = pools[k]
+                    windows = {
+                        name: {
+                            "left": info[name]["left"],
+                            "minutes": info[name]["minutes"],
+                            "estimate_pp": amount,
+                            "samples": (evidence or {}).get(name + "_pp_n", 0),
+                        }
+                        for name, amount in (("week", cost), ("short", short_cost))
+                        if name in info
+                    }
+                    reason = (
+                        "窗口不可核实 · " + info["state"]
+                        if info["state"] != "有效"
+                        else "窗口已耗尽"
+                        if any(w["left"] <= 0 for w in windows.values())
+                        else "预计不足一席"
+                        if not b
+                        else "预计可覆盖"
+                    )
+                    estimates[m] = {
+                        "pool": k,
+                        "effort": effort,
+                        "windows": windows,
+                        "status": reason,
+                        "uncertain": not windows
+                        or any(w["samples"] < 3 for w in windows.values()),
+                    }
                 if b is None or (
                     sustained and not can_sustain(pools[k], b["projected"])
                 ):
@@ -774,6 +810,8 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         < profile["review_at"]
         else "excluded",
     }
+    if screen.get("assessment"):
+        state["estimates"] = estimates
     for part in routes:
         if part["client"] == "vela":
             state["capabilities"][part["model"]].update(

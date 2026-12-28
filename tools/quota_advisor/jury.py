@@ -3,10 +3,12 @@
 import itertools
 import re
 import time
+from pathlib import Path
 
 import fleet
 import hybrid
 import policy
+import project_route
 import ultra_gift
 
 # Stable IDs are verified after alias parsing. Never derive the vendor from
@@ -33,6 +35,14 @@ THIRD = "claude-opus-5.5"
 
 def arguments(p):
     p.add_argument(
+        "--vendor-policy",
+        choices=("prefer", "strict"),
+        help="优先跨厂，有缺口才同厂不同基础模型补席。strict 严格一厂一席",
+    )
+    p.add_argument(
+        "--panel-space", help="显式核验 项目名-blind 隔离工作区，仅供脱敏材料规划"
+    )
+    p.add_argument(
         "--reserve-final",
         action="store_true",
         help="panel 在初评上限之外另留一个独立原厂终评",
@@ -58,12 +68,20 @@ def spec(args):
         args.task or not args.scenario.strip() or len(args.scenario) > 4000
     ):
         raise ValueError("需要 1–4000 字摘要，不能和登记任务同时指定")
+    if args.panel_space is not None and (
+        not args.project
+        or args.project.endswith("-blind")
+        or args.panel_space != args.project + "-blind"
+    ):
+        raise ValueError("隔离工作区必须是本项目对应的 项目名-blind")
     n = 5 if args.count is None else args.count
     limit = n if args.max_parallel is None else args.max_parallel
     if not 1 <= n <= 7 or not 1 <= limit <= 7:
         raise ValueError("初评上限和并发上限均须为 1–7")
     return {
         "mode": "panel",
+        "vendor_policy": args.vendor_policy or "prefer",
+        "isolated": bool(args.panel_space),
         "count": n,
         "strategy": args.strategy or "strong",
         "limit": min(limit, n),
@@ -117,6 +135,15 @@ def empty(req, reason):
             "author_excluded": bool(req["author"]),
             "excluded_vendors": sorted(excluded(req)),
             "one_per_vendor": True,
+            "vendor_policy": req["vendor_policy"],
+            "initial_vendor_count": 0,
+            "total_vendor_count": 0,
+            "vendor_shortfall": n,
+            "same_vendor_exceptions": [],
+            "cross_vendor_ready": False,
+            "independent_final_ready": False,
+            "release_allowed": False,
+            "isolated": req["isolated"],
             "total_target": n + int(req["reserve_final"]),
             "initial_seats": [],
             "visual_seats": [],
@@ -133,10 +160,10 @@ def empty(req, reason):
             "capacity_basis": "同一客户端和同一池每批最多一席。仅估算初评与预留终评预算，复核前重新查询。",
             "resume_conditions": [
                 "项目和角色获准且额度窗口有效",
-                "未达席位上限时仅补不同原厂的合格席位，回避作者",
+                "回避作者，先选不同原厂，严格模式不补同厂席位",
                 "看图须有该渠道的有效能力证据",
                 "OMP 需核实原厂、强度、仅套餐保护和完整预算",
-                "终评还需独立原厂、高强度、能力证据和完整余量",
+                "终评还需独立原厂、高强度、能力证据和可覆盖本席的预计余量",
             ],
             "initial_count": 0,
             "initial_shortfall": n,
@@ -215,10 +242,96 @@ def access(screen, inv, task):
     }
 
 
+def isolation_ok(inv, project, role):
+    if not project or role not in ("reviewer", "planner") or inv.get("error"):
+        return False
+    child = project + "-blind"
+    roots = []
+    for key in (project, child):
+        w = inv.get("spaces", {}).get(key, {})
+        grant = inv.get("roles", {}).get(key, {}).get(role, {})
+        if (
+            w.get("enabled") is not True
+            or grant.get("native") is not False
+            or grant.get("tools") != []
+            or grant.get("worktrees") != []
+            or "agy" not in grant.get("agents", [])
+            or w.get("read") is not False
+            or w.get("write") != []
+            or w.get("tools") != []
+            or not w.get("root")
+        ):
+            return False
+        if key == child and (
+            w.get("agents") != ["agy"] or grant.get("agents") != ["agy"]
+        ):
+            return False
+        try:
+            root = Path(w["root"]).expanduser()
+            if not root.is_absolute():
+                return False
+            roots.append(root.resolve(strict=True))
+        except (ValueError, OSError, RuntimeError):
+            return False
+    a, b = roots
+    return not (a.is_relative_to(b) or b.is_relative_to(a)) and all(
+        r.is_dir() for r in roots
+    )
+
+
+def blind_fit(screen, inv, args, q, now):
+    # Only the metadata lane. Parent permissions and task blockers stay intact.
+    if screen["blockers"]:
+        return screen
+    if not isolation_ok(inv, args.project, screen["role"]):
+        return {
+            **screen,
+            "blockers": ["隔离工作区、双层角色或只读边界未核实"],
+            "reasons": {},
+        }
+    probe = policy.suggest(
+        screen["kind"],
+        inv,
+        q,
+        now,
+        project=args.panel_space,
+        screening=True,
+        size=screen["size"],
+        priority=screen["priority"],
+        author=args.author,
+        pin="vela" if args.od_slot else args.require,
+        local=args.local_only,
+    )
+    if not set(probe["blockers"]) <= project_route.EXECUTION_ONLY:
+        return {**screen, "blockers": probe["blockers"], "reasons": {}}
+    return {
+        **screen,
+        "planning_only": True,
+        "reasons": {**screen["reasons"], "agy": probe["reasons"]["agy"]},
+    }
+
+
 def finalize(chosen, screen, project, inv, task):
     panel = chosen["panel"]
     panel["project_state"] = access(screen, inv, task)
     state = panel["project_state"]
+    if panel["isolated"]:
+        ok = isolation_ok(inv, project, state["role"])
+        state.update(
+            parent_state=state["state"], dual_role_verified=ok, packet_only=True
+        )
+        panel["checks"] = [
+            *CHECKS,
+            "各席独立临时只读副本，仅本次获准的脱敏文件，核对摘要，不共享历史、命令、其他评委结果或 MCP",
+            "逐次核实 AGY 订阅与 useG1Credits=false，禁止额外网络、自动重试及回退",
+        ]
+        if ok:
+            state.update(
+                state="isolated_planning_only",
+                next="双层角色已核对，仅规划隔离材料，不授权读取项目或原生启动",
+            )
+        else:
+            state["next"] = "复核两层角色清单、独立目录及禁读写配置"
     if state["state"] == "runtime_missing" and not chosen["selected"]:
         chosen["reason"] = (
             "工作台已登记任务，" if state["registered_task"] else ""
@@ -236,7 +349,11 @@ def finalize(chosen, screen, project, inv, task):
         if vendor in panel["excluded_vendors"] or source == panel["author_client"]:
             reasons.append("原作者或指定厂商回避")
         if project:
-            if state["workspace_present"] and source not in state["workspace_clients"]:
+            if (
+                state["workspace_present"]
+                and source not in state["workspace_clients"]
+                and not (source == "agy" and state.get("dual_role_verified"))
+            ):
                 reasons.append("项目未列入 " + source)
             if state["role"] and not state["role_present"]:
                 reasons.append("未登记 " + state["role"] + " 角色")
@@ -253,6 +370,22 @@ def finalize(chosen, screen, project, inv, task):
                 dict.fromkeys([*reasons, row["reason"]])
             )
     panel["execution_blockers"] = list(screen["blockers"])
+    if panel["isolated"]:
+        panel["execution_blockers"].append(
+            "仅限隔离材料的条件建议，未验证单次隔离环境与禁超额证明"
+        )
+        panel["packet_requirements"] = {
+            "single_use": True,
+            "sealed_inputs": True,
+            "peer_history": False,
+            "project_read": False,
+            "write": False,
+            "native": False,
+            "tools": False,
+            "extra_credits": False,
+            "retry": False,
+            "paid_fallback": False,
+        }
     panel["execution_blockers"].append("仅提供选型，未核验本次执行许可及服务端并发")
     if not project:
         panel["execution_blockers"].append("未核验项目角色")
@@ -326,7 +459,15 @@ def seats(parts, req, pools):
                 finals.extend(p for p in parts if p["final_eligible"])
             for final in finals:
                 group = (*initial, final) if final else initial
-                if len({r["vendor"] for r in group}) != len(group):
+                vendors = {r["vendor"] for r in initial}
+                if final and final["vendor"] in vendors:
+                    continue
+                if (
+                    req.get("vendor_policy", "strict") == "strict"
+                    and len(vendors) != size
+                ):
+                    continue
+                if len({r.get("model", r["vendor"]) for r in group}) != len(group):
                     continue
                 if req["strategy"] == "independent" and len(
                     {p["pool"] for p in group}
@@ -347,6 +488,7 @@ def seats(parts, req, pools):
                 parallel = len(largest_wave(first, req["limit"]))
                 score = (
                     bool(final),
+                    len(vendors),
                     size,
                     parallel,
                     sum(p["images"] for p in first)
@@ -373,32 +515,63 @@ def reserve(group, pools):
             sum(r["week_estimate_pp"] for r in shared),
             "normal",
             sum(r.get("short_estimate_pp") or 0 for r in shared),
+            flex=p["pool"] in hybrid.PRIMARY_POOLS,
         )
         if not b:
             return None
-        result.append({**p, **b})
+        slot = {**p, **b}
+        slot["capacity"] = hybrid.headroom(slot, pools)
+        result.append(slot)
     return result
 
 
 def stages(initial, final, req):
     design = req.get("kind") == "architecture"
+    ordered = sorted(
+        initial,
+        key=lambda p: (req["evidence"] == "mixed" and p["images"], p["quality"]),
+        reverse=True,
+    )
+    first = {}
+    for p in ordered:
+        first.setdefault(p["vendor"], p)
+    initial[:] = [*first.values(), *(p for p in ordered if p is not first[p["vendor"]])]
+    for p in [*initial, *([final] if final else [])]:
+        p.update(
+            base_model=p["model"],
+            vote_group=p["vendor"],
+            same_vendor_exception=False,
+            packet_only=req["isolated"],
+            lane="blind" if req["isolated"] and p["client"] == "agy" else "parent",
+            native_authorized=False,
+            counts_as_new_vendor=True,
+        )
     for index, p in enumerate(initial, 1):
         p.update(
             seat=f"B{index}", stage="initial", role="独立方案" if design else "独立初审"
         )
+        if p is not first[p["vendor"]]:
+            p.update(same_vendor_exception=True, counts_as_new_vendor=False)
+            p["role"] += "（同厂不同模型补位，不增票）"
         if req["evidence"] == "mixed" and not p["images"]:
             p["role"] += "（仅代码与方法）"
     if final:
         final.update(seat="F1", stage="final", role="独立终评，不参与初评计票")
     pairs = []
     if len(initial) > 1:
-        for i, p in enumerate(initial):
-            peer = initial[(i + 1) % len(initial)]
+        load = {p["seat"]: 0 for p in initial}
+        for peer in initial:
+            p = min(
+                (r for r in initial if r is not peer),
+                key=lambda r: (r["vendor"] == peer["vendor"], load[r["seat"]]),
+            )
+            load[p["seat"]] += 1
             pairs.append(
                 {
                     "reviewer": p["seat"],
                     "target": peer["seat"],
                     "new_vote": False,
+                    "same_vendor": p["vendor"] == peer["vendor"],
                     "scope": "method"
                     if req["evidence"] == "mixed"
                     and not (p["images"] and peer["images"])
@@ -411,6 +584,10 @@ def stages(initial, final, req):
 def choose(state, request, result, proof):
     panel = result["panel"]
     notes = panel["models"]
+    panel["budget"] = state.get("estimates", {})
+    panel["budget_note"] = (
+        "按本席预计量合计共享池。样本不足三条使用先验，非实扣。余量紧张按批复核，不重试、不付费回退。"
+    )
     evidence = request["evidence"]
     candidates = []
     primary = hybrid.PRIMARY_POOLS
@@ -424,6 +601,8 @@ def choose(state, request, result, proof):
             entry["reason"] = "原作者或指定回避的厂商"
         elif m in state["blocked"]:
             entry["reason"] = state["blocked"][m]
+        elif m in panel["budget"] and panel["budget"][m]["status"] != "预计可覆盖":
+            entry["reason"] = panel["budget"][m]["status"]
         elif any(k.startswith(m + "@") for k in state["blocked"]):
             entry["reason"] = "额度窗口失效、剩余额度不足或触及保留线"
         else:
@@ -494,7 +673,6 @@ def choose(state, request, result, proof):
         final_ok = (
             part["pool"] in primary
             and part["effort"] in ("high", "xhigh", "max")
-            and part["capacity"] != "tight"
             and (final_fit or 0) >= 60
             and (verified or evidence == "method")
         )
@@ -555,11 +733,31 @@ def choose(state, request, result, proof):
                     }
                 )
             row["reason"] = (
-                "同一原厂已有席位"
+                "共享额度预计不足以再增加一席，重置或余量变化后重查"
+                if len(initial) < request["count"]
+                and reserve([*chosen, p], state["pools"]) is None
+                else "同一原厂已有席位"
                 if p["vendor"] in vendors
                 else "席位上限、独立性或共享预算限制"
             )
+    count = len({p["vendor"] for p in initial})
     panel.update(
+        initial_vendor_count=count,
+        total_vendor_count=len(vendors),
+        vendor_shortfall=request["count"] - count,
+        one_per_vendor=count == len(initial),
+        independent_final_ready=bool(final),
+        cross_vendor_ready=any(not pair["same_vendor"] for pair in pairs),
+        same_vendor_exceptions=[
+            {
+                "seat": p["seat"],
+                "model": p["model"],
+                "vendor": p["vendor"],
+                "reason": "独立原厂不足，补充不同基础模型，按原厂合票",
+            }
+            for p in initial
+            if p["same_vendor_exception"]
+        ],
         initial_count=len(initial),
         initial_shortfall=request["count"] - len(initial),
         final_shortfall=int(request["reserve_final"] and not final),
@@ -587,7 +785,7 @@ def choose(state, request, result, proof):
         shortfall=n,
         status="wait" if not chosen else "partial" if missing else "ok",
         blocked={m: d["reason"] for m, d in notes.items() if not d["selected"]},
-        reason=f"独立初评 {len(initial)}/{request['count']} 家 · 独立终评 {int(bool(final))}/{panel['final_target']} · {'可交叉复核' if pairs else '缺少交叉复核席位'}",
+        reason=f"初评 {len(initial)}/{request['count']} 席，{count} 家原厂 · 独立终评 {int(bool(final))}/{panel['final_target']} · {'可跨厂复核' if panel['cross_vendor_ready'] else '仅同厂复核' if pairs else '缺少交叉复核席位'}",
     )
     if chosen:
         plan = {
@@ -608,6 +806,11 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
         "kind": screen["kind"],
         "evidence": request["evidence"] or evidence_kind(text, focus),
     }
+    if re.search(
+        r"一厂一席|(?:同一?|每家)(?:模型)?(?:原厂|厂商|厂)(?:只|仅|最多|限)(?:能|允许)?(?:占|选)?一席|禁止同厂补位",
+        text,
+    ):
+        req["vendor_policy"] = "strict"
     reason = " · ".join(screen["blockers"]) or "没有合格评审"
     if screen["kind"] not in ("review", "architecture", "research"):
         return empty(
@@ -689,7 +892,7 @@ def describe(s):
     panel = s["panel"]
     lines = [
         panel["project_state"]["next"],
-        f"初评上限 {panel['initial_target']} · 初评缺 {panel['initial_shortfall']} · 另留终评缺 {panel['final_shortfall']} · 规划并发 {panel['planned_parallel']} · 已核验可执行并发 {panel['verified_parallel']}",
+        f"初评 {panel['initial_count']} 席，{panel['initial_vendor_count']} 家 · 上限 {panel['initial_target']} · 初评缺 {panel['initial_shortfall']} · 另留终评缺 {panel['final_shortfall']} · 规划并发 {panel['planned_parallel']} · 已核验可执行并发 {panel['verified_parallel']}",
     ]
     for plan in s["selected"]:
         for p in plan["parts"]:
@@ -704,4 +907,12 @@ def describe(s):
         lines.append(
             f"同厂替补 {p['seat']} · {p['model']} {p['effort']} · 不占席，不额外计票，替换前重查"
         )
+    lines.extend(
+        "初评批次 " + str(i) + " · " + ", ".join(w)
+        for i, w in enumerate(panel["waves"], 1)
+    )
+    if panel["final_gap_reason"]:
+        lines.append(panel["final_gap_reason"] + "，不得定案")
+    if panel.get("budget_note"):
+        lines.append(panel["budget_note"])
     return lines + panel["checks"]
