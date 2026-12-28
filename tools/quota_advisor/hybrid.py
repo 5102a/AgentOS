@@ -1,0 +1,432 @@
+"""Shadow routing. This module has no dispatch or execution interface."""
+
+import hashlib
+import json
+import re
+import time
+
+import decision
+from fleet import GO, SLOTS, select
+from sources import TTL, number, status
+
+POOLS = ("codex", "agy", *SLOTS)
+LEVELS = ("medium", "high", "xhigh", "max")
+FOCUS = {
+    "system": "架构|系统设计|architecture|分布式",
+    "debug": "排错|定位|死锁|竞态|崩溃|bug|故障|排查",
+    "visual": "审美|视觉设计|配色|visual design",
+    "frontend": "页面|前端|布局|组件|frontend|界面",
+    "interaction": "交互|手势|动画|拖拽|interaction",
+    "maintenance": "重构|维护|refactor|解耦",
+    "performance": "性能|延迟|吞吐|performance",
+    "integration": "联调|跨模块|集成|integration",
+    "backend": "后端|服务端|数据库|backend",
+    "tests": "测试|回归|验收|test",
+}
+DEFAULTS = {
+    "architecture": ["system", "backend"],
+    "build": ["delivery", "backend"],
+    "research": ["system", "reason"],
+    "review": ["maintenance", "reason"],
+    "batch": ["delivery"],
+}
+AXES = (
+    "system",
+    "backend",
+    "delivery",
+    "reason",
+    "frontend",
+    "interaction",
+    "maintenance",
+    "performance",
+    "visual",
+)
+SIGNALS = {
+    "debug": ["system", "reason", "backend"],
+    "integration": ["delivery", "system"],
+    "tests": ["delivery", "maintenance"],
+}
+# Scores for each axis are compared within one benchmark only.
+COST = {"small": 1, "medium": 4, "large": 10}
+RESERVE = {"codex": 20, "agy": 12, "omp": 8}
+
+
+def task_features(row, text, focus):
+    tags = [k for k, v in FOCUS.items() if re.search(v, text, re.IGNORECASE)]
+    if focus and focus not in tags:
+        tags.append(focus)
+    axes = [a for tag in tags for a in SIGNALS.get(tag, [tag])]
+    return {
+        "kind": row["kind"],
+        "size": row["size"],
+        "priority": row["priority"],
+        "current": row["current"],
+        "tags": tags,
+        "axes": list(dict.fromkeys(axes or DEFAULTS[row["kind"]])),
+    }
+
+
+def pool_info(slot, x, now):
+    state = status(x, now)
+    if state != "有效":
+        return {"state": state}
+    windows = {}
+    for field, reset, span in (
+        ("week", "reset", 604800),
+        ("short", "short_reset", 18000),
+    ):
+        if field == "short" and slot not in ("agy", *GO) and field not in x:
+            continue
+        if x.get(field) is None or not x.get(reset):
+            return {"state": "窗口不全"}
+        seconds = number(x[reset]) - now
+        windows[field] = {
+            "left": round(number(x[field], 100), 4),
+            "minutes": round(seconds / 60, 1),
+            "pace_target": round(min(100, seconds * 100 / span), 2),
+        }
+    return {"state": "有效", **windows}
+
+
+def budget(info, client, cost, priority):
+    if info["state"] != "有效":
+        return None
+    margins = []
+    left = {}
+    for k, mul, line in [("week", 1, RESERVE[client]), ("short", 2, 5)]:
+        if k not in info:
+            continue
+        w = info[k]
+        after = w["left"] - cost * mul
+        if after < (0 if priority == "urgent" else line):
+            return None
+        left[k] = round(after, 3)
+        margins.append(after - w["pace_target"])
+    pace = min(margins)
+    if priority == "background" and pace <= 0:
+        return None
+    return {"projected": left, "pace_margin": round(pace, 2)}
+
+
+def build(screen, inv, q, now, profile, text="", focus=None):
+    if screen["kind"] not in DEFAULTS or any(
+        b != "通用估算，未检查具体项目" for b in screen["blockers"]
+    ):
+        return None
+    task = task_features(screen, text, focus)
+    pools = {k: pool_info(k, q.get(k), now) for k in POOLS}
+    caps = profile["models"]
+    deadline = now + TTL
+    for k, p in pools.items():
+        if p["state"] != "有效":
+            continue
+        x = q[k]
+        deadline = min(
+            deadline,
+            x["at"] + min(TTL, x["ttl"]),
+            x.get("generated", now) + TTL,
+            *[x[r] for r in ("reset", "short_reset", "until") if x.get(r)],
+        )
+    full = COST[task["size"]]
+    urgent = task["priority"] == "urgent"
+    difficult = task["kind"] in ("architecture", "review") or bool(
+        {"system", "debug", "integration", "interaction", "performance"}
+        & set(task["tags"])
+    )
+    routes = []
+    key_only = []
+    blocked = {}
+    for m, model in caps.items():
+        client = model["client"]
+        rule = screen["reasons"].get(client, {})
+        if not rule.get("screened"):
+            blocked[m] = rule.get("reason", "未授权")
+            continue
+        binding = inv["clients"][client]["model"]
+        if binding not in model["bindings"]:
+            blocked[m] = "客户端绑定未核实"
+            continue
+        if client == "omp":
+            slots = [
+                k
+                for k in model["pools"]
+                if k in inv.get("od_routes", {})
+                and binding == "astergate-local/" + m
+                and q.get(k, {}).get("funding") == "coding_plan"
+            ]
+        else:
+            slots = [client]
+        levels = [e for e in LEVELS if e in model["efforts"]]
+        if not slots or not levels:
+            blocked[m] = "缺少精确的模型、强度或钱包保护证明"
+            continue
+        axes = task["axes"]
+        evidence = [model["scores"][a] for a in axes if a in model["scores"]]
+        if not evidence:
+            blocked[m] = "缺少相关能力证据"
+            continue
+        fit = sum(evidence) / len(evidence)
+        for k in slots:
+
+            def option(scope, cost, k=k, client=client, m=m, levels=levels, fit=fit):
+                b = budget(pools[k], client, cost, task["priority"])
+                if b is None:
+                    return None
+                if client == "omp":
+                    proof = inv["od_routes"][k]
+                    if (
+                        select(
+                            q,
+                            {**inv, "od_routes": {k: proof}},
+                            now,
+                            cost,
+                            task["priority"],
+                        )
+                        != k
+                    ):
+                        return None
+                effort = (
+                    "max"
+                    if difficult and urgent
+                    else "xhigh"
+                    if difficult
+                    else "medium"
+                    if task["size"] == "small"
+                    else "high"
+                )
+                effort = max(
+                    (e for e in levels if LEVELS.index(e) <= LEVELS.index(effort)),
+                    key=LEVELS.index,
+                    default=levels[0],
+                )
+                score = (
+                    fit
+                    + max(-15, min(8, b["pace_margin"] * 0.24))
+                    + (2 if task["current"] == client else 0)
+                )
+                return {
+                    "model": m,
+                    "client": client,
+                    "pool": k,
+                    "effort": effort,
+                    "scope": scope,
+                    "fit": round(fit, 1),
+                    "local": round(score, 2),
+                    **b,
+                }
+
+            whole = option("full", full)
+            part = (
+                option("key", 1)
+                if difficult and full > 1 and task["kind"] != "review"
+                else None
+            )
+            if whole:
+                routes.append(whole)
+            if part:
+                key_only.append(part)
+            if not (whole or part):
+                blocked[m + "@" + k] = "窗口无效或余量不足"
+            if client == "omp" and (whole or part):
+                deadline = min(deadline, inv["od_routes"][k].expires)
+    options = []
+
+    def add(parts, score):
+        def label(r):
+            return f"{r['model']} ({r['pool']}, {r['effort']}, {r['scope']})"
+
+        options.append(
+            {
+                "id": "p" + str(len(options) + 1),
+                "label": " + ".join(map(label, parts)),
+                "parts": parts,
+                "local": round(score, 2),
+            }
+        )
+
+    for r in routes:
+        add([r], r["local"])
+    for a in key_only:
+        # Only split implementation. Do not delegate a review or dilute an architecture decision.
+        partners = [
+            b
+            for b in routes
+            if b["pool"] != a["pool"]
+            and task["kind"] == "build"
+            and a["fit"] >= b["fit"]
+        ]
+        for b in partners:
+            add(
+                [a, {**b, "scope": "implementation"}],
+                0.55 * a["local"] + 0.45 * b["local"] - 4,
+            )
+        if not partners and not any(b["pool"] == a["pool"] for b in routes):
+            add([a], a["local"] - 9)
+    state = {
+        "task": task,
+        "capabilities": {
+            m: {
+                k: v
+                for k, v in c.items()
+                if k in ("scores", "efforts", "pools", "tested", "go_factor")
+            }
+            for m, c in caps.items()
+        },
+        "pools": pools,
+        "blocked": blocked,
+        "options": options,
+        "weekly_cost_pp_prior": full,
+        "history": "unverified",
+        "ultra_unlimited": "not_verified"
+        if now + {"small": 360, "medium": 1800, "large": 7200}[task["size"]]
+        < profile["review_at"]
+        else "excluded",
+    }
+    if now < profile["review_at"]:
+        deadline = min(deadline, profile["review_at"])
+    state["benchmark_axes"] = {
+        "modeldial": ["backend", "frontend", "maintenance", "delivery", "visual"],
+        "decathlon": ["system", "reason", "performance", "interaction"],
+    }
+    return state, deadline
+
+
+def fingerprint(state, q):
+    # The binding, eligibility and all windows are rechecked on every cache hit.
+    key = [
+        state["task"],
+        state["capabilities"],
+        state["blocked"],
+        state["ultra_unlimited"],
+        [
+            (
+                k,
+                p["state"],
+                q.get(k, {}).get("week"),
+                q.get(k, {}).get("short"),
+                (q.get(k, {}).get("reset") or 0) // 600,
+                (q.get(k, {}).get("short_reset") or 0) // 600,
+            )
+            for k, p in state["pools"].items()
+        ],
+        [p["label"] for p in state["options"]],
+    ]
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+
+def score(state, deadline, cache, now, root, allow, force, q):
+    options = state["options"]
+    ranks = sorted([x["local"] for x in options], reverse=True)
+    close = len(ranks) > 1 and ranks[0] - ranks[1] <= 7
+    complex_task = state["task"]["kind"] in ("architecture", "review") or any(
+        len(p["parts"]) > 1 for p in options
+    )
+    key = fingerprint(state, q)
+    hit = cache.get(key, {})
+    ids = {p["id"] for p in options} | {"wait"}
+    if 0 <= now - hit.get("at", 0) < 600 and set(hit.get("scores", {})) == ids:
+        scores = hit["scores"]
+        if abs(sum(number(v, 100) for v in scores.values()) - 100) < 1:
+            return "D1.3 Ultra · 缓存", scores
+    if len(options) < 2 or not (force or close or complex_task):
+        return "本地快速判断", {}
+    if not allow:
+        return "本地预估 · 可请求评分", {}
+    if deadline - now < 12:
+        return "快照将到期 · 未请求评分", {}
+    try:
+        scores = decision.request(root, state, deadline)
+        if time.time() >= deadline:
+            return "评分到达时快照已失效", {}
+        cache[key] = {"at": now, "scores": scores}
+        return "D1.3 Ultra", scores
+    except Exception:  # noqa: BLE001 - never surface gateway payloads or credentials
+        return "评分不可用 · 本地预估", {}
+
+
+def compare(
+    screen,
+    inv,
+    q,
+    now,
+    profile,
+    cache,
+    root,
+    *,
+    text="",
+    focus=None,
+    allow=False,
+    force=False,
+):
+    snapshot = build(screen, inv, q, now, profile, text, focus)
+    if not snapshot:
+        return {
+            "source": "不参与评分",
+            "reason": " · ".join(screen["blockers"]),
+            "plans": [],
+        }
+    state, deadline = snapshot
+    source, scores = score(state, deadline, cache, now, root, allow, force, q)
+    options = state["options"]
+    for p in options:
+        p["preference"] = scores.get(p["id"])
+    ranked = sorted(
+        options, key=lambda p: scores[p["id"]] if scores else p["local"], reverse=True
+    )
+    out = {
+        "source": source,
+        "plans": ranked,
+        "wait": scores.get("wait"),
+        "until": deadline,
+        "snapshot": state,
+    }
+    if deadline <= int(time.time()):
+        return {"source": "数据到期", "reason": "等待刷新", "plans": []}
+    if not ranked:
+        out["reason"] = "没有通过权限、额度和计费检查的方案"
+        return out
+    if scores:
+        out["until"] = min(deadline, cache[fingerprint(state, q)]["at"] + 600)
+        top = ranked[0]["preference"]
+        if top - scores["wait"] < 2 or (
+            len(ranked) > 1 and top - ranked[1]["preference"] < 2
+        ):
+            out["reason"] = "等待或偏好接近，需人工判断"
+            return out
+        ranked = [p for p in ranked if p["preference"] > scores["wait"]]
+    first = ranked[0]
+    out["first"] = first["id"]
+    used = {part["pool"] for part in first["parts"]}
+    alternate = next(
+        (p for p in ranked[1:] if not used.intersection(r["pool"] for r in p["parts"])),
+        None,
+    )
+    if alternate:
+        out["alternate"] = alternate["id"]
+    out["reason"] = " · ".join(
+        f"{r['pool']} 预计周余 {r['projected']['week']:.1f}%"
+        + (
+            f" / 短窗余 {r['projected']['short']:.1f}%"
+            if "short" in r["projected"]
+            else ""
+        )
+        for r in first["parts"]
+    )
+    return out
+
+
+def history(samples):
+    # Only like-for-like, whole-task picks count towards client agreement.
+    pairs = [
+        s
+        for s in samples
+        if s["baseline"] and len(s["hybrid"]) == 1 and s["hybrid"][0][2] == "full"
+    ]
+    live = [s for s in samples if s["source"] == "D1.3 Ultra"]
+    return {
+        "count": len(samples),
+        "comparable": len(pairs),
+        "agree": sum(s["baseline"] == s["hybrid"][0][0] for s in pairs),
+        "scored": len(live),
+        "last": live[-1] if live else None,
+    }

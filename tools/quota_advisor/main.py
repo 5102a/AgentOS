@@ -13,6 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import hybrid
 from display import dashboard, summary
 from fleet import overview, register
 from opendesign_billing import review, vela
@@ -174,10 +175,25 @@ def parser():
             a.add_argument("--author", choices=CLIENTS, help="独立审查时的原作者")
             a.add_argument("--require", choices=CLIENTS, help="只考虑该客户端")
             a.add_argument("--local-only", action="store_true")
+            a.add_argument(
+                "--focus", choices=hybrid.FOCUS, help="任务侧重点，原有建议不变"
+            )
+            mode = a.add_mutually_exclusive_group()
+            mode.add_argument(
+                "--decide",
+                action="store_true",
+                help="比较多个方案时请求一次 D1.3 评分，可能计费，命中缓存则复用",
+            )
+            mode.add_argument(
+                "--no-score", action="store_true", help="仅做本地比较，不发起决策请求"
+            )
+    sub.choices[
+        "recommend"
+    ].epilog = "启用混合对照时，主动查询的复杂或接近方案可能产生一次 OpenRouter 决策费用。--cached 只读缓存，--no-score 不新增评分。"
     return p
 
 
-def task_row(task, inv, q, now, args=None):
+def task_row(task, inv, q, now, args=None, *, screening=False):
     opts = {}
     auto = classify(task.get("next", ""))
     kind = auto
@@ -206,6 +222,7 @@ def task_row(task, inv, q, now, args=None):
         project=task.get("project"),
         tree=tree,
         current=task.get("agent"),
+        screening=screening,
         **opts,
     )
     res.update(project=task.get("project"), task=task.get("id"))
@@ -279,6 +296,8 @@ def calculate(args, root, conf):
             ),
             ("router",): lambda: router(Path(conf["router_key"])),
         }
+        if args.cmd == "recommend":
+            auto.pop(("router",))  # A decision needs no general-purpose wallet key.
         candidates = register(od, old, auto)
         if (od / "target.json").is_file() and not (
             args.cmd == "quota" and args.manual_od
@@ -308,13 +327,114 @@ def calculate(args, root, conf):
         )
         if routes:
             guard["expires"] = min(p.expires for p in routes.values())
+    try:
+        profile = load(root / "routing.json")
+        cache = load(root / "route-cache.json", {})
+        cache = {k: v for k, v in cache.items() if 0 <= now - v["at"] < 600}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        profile, cache = {}, {}
+
+    def parallel(task, cli=None, kind=None):
+        row = (
+            task_row(task, inv, q, now, cli) if not kind else suggest(kind, inv, q, now)
+        )
+        if profile is None:
+            return row
+        try:
+            screen = (
+                task_row(task, inv, q, now, cli, screening=True)
+                if not kind
+                else suggest(kind, inv, q, now, screening=True)
+            )
+            allow = bool(
+                cli
+                and not cli.cached
+                and not cli.local_only
+                and not cli.no_score
+                and (cli.decide or profile.get("score_on_recommend") is True)
+            )
+            result = hybrid.compare(
+                screen,
+                inv,
+                q,
+                now,
+                profile,
+                cache,
+                root,
+                text=task.get("next", ""),
+                focus=cli.focus if cli else None,
+                allow=allow,
+                force=bool(cli and cli.decide),
+            )
+            row["hybrid"] = result
+            if result["source"] == "D1.3 Ultra":
+                # Refresh grants after the round trip, before publishing any model choice.
+                live = inventory(conf, root)
+                if (
+                    any(
+                        live.get(k) != inv.get(k)
+                        for k in ("clients", "spaces", "roles")
+                    )
+                    or (
+                        cli.task
+                        and load(desk / "tasks" / cli.project / cli.task / "task.json")
+                        != task
+                    )
+                    or int(time.time()) >= result["until"]
+                ):
+                    raise ValueError()
+                write(root / "route-cache.json", dict(list(cache.items())[-40:]))
+        except Exception:  # noqa: BLE001 - keep the baseline independent
+            row["hybrid"] = {
+                "source": "混合评分暂停",
+                "plans": [],
+                "reason": "输入或评分校验失败",
+            }
+        return row
+
     if args.cmd == "recommend":
         task = {"project": args.project}
         if args.task:
             task = load(desk / "tasks" / args.project / args.task / "task.json")
             if not task or task["project"] != args.project or task["id"] != args.task:
                 raise ValueError()
-        result = task_row(task, inv, q, now, args)
+        started = time.monotonic()
+        result = parallel(task, args)
+        if not args.cached and not args.local_only and "hybrid" in result:
+            try:
+                path = root / "route-comparisons.json"
+                samples = load(path, [])
+                h = result["hybrid"]
+                pick = next((p for p in h["plans"] if p["id"] == h.get("first")), None)
+                # Observations are paired predictions, never training labels.
+                samples.append(
+                    {
+                        "at": now,
+                        "kind": result["kind"],
+                        "size": result["size"],
+                        "priority": result["priority"],
+                        "baseline": result["recommendation"],
+                        "hybrid": [
+                            [r["client"], r["model"], r["scope"]] for r in pick["parts"]
+                        ]
+                        if pick
+                        else [],
+                        "source": h["source"],
+                        "preference": pick["preference"] if pick else None,
+                        "alternate": next(
+                            (
+                                p["parts"][0]["model"]
+                                for p in h["plans"]
+                                if p["id"] == h.get("alternate")
+                            ),
+                            None,
+                        ),
+                        "latency_ms": round((time.monotonic() - started) * 1000),
+                    }
+                )
+                write(path, samples[-500:])
+            except (OSError, ValueError, TypeError, AttributeError):
+                result["comparison_log_error"] = True
         result["at"] = now
         result["opendesign_policy"] = guard
         result["opendesign_accounts"] = accounts
@@ -349,19 +469,33 @@ def calculate(args, root, conf):
         "paused": (root / "paused").exists(),
         "inventory_error": bool(inv.get("error")),
     }
+    if profile:
+        try:
+            data["history"] = hybrid.history(load(root / "route-comparisons.json", []))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+            data["history"] = {}
     if not args.cached or args.pause:
-        plans = [task_row(task, inv, q, now) for task in active(desk)]
+        plans = [parallel(task) for task in active(desk)]
         examples = [
-            suggest(k, inv, q, now)
-            for k in ("architecture", "research", "batch", "build")
+            parallel({}, kind=k) for k in ("architecture", "research", "batch", "build")
         ]
         data["active_count"] = len(plans)
+        data["hybrid_until"] = min(
+            [now + TTL]
+            + [
+                p["hybrid"]["until"]
+                for p in plans + examples
+                if "until" in p.get("hybrid", {})
+            ]
+        )
         write(
             root / "recommendations.json",
             {
                 "at": now,
                 "mode": "observe",
                 "plans": plans,
+                "examples": examples,
+                "history": data.get("history", {}),
                 "opendesign_policy": guard,
                 "opendesign_accounts": accounts,
             },
@@ -417,6 +551,8 @@ def main():
         p.error("请配合 --manual-od 使用")
     if args.cmd == "recommend" and not (args.type or args.task):
         p.error("请指定 项目 任务 或 --type")
+    if args.cmd == "recommend" and args.decide and (args.cached or args.local_only):
+        p.error("离线查询不允许请求决策评分")
     while True:
         data = run(args, HERE)
         if data is None or getattr(args, "tick", False):

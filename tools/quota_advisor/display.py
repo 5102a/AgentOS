@@ -5,7 +5,7 @@ from html import escape
 
 from fleet import table, window
 from plan_only import notice
-from policy import LABELS
+from policy import KINDS, LABELS
 
 
 def clock(t):
@@ -116,6 +116,12 @@ def summary(data):
                     f"首选周用量估算 {row['estimated_week_pp']} 个百分点，来自初始假设"
                 )
         lines.extend(data["blockers"])
+        if "hybrid" in data:
+            lines.append(comparison(data))
+            h = data["hybrid"]
+            if h.get("wait") is not None:
+                lines.extend("  " + option_text(p) for p in h["plans"])
+                lines.append(f"  等待 · 偏好 {h['wait']:.1f}%　相对偏好不代表成功率")
     return "\n".join(lines)
 
 
@@ -155,9 +161,9 @@ def line(p):
         else ""
     )
     return f"""<section><div><b>{title}</b><small>{label}</small></div>
-    <div><b class="pick">{name(first) if first else "暂不推荐"}</b><small>备选 {name(p["alternate"])}</small></div>
+    <div><small>原推荐</small><b class="pick">{name(first) if first else "暂不推荐"}</b><small>备选 {name(p["alternate"])}</small></div>
     <div><details><summary>{reason or "查看原因"}{estimate}</summary>{rows or "单独核验，不走通用排序"}</details>
-    <small class="note">{warning}</small></div></section>"""
+    <small class="pick">{escape(comparison(p))}</small><small class="note">{warning}</small></div></section>"""
 
 
 STYLE = """
@@ -191,7 +197,7 @@ const tick=()=>{
 def valid_until(data):
     q = data["quota"]
     # Invalidate the recommendations as soon as a contributing source expires.
-    deadlines = [data["at"] + 120]
+    deadlines = [data["at"] + 120, data.get("hybrid_until", data["at"] + 120)]
     guard = data.get("opendesign_policy", {})
     if guard.get("protected"):
         deadlines.append(guard["expires"])
@@ -236,10 +242,87 @@ def dashboard(data, plans, examples):
 <p class="note">{escape(notice(data.get("opendesign_policy")))}</p>
 <div class="grid">{"".join(card(k, q.get(k, {})) for k in LABELS)}</div>
 {table(data)}
+<p>{escape(history_text(data))}</p>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
-<h2>通用任务参考</h2>{"".join(map(line, examples))}
-<footer><b>如何复查</b><p>刷新额度 <code>agentos quota --refresh</code>　按任务查询 <code>agentos recommend 项目 任务</code></p>
+<h2>通用任务参考</h2><small>原推荐与混合方案并行展示。偏好仅在同一次决策内比较，非成功率。自动刷新不发起模型评分。</small>{"".join(map(line, examples))}
+<footer><b>如何复查</b><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗是演示估计，尚未以真实结果校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
 <small>AGY 第三方组当前未绑定。OpenDesign 优先读取 Vela 实时预查，手动读数另行标明。仅套餐策略约束推荐。独立调用与网关执行仍须单独保护。OpenRouter 仅供专用判断。</small></footer>
 <script>{SCRIPT}</script></html>"""
+
+
+def option_text(plan):
+    def part(r):
+        scope = {"full": "", "key": "关键判断", "implementation": "实现与验证"}[
+            r["scope"]
+        ]
+        return " ".join(
+            x
+            for x in [
+                r["model"],
+                r["effort"],
+                scope,
+                r["pool"] if r["client"] == "omp" else "",
+            ]
+            if x
+        )
+
+    suffix = (
+        f" · 偏好 {plan['preference']:.1f}%"
+        if plan["preference"] is not None
+        else f" · 本地 {plan['local']:.1f}"
+    )
+    return " → ".join(part(r) for r in plan["parts"]) + suffix
+
+
+def comparison(row, compact=False):
+    h = row.get("hybrid")
+    if not h:
+        return ""
+    plans = {p["id"]: p for p in h["plans"]}
+    first = plans.get(h.get("first"))
+    alt = plans.get(h.get("alternate"))
+    result = option_text(first) if first else "暂不推荐"
+    if first and first["parts"][-1]["scope"] == "key":
+        result += "（后续待定）"
+    text = "混合 · " + result + " · " + h["source"]
+    if not compact:
+        if first:
+            text += "　跨池备选 " + (option_text(alt) if alt else "无")
+        if h.get("reason"):
+            text += "　" + h["reason"]
+    return text
+
+
+def history_text(data):
+    try:
+        return _history_text(data)
+    except (
+        ValueError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        OSError,
+        TypeError,
+        OverflowError,
+    ):
+        return "历史对照暂不可用"
+
+
+def _history_text(data):
+    h = data.get("history", {})
+    if not h.get("count"):
+        return ""
+    msg = f"最近 {h['count']} 次主动对照 · D1.3 有效回包 {h['scored']} 次"
+    if h["comparable"]:
+        msg += (
+            f" · 整单首选客户端一致 {h['agree']}/{h['comparable']}（尚未验证任务结果）"
+        )
+    last = h.get("last")
+    if last:
+        chosen = " → ".join(r[1] for r in last["hybrid"]) or "等待"
+        msg += f"　历史评分 {clock(last['at'])} · {KINDS[last['kind']][0]} · 原推荐 {name(last['baseline'])} · D1.3 {chosen}"
+        if last.get("preference") is not None:
+            msg += f"（偏好 {last['preference']:.1f}%）"
+    return msg

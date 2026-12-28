@@ -83,6 +83,7 @@ def suggest(
     project=None,
     tree=None,
     current=None,
+    screening=False,
 ):
     label, role, fit, minimum = KINDS[kind]
     result = {
@@ -157,6 +158,8 @@ def suggest(
             return no("未注册、停用或不可用")
         if not client["matches"]:
             return no("模型绑定与计费组不匹配")
+        if screening:
+            return {"reason": "通过客户端检查", "screened": True, "score": None}
         if fit[i] < minimum:
             return no("低于任务适配门槛")
         slot = name
@@ -219,6 +222,9 @@ def suggest(
         }
 
     scores = result["reasons"]
+    if screening:
+        result["reasons"] = {k: evaluate(i, k) for i, k in enumerate(CLIENTS)}
+        return result
     for i, name in enumerate(CLIENTS):
         scores[name] = evaluate(i, name)
         if (

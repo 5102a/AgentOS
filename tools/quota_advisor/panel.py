@@ -5,7 +5,7 @@ import hashlib
 from datetime import datetime
 from html import escape
 
-from display import card, name, valid_until
+from display import card, comparison, history_text, name, valid_until
 from fleet import LABEL, table
 from plan_only import notice
 from policy import LABELS
@@ -75,8 +75,8 @@ def task(plan):
     title = escape(plan["project"] + " / " + plan["task"])
     return f"""<div class="task">
 <div><b>{title}</b><small>{escape(plan["label"])} · 当前 {current}</small></div>
-<div><b class="pick">{pick(plan)}</b><small>备选 {other}</small></div>
-<div><small>{escape(reason)}</small><small class="note">{escape(note)}</small></div></div>"""
+<div><small>原推荐</small><b class="pick">{pick(plan)}</b><small>备选 {other}</small></div>
+<div><b class="pick">{escape(comparison(plan))}</b><small>{escape(reason)}</small><small class="note">{escape(note)}</small></div></div>"""
 
 
 def panel(data, plans, examples):
@@ -85,7 +85,7 @@ def panel(data, plans, examples):
     mode = "自动刷新已暂停" if data["paused"] else "自动刷新"
     cards = "".join(card(k, q.get(k, {})) for k in LABELS if k != "third")
     types = "".join(
-        f'<div><small>{escape(p["label"])}</small><b class="pick">{pick(p)}</b></div>'
+        f'<div><small>{escape(p["label"])}</small><b class="pick">原推荐 · {pick(p)}</b><small>{escape(comparison(p, True))}</small></div>'
         for p in examples
     )
     rows = "".join(map(task, plans)) or "<small>暂无进行中任务</small>"
@@ -99,7 +99,8 @@ def panel(data, plans, examples):
 {table(data)}
 <div class="head"><h2>调度推荐 · {len(plans)} 项进行中</h2><span id="fresh">{message}</span><small>仅推荐，不自动派单</small></div>
 {rows}<div class="types">{types}</div>
-<small style="margin-top:8px">按任务类型预估 · {note}</small>"""
+<small style="margin-top:8px">{escape(history_text(data))}</small>
+<small style="margin-top:8px">混合路由对照 · 本地分与模型偏好分开显示，偏好不代表成功率 · 自动刷新不调用评分模型 · {note}</small>"""
     limit = valid_until(data)
     revision = digest(f"{limit}:{content}:{STYLE}:{SCRIPT}")
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">

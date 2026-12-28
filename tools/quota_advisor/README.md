@@ -51,3 +51,49 @@ A private fleet.json selects monitored Go login slots with active_go alongside t
 Enrollment uses a short-lived local device-login receiver, isolated AMR_HOME per account and the official HTTPS workspace directory. Only enrollment reads the authorized control credential, and only in memory for that directory. A device login alone does not verify the existing model key. The visible console prefix can corroborate a gateway label but cannot authorize wallet use. Never log activation URLs or operator configuration. The periodic collector uses the CLI only. It checks each account separately and never runs a model. Among protected eligible routes, Go with near-term window resets takes priority before Ultra coding credits, then verified membership gifts.
 
 The private workspace_checks map links workspace digests to the digests of reviewed, masked console prefixes. Match these independently against prefix_checks. Never infer a gateway account from a login slot number. The dashboard shows the two labels separately. A missing or ambiguous review leaves the key unconfirmed. Update the private model target when the mapped routing pool changes. Refresh the review after any rotation. The wallet column reports a Vela preview, which cannot authorize a route.
+
+## Hybrid comparison (operator opt-in)
+
+Install hybrid.py and decision.py alongside the other Python modules including
+fleet.py and plan_only.py. Without an owner-only routing.json the existing
+recommendation is the only result. This profile holds the reviewed model map
+outside the repository. Decision wording is loaded from an owner-only
+decision-template.json containing instructions and wait strings. Each model has a client, reviewed parent bindings, pools,
+supported efforts, per-axis scores and optional tested effort and Go multiplier.
+Use an empty effort list where the requested level is unverified. Set review_at
+to a conservative Unix timestamp for the next promotional entitlement review.
+The comparator does not infer free usage. OpenDesign still needs the exact
+binding, positive account-specific protection and fresh plan checks. No
+OpenDesign gifts, API wallet, other execution providers or shadow dispatch.
+
+The original recommendation and alternate remain authoritative for existing
+readers. The separate hybrid object contains available plans and a relative
+preference or a local heuristic. Only the operator can act on these suggestions.
+An option may describe just the key decision, leaving implementation pending.
+Current client bindings remain unchanged. A suggested variant or effort would
+need a manual switch. A second pool is required for a quota backup.
+
+For a preview use `agentos recommend --cached --type build --focus integration --json`.
+Use --no-score to refresh quota without new inference. The homepage, scheduled
+checks, task events, local-only and cached queries never call the model. A
+foreground recommendation can use paid scoring for a difficult or close choice
+when score_on_recommend is true. Otherwise --decide explicitly requests scoring.
+At least two eligible plans and a fresh snapshot are required. A single request
+goes through the separately verified local decisions client and its sole allowed
+model. No retry, chat fallback, or general-purpose API key. A valid preference
+may be reused for up to ten minutes with matching features, options, balances,
+evidence and reset buckets. Live constraints take precedence. A two-point
+near tie or a leading wait option defers the pick. A provider error falls back
+to a visibly labelled local estimate. A failed eligibility check cannot turn
+into a grant.
+
+The decision request contains fixed task tags, capability evidence, anonymous
+pool readings, constraint reasons and options. It excludes raw text, workspace,
+project and task identifiers, accounts, credentials, baseline votes and local
+rankings. These quota and capability summaries are shared externally for scoring.
+Comparison history keeps up to 500 foreground observations and no raw requests
+or replies. Client agreement does not measure task accuracy. Static cost priors
+are uncalibrated and do not reserve capacity. Do not train on predicted outcomes.
+To disable paid automatic comparison set score_on_recommend to false in the
+private profile. To disable the entire shadow view move the profile aside and
+let the normal refresh regenerate the dashboard.
