@@ -52,6 +52,23 @@
   "if": {"properties": {"hard_blockers": {"minItems": 1}}},
   "then": {"properties": {"candidate": {"type": "null"}}},
   "else": {
+    "oneOf": [
+      {"properties": {
+        "candidate": {"properties": {"agent": {"const": "codex"}, "model": {"const": "gpt-6.3-astra"}}},
+        "seats": {"items": {"$ref": "#/$defs/astra"}},
+        "ranked": {"items": {"$ref": "#/$defs/astra", "properties": {"vendor": {"const": "openai"}}}}
+      }},
+      {"properties": {
+        "candidate": {"properties": {"agent": {"const": "antigravity"}, "model": {"const": "gemini-4-neon"}}},
+        "seats": {"items": {"$ref": "#/$defs/neon"}},
+        "ranked": {"items": {"$ref": "#/$defs/neon", "properties": {"vendor": {"const": "google"}}}}
+      }},
+      {"properties": {
+        "candidate": {"properties": {"agent": {"const": "antigravity"}, "model": {"const": "gemini-helium"}}},
+        "seats": {"items": {"$ref": "#/$defs/helium"}},
+        "ranked": {"items": {"$ref": "#/$defs/helium", "properties": {"vendor": {"const": "google"}}}}
+      }}
+    ],
     "properties": {
       "candidate": {"$ref": "#/$defs/candidate"},
       "mode": {"const": "observe"},
@@ -72,6 +89,9 @@
     }
   },
   "$defs": {
+    "astra": {"properties": {"client": {"const": "codex"}, "model": {"const": "gpt-6.3-astra"}, "vendor": {"enum": ["openai", null]}}},
+    "neon": {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-4-neon"}, "vendor": {"enum": ["google", null]}}},
+    "helium": {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-helium"}, "vendor": {"enum": ["google", null]}}},
     "advisory": {"enum": ["角色未开放原生调用", "工作区读取未开放"]},
     "time": {"type": ["number", "null"], "minimum": 0, "maximum": 1000000000000},
     "gap": {"type": ["integer", "null"], "minimum": 0, "maximum": 8},
@@ -82,11 +102,15 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["seat", "stage", "client", "vendor", "model", "effort", "scope", "basis"],
+        "anyOf": [
+          {"properties": {"vendor": {"type": "null"}}},
+          {"$ref": "#/$defs/astra"}, {"$ref": "#/$defs/neon"}, {"$ref": "#/$defs/helium"}
+        ],
         "properties": {
           "seat": {"$ref": "#/$defs/seat_id"},
           "stage": {"enum": ["initial", "final", null]},
           "client": {"enum": ["codex", "agy", "omp", "vela", null]},
-          "vendor": {"enum": ["openai", "google", "anthropic", "deepseek", "moonshot", "zhipu", null]},
+          "vendor": {"enum": ["openai", "google", null]},
           "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium", null]},
           "effort": {"enum": ["medium", "high", "xhigh", "max", "persistent", null]},
           "scope": {"enum": ["key", "implementation", "full", null]},
@@ -123,12 +147,12 @@
       "required": ["agent", "model", "effort"],
       "properties": {
         "agent": {"enum": ["codex", "antigravity"]},
-        "model": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,95}$"},
+        "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium"]},
         "effort": {"enum": ["medium", "high", "xhigh", "max"]}
       },
       "if": {"properties": {"agent": {"const": "codex"}}},
       "then": {"properties": {"model": {"const": "gpt-6.3-astra"}}},
-      "else": {"properties": {"effort": {"enum": ["medium", "high", "xhigh"]}}}
+      "else": {"properties": {"model": {"enum": ["gemini-4-neon", "gemini-helium"]}, "effort": {"enum": ["medium", "high", "xhigh"]}}}
     }
   }
 }

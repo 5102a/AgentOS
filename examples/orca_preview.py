@@ -1,6 +1,26 @@
 """Pure, fail-closed projection of a live AgentOS route. See docs/orca-preview.md."""
 
-import re
+from typing import NamedTuple
+
+
+class Binding(NamedTuple):
+    client: str
+    agent: str
+    vendor: str
+    pool: str
+    efforts: tuple[str, ...]
+
+
+# Protocol limits only. Each pair also needs an independent host attestation.
+# An agent can expose several vendors with different subscription pools.
+GEMINI = Binding("agy", "antigravity", "google", "agy", ("medium", "high", "xhigh"))
+BINDINGS = {
+    "gpt-6.3-astra": Binding(
+        "codex", "codex", "openai", "codex", ("medium", "high", "xhigh", "max")
+    ),
+    "gemini-4-neon": GEMINI,
+    "gemini-helium": GEMINI,
+}
 
 ADVISORY = ("角色未开放原生调用", "工作区读取未开放")
 HARD = (
@@ -22,9 +42,7 @@ HARD = (
     "未核验项目角色",
 )
 CLIENTS = ("codex", "agy", "omp", "vela")
-VENDORS = {"codex": "openai", "agy": "google"}
 KNOWN_VENDORS = ("openai", "google", "anthropic", "deepseek", "moonshot", "zhipu")
-MODELS = ("gpt-6.3-astra", "gemini-4-neon", "gemini-helium")
 EFFORTS = ("medium", "high", "xhigh", "max", "persistent")
 KINDS = ("build", "research", "architecture", "batch", "review")
 MODES = ("one", "auto", "top", "team", "panel")
@@ -63,14 +81,28 @@ def _time(value):
     return value if _number(value, 10**12) else None
 
 
+def _binding(client, model):
+    binding = BINDINGS.get(model) if type(model) is str else None
+    return binding if binding and binding.client == client else None
+
+
 def _seat(row):
     # Never copy the input object, account, free-form role, label or reason.
+    binding = _binding(row.get("client"), row.get("model"))
+    vendor = _enum(row.get("vendor"), KNOWN_VENDORS)
+    if (
+        not binding
+        or vendor != binding.vendor
+        or row.get("pool") != binding.pool
+        or row.get("provider_model_id", row.get("model")) != row.get("model")
+    ):
+        vendor = None
     return {
         "seat": _enum(row.get("seat"), SEATS),
         "stage": _enum(row.get("stage"), ("initial", "final")),
         "client": _enum(row.get("client"), CLIENTS),
-        "vendor": _enum(row.get("vendor"), KNOWN_VENDORS),
-        "model": _enum(row.get("model"), MODELS),
+        "vendor": vendor,
+        "model": _enum(row.get("model"), BINDINGS),
         "effort": _enum(row.get("effort"), EFFORTS),
         "scope": _enum(row.get("scope"), ("key", "implementation", "full")),
         "basis": _enum(row.get("basis"), ("screened", "conditional", "packet", "alternative")),
@@ -86,9 +118,9 @@ def _group(group):
     }
 
 
-def _catalog_match(client, model, effort, catalog):
-    """Accept only an unambiguous, host-attested pair. Never derive a provider ID."""
-    matches = []
+def _catalog_match(model, effort, catalog):
+    """Every admitted ID is literal and the effort is a separate parameter."""
+    pairs = set()
     for row in _array(catalog):
         if (
             type(row) is not dict
@@ -96,28 +128,19 @@ def _catalog_match(client, model, effort, catalog):
             or any(type(v) is not str for v in row.values())
         ):
             return None
-        if (row["client"], row["model"], row["effort"]) == (client, model, effort):
-            matches.append(row)
-    if len(matches) != 1 or matches[0]["provider_effort"] != effort:
-        return None
-    provider = matches[0]["provider_model_id"]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,95}", provider):
-        return None
-    if client == "codex" and model == MODELS[0] and provider == model:
-        agent = "codex"
-    elif client == "agy" and model in MODELS[1:] and effort in EFFORTS[:3]:
-        # An explicit record cannot override a contradictory model/effort label.
-        if any(other in provider for other in MODELS if other != model):
+        binding = _binding(row["client"], row["model"])
+        pair = (row["model"], row["effort"])
+        if (
+            not binding
+            or row["effort"] not in binding.efforts
+            or pair in pairs
+            or (row["provider_model_id"], row["provider_effort"]) != pair
+        ):
             return None
-        suffix = provider.rsplit("-", 1)[-1]
-        if suffix in EFFORTS and suffix != effort:
-            return None
-        if any(r["model"] != model and r["provider_model_id"] == provider for r in catalog):
-            return None
-        agent = "antigravity"
-    else:
+        pairs.add(pair)
+    if (model, effort) not in pairs:
         return None
-    return {"agent": agent, "model": provider, "effort": effort}
+    return {"agent": BINDINGS[model].agent, "model": model, "effort": effort}
 
 
 def _single(route, expected, catalog, hard):
@@ -127,10 +150,10 @@ def _single(route, expected, catalog, hard):
     part = _object(plan["parts"][0])
     rank = _object(planning["ranked"][0])
     client = _enum(part.get("client"), CLIENTS)
-    model = _enum(part.get("model"), MODELS)
+    model = _enum(part.get("model"), BINDINGS)
     effort = _enum(part.get("effort"), EFFORTS)
-    vendor = VENDORS.get(client)
-    if not vendor or not model or not effort or effort == "persistent":
+    binding = _binding(client, model)
+    if not binding or effort not in binding.efforts:
         hard.append("unsupported_binding")
         return None
 
@@ -157,10 +180,15 @@ def _single(route, expected, catalog, hard):
         )
         or rank.get("basis") != "screened"
         or _count(rank.get("rank")) != 1
-        or rank.get("vendor") != vendor
-        or part.get("vendor", vendor) != vendor
+        or rank.get("vendor") != binding.vendor
+        or part.get("vendor", binding.vendor) != binding.vendor
         or part.get("scope") != "full"
-        or part.get("pool") != client
+        or part.get("pool") != binding.pool
+        or any(
+            row.get("provider_model_id", model) != model
+            or row.get("provider_effort", effort) != effort
+            for row in (part, rank)
+        )
         or part.get("basis", "screened") != "screened"
         or "stage" in part
         or "seat" in part
@@ -171,17 +199,23 @@ def _single(route, expected, catalog, hard):
         hard.append("seat_mismatch")
 
     excluded = planning.get("excluded_vendors")
-    author = expected.get("author")
+    author = _binding(expected.get("author"), expected.get("author_model"))
     if (
         type(excluded) is not list
         or any(v not in KNOWN_VENDORS for v in excluded)
-        or vendor in excluded
+        or binding.vendor in excluded
         or (
             route.get("kind") == "review"
             and (
-                author not in ("codex", "agy")
-                or author == client
-                or VENDORS[author] not in excluded
+                not author
+                or author.vendor == binding.vendor
+                or author.vendor not in excluded
+                or any(
+                    row.get("author", author.client) != author.client
+                    or row.get("author_model", expected["author_model"]) != expected["author_model"]
+                    or row.get("author_vendor", author.vendor) != author.vendor
+                    for row in (expected, route, selection, planning)
+                )
             )
         )
     ):
@@ -210,7 +244,7 @@ def _single(route, expected, catalog, hard):
     if "wait" not in selection or "preference" not in plan or not (unscored or beats_wait):
         hard.append("wait_margin")
 
-    candidate = _catalog_match(client, model, effort, catalog)
+    candidate = _catalog_match(model, effort, catalog)
     if candidate is None:
         hard.append("unverified_pair")
     return candidate
@@ -313,6 +347,7 @@ def preview(route, *, expected_scope, verified_catalog, now):
             "recommendation_only",
             "automatic_substitution",
             "wallet_enabled",
+            "useG1Credits",
             "paid_fallback",
             "retry",
             "confirmation_required",

@@ -10,6 +10,8 @@ from examples.orca_preview import ADVISORY, HARD, preview
 ASTRA = "gpt-6.3-astra"
 NEON = "gemini-4-neon"
 HELIUM = "gemini-helium"
+AGY_EFFORTS = ("medium", "high", "xhigh")
+THIRD_PARTY = ("claude-opus-5-5", "claude-sonnet-5-5")
 
 
 def example(client="codex", model=ASTRA, effort="xhigh"):
@@ -75,7 +77,7 @@ def example(client="codex", model=ASTRA, effort="xhigh"):
                 "client": client,
                 "model": model,
                 "effort": effort,
-                "provider_model_id": model if client == "codex" else "synthetic.provider",
+                "provider_model_id": model,
                 "provider_effort": effort,
             }
         ],
@@ -259,22 +261,42 @@ class PreviewTests(unittest.TestCase):
             self.check(case)
 
     def test_agy_explicit_pairs_only(self):
+        catalog = [
+            example("agy", model, effort)["verified_catalog"][0]
+            for model in (NEON, HELIUM)
+            for effort in AGY_EFFORTS
+        ]
         for model in (HELIUM, NEON):
-            for effort in ("medium", "high", "xhigh"):
+            for effort in AGY_EFFORTS:
                 case = example("agy", model, effort)
+                only = case["verified_catalog"][0]
+                case["verified_catalog"] = catalog
                 self.assertEqual(
                     self.check(case, True)["candidate"],
                     {
                         "agent": "antigravity",
-                        "model": "synthetic.provider",
+                        "model": model,
                         "effort": effort,
                     },
                 )
+                case["verified_catalog"] = [record for record in catalog if record != only]
+                self.check(case)
+                case["verified_catalog"] = [*catalog, only]
+                self.check(case)
                 case["verified_catalog"] = []
                 self.check(case)
+            for effort in ("low", "max", "persistent", "XHigh", "Extra", ""):
+                self.check(example("agy", model, effort))
+
+    def test_agy_exact_provider_id_and_effort(self):
         for provider in (
+            *THIRD_PARTY,
+            "synthetic.provider",
+            "gemini-4-helium",
+            "gemini-helium-high",
             "gemini-4-neon-high",
             "gemini-helium-xhigh",
+            NEON,
             "--agent",
             "@worker",
             "x y",
@@ -284,10 +306,42 @@ class PreviewTests(unittest.TestCase):
             case["verified_catalog"][0]["provider_model_id"] = provider
             self.check(case)
         case = example("agy", HELIUM)
-        case["verified_catalog"] += example("agy", NEON)["verified_catalog"]
+        case["verified_catalog"][0]["provider_effort"] = "high"
         self.check(case)
-        self.check(example("agy", HELIUM, "max"))
+        case = example("agy", NEON)
+        case["verified_catalog"].append(dict(case["verified_catalog"][0], model=HELIUM))
+        self.check(case)
         self.check(example("agy", ASTRA))
+        self.check(example("codex", NEON))
+
+    def test_agy_does_not_identify_a_vendor_or_pool(self):
+        for model in (*THIRD_PARTY, "gemini-unknown", "unknown"):
+            case = example("agy", model, "high")
+            _, selection, planning, _, part, rank = fields(case)
+            part["vendor"] = rank["vendor"] = "google"
+            self.check(case)
+            selection["mode"] = planning["mode"] = "panel"
+            planning["packet"] = {"seats": [part]}
+            out = self.check(case)
+            for seats in (out["seats"], out["ranked"], out["packet"]["seats"]):
+                self.assertIsNone(seats[0]["vendor"])
+                self.assertIsNone(seats[0]["model"])
+            part["pool"] = rank["pool"] = "third"
+            part["vendor"] = rank["vendor"] = "anthropic"
+            self.check(case)
+        for key, value in (
+            ("pool", "third"),
+            ("vendor", "anthropic"),
+            ("provider_model_id", THIRD_PARTY[0]),
+            ("provider_effort", "medium"),
+            ("useG1Credits", True),
+        ):
+            case = example("agy", NEON)
+            for row in fields(case)[4:]:
+                row[key] = value
+            out = self.check(case)
+            if key in ("pool", "vendor", "provider_model_id"):
+                self.assertIsNone(out["ranked"][0]["vendor"])
 
     def test_no_substitution(self):
         for client in ("omp", "vela", "claude", "unknown"):
@@ -320,6 +374,11 @@ class PreviewTests(unittest.TestCase):
         case["expected_scope"]["author"] = "agy"
         self.check(case)
         planning["excluded_vendors"] = ["google"]
+        self.check(case)
+        for model in (*THIRD_PARTY, ASTRA, "unknown", None, []):
+            case["expected_scope"]["author_model"] = model
+            self.assertIn("author_or_vendor", self.check(case)["hard_blockers"])
+        case["expected_scope"]["author_model"] = NEON
         self.check(case, True)
         planning["excluded_vendors"].append("openai")
         self.check(case)
@@ -327,6 +386,32 @@ class PreviewTests(unittest.TestCase):
             case["expected_scope"]["author"] = author
             planning["excluded_vendors"] = ["google"]
             self.check(case)
+
+    def test_agy_independent_review_requires_known_author_and_exclusion(self):
+        case = example("agy", HELIUM)
+        route, selection, planning, *_ = fields(case)
+        route["kind"] = planning["kind"] = "review"
+        case["expected_scope"].update(author="codex", author_model=ASTRA)
+        planning["excluded_vendors"] = ["openai"]
+        self.check(case, True)
+        for row in (route, selection, planning):
+            for key, value in (
+                ("author", "agy"),
+                ("author_model", NEON),
+                ("author_vendor", "google"),
+            ):
+                row[key] = value
+                self.check(case)
+                del row[key]
+        planning["excluded_vendors"] = []
+        self.check(case)
+        case["expected_scope"].update(author="agy", author_model=NEON)
+        self.check(case)
+        planning["excluded_vendors"] = ["google"]
+        self.check(case)
+        case["expected_scope"]["author_model"] = THIRD_PARTY[0]
+        planning["excluded_vendors"] = ["anthropic"]
+        self.check(case)
 
     def test_rank_must_equal_screened_part(self):
         for key, value in {

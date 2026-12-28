@@ -15,7 +15,7 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 ```
 
 - `route` 取自协调者本轮同一次查询的 `agentos.route/v1` 对象。拒绝事件列表、事件行、缓存缺号、历史写入错误和通用估算。禁止拿旧结果拼装、补字段、删限制或覆盖窗口。校验 JSON 时拒绝重名键、非有限数和类型转换。计数、序号和 ID 用整数，布尔值不能代替数字。
-- `expected_scope` 来自独立可信的协调上下文。上游只提供 `project` 或 `task` 层级，未提供可验证的具体项目或任务身份。协调者须在本地把原请求、当前项目、任务与返回值绑定，不能仅凭 `route_id` 认定归属。明确核准本次 Orca 独立执行、数据范围与预算后才传 `external_authorized=true`，核实隔离工作树后才传 `worktree_isolated=true`。二者任一缺失或为假均阻断。独立审查另传已核实的原作者客户端 `author`。
+- `expected_scope` 来自独立可信的协调上下文。上游只提供 `project` 或 `task` 层级，未提供可验证的具体项目或任务身份。协调者须在本地把原请求、当前项目、任务与返回值绑定，不能仅凭 `route_id` 认定归属。明确核准本次 Orca 独立执行、数据范围与预算后才传 `external_authorized=true`，核实隔离工作树后才传 `worktree_isolated=true`。二者任一缺失或为假均阻断。独立审查另传已核实的原作者客户端 `author` 和实际型号 `author_model`。
 - `verified_catalog` 是协调者传入的本机逐对核准记录数组，默认用空数组。每条恰好五个字符串字段，见下例。调用方只提供当前有效且已核的必要子集。禁止从路由、历史、默认绑定或对方自报生成核准记录。函数无法鉴别伪造的授权、目录或时钟。
 - `now` 是调用方当前 Unix 秒。仅当 `at <= now < selection.until` 时允许预览。过期立即作废，禁止延长或当成并发、余量证明。
 - 输入 Schema（Draft 2020-12）描述本地四个参数，兼容上游说明字段和无候选的等待结果。结构校验后还要过下述跨字段门禁。对外只交接符合封闭输出 Schema 的必要字段。禁止转发完整路由、目录、原话、名册、账号、会话、终端、凭据、绝对路径和其他项目资料。陌生值置空或用固定错误码，不复制原始错误正文。
@@ -107,7 +107,7 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 | 规划 | `recommended` 且 `basis=screened` | 核对排名第 1、模式、任务类型、精确指定与原始席位。conditional、alternative_only、incompatible、alternatives、standbys 均不能补位 |
 | 漂移 | 未知状态、格式错误、非白名单阻断或绑定不明 | 保留可安全展示的部分，停止。不得自动切客户端或伪造缺失数据 |
 
-单席必须是 `scope=full`，原始席与排名的 client、model、effort、pool、scope、role、seat、images、fit、capacity、projected 按上游复制字段逐项一致。拒绝带席号或分阶段的单席，核对 vendor 和指定的型号、强度。独立审查须能确定作者原厂并在 `excluded_vendors` 中回避，候选厂商不能被排除。v1 只识别 codex/openai 与 agy/google 的作者关系，其他来源须另行核验。
+单席必须是 `scope=full`，原始席与排名的 client、model、effort、pool、scope、role、seat、images、fit、capacity、projected 按上游复制字段逐项一致。拒绝带席号或分阶段的单席，核对 vendor 和指定的型号、强度。独立审查须按下文的精确型号确认作者原厂并在 `excluded_vendors` 中回避，候选厂商不能被排除。
 
 检查 `selection.blocked` 中与本席的模型、客户端或 `模型@池` 对应的限制。其他型号被排除不连带否决本席。要求订阅池等于客户端，band 为 available、selective 或 reserve，capacity 为 ample、selective 或 tight，预计周余及已提供的短窗余量为 0–100，AGY 必须有短窗。有效期由上游综合快照、周窗和短窗给出，函数不刷新额度，不推断真实余额或并发。
 
@@ -149,9 +149,35 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 | omp | 全阻断。当前启动清单无 omp，绑定还有 `1214` 后缀差异。禁止 `@worker`、简写、删后缀或切 kimi。未来须单独授权并确认原生可启动、完整型号及强度一致、订阅归属、每条路由与重试均禁钱包和额外扣费、无付费回退，更新契约和拒绝用例后再评审 |
 | vela | 全阻断。仅作建议（`recommendation_only=true`），无 `--agent vela`，禁止改派 omp 或 claude |
 
-**本机核验流程**　由工作机负责人或其明确指定的本机维护者，在首次加入某对、Orca/客户端版本变更、可启动清单、模型绑定或计费策略改变后核验。未核实先移出可用集。单独取得本次本机目录核验许可，明确允许的客户端、型号、档位、数据范围和零额外费用边界。只查已批准的本地清单。若需临时发现会话，另行明确授权该会话、隔离合成工作区和单次预算，未获批就保持空表。本阶段不启动发现会话。
+### Antigravity 逐对核验结论
 
-核对实际可启动 agent、provider 的精确 ID、强度回显、订阅与禁超额设置（AGY 核实 `useG1Credits=false`）。禁止真实任务、额外点数、API 钱包、自动重试及回退。记录 `(client, model, effort) → (provider_model_id, provider_effort)`，只接受唯一对应、强度一致的条目。ID 限 1–96 位小写字母、数字、点、下划线或连字符，首位字母或数字。身份或版本不符、ID 歧义、限制不明均撤下。证据及有效期由负责人在本机保管，禁止把私有目录提交仓库。
+**六对可入只读参数预览白名单，执行授权仍为零。** Orca 目录中的两款目标模型均支持 `low/medium/high/xhigh`。型号取 `id`，强度取 `efforts[].value`，分开传递。Neon 的 Extra 和 Helium 的 XHigh 都对应 `xhigh`。忽略显示名与默认强度。AgentOS 的 `planning.DIRECTORY` 与 `gemini_capture.LEVELS` 只接收后三档。
+
+下表每行是一个独立的 `verified_catalog` 条目，五列均为字符串。调用方只传本次核准的必要行，表格不自动加载。目录中缺少目标对、重复、错配或混入未核准记录均阻断。
+
+| client | model | effort | provider_model_id | provider_effort |
+| --- | --- | --- | --- | --- |
+| agy | gemini-4-neon | medium | gemini-4-neon | medium |
+| agy | gemini-4-neon | high | gemini-4-neon | high |
+| agy | gemini-4-neon | xhigh | gemini-4-neon | xhigh |
+| agy | gemini-helium | medium | gemini-helium | medium |
+| agy | gemini-helium | high | gemini-helium | high |
+| agy | gemini-helium | xhigh | gemini-helium | xhigh |
+
+两款型号的 `low` 虽有目录记录，仍超出路由契约。`max`、`persistent` 以及其他未知档没有这两款型号的目录支持。以上均禁止折算。其他 Gemini 型号、编排器及第三方型号均不在本版白名单。禁止把模型与强度拼接、改写版本标点、借用别名或允许任意不透明的 provider ID。
+
+### 原厂、订阅池与回避
+
+- 核对 `(client, model)` 的精确绑定后，再核对原厂、额度池和 provider ID。按 `jury.VENDORS`，上述两款 Gemini 均为 `google`。按 `sources.agy`，它们共用 `agy` 池的 `gemini-weekly` 和 `gemini-5h` 窗口。两个型号只有一个原厂，同厂合票，不能作为两家互相独立的评审。
+- Antigravity 也能列出 Anthropic 的 `claude-opus-5-5` 与 `claude-sonnet-5-5`，均列有 `low/medium/high`。第三方用量归 `third` 池的 `3p-weekly` 和 `3p-5h`，不能占用 Gemini 的窗口或借用其授权。上述 Claude 型号在 v1 全部阻断，不能映射为 Google、其他版本或其他客户端。池归属描述本地路由计量口径，目录无法证明具体会话的实际扣款。
+- **独立审查调用方升级**　`kind=review` 须从可信的实际执行记录提供 `expected_scope.author` 和 `expected_scope.author_model`。支持 `codex` 与 `gpt-6.3-astra`（`openai`），以及 `agy` 与表中任一型号（`google`）。旧调用只传客户端时返回 `author_or_vendor`。不得以代理、账号、池、默认型号或推荐结果推断作者原厂。上游即使已按 `author=agy` 排除 Google，也不能据此认定作者是 Google。作者为第三方、身份不明或型号冲突时停止，不得给第三方作者套用 Google 的回避规则。
+- `planning.excluded_vendors` 必须包含已核作者原厂，候选必须来自其他未被排除的原厂。原始席、排名及隔离包中缺少原厂声明或型号、客户端、池、原厂之间有冲突时，展示的 `vendor` 为 null，不能据此计票或补位。输出中的 `candidate` 始终仅供人工核对。
+
+### 后续本机复核
+
+由工作机负责人或其明确指定的本机维护者，在首次加入某对、Orca/客户端版本变更、可启动清单、模型绑定或计费策略改变后核验。未核实先移出可用集。单独取得本次本机目录核验许可，明确允许的客户端、型号、档位、数据范围和零额外费用边界。只查已批准的本地清单。若需临时发现会话，另行明确授权该会话、隔离合成工作区和单次预算，未获批就保持空表。
+
+目录核验只证明参数可表达。它不能证明实际调用已使用该型号、当前订阅和余额有效，或已禁超额。任何另行获批的执行前仍须核实实际 agent、型号及强度、订阅、双窗口与 `useG1Credits=false`。显式启用额外点数会阻断预览，字段缺失不构成禁用证明。禁止 API 钱包、额外点数、自动重试及回退。身份或版本不符、ID 歧义、限制不明均撤下。证据及有效期由负责人在本机保管，禁止把私有目录提交仓库。
 
 ## Orca 子工作树与 runtime 补记
 
@@ -159,4 +185,6 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 2. 子树未单独登记时，仅当确认属于该主仓、主仓 space 已启用并允许实际客户端、当次明确允许将子树影响归口主仓且允许写申报时，才可在该 space 为未被记录的真实影响使用 `agentos runtime report <space> <effect> <label> --agent <client> --task <task> --result <result>`。使用简短非敏感标识，不填 orca 冒充执行客户端，不伪造主仓文件路径。结果限 ok/failed/denied/partial。这是客户端申报，不能视为 SDK 执行凭证、宿主观测或新增权限。
 3. 未登记且无归口许可、身份或范围不明、工作区停用、客户端不符、明确只读或申报失败时，在交接写明子树登记情况、未补记原因、实际改动及验证结果。不得越过被停用的子树借用主仓，禁止擅自注册、启用、改策略或试写。单次预览本身无副作用，不补记为执行。
 
-在仓库根目录运行 `python3 -B -m unittest discover -s tests -p test_orca_preview.py`。测试使用合成输入并复算本文示例，无需调用任何路由、编排或 runtime 命令。
+## 离线回归
+
+在仓库根目录运行 `python3 -B -m unittest discover -s tests -p test_orca_preview.py`。使用已提供 Draft 2020-12 支持的 Python `jsonschema` 环境另跑 `python3 -B -m unittest tests.check_orca_schema`，从上表逐对复算并检查伪造绑定和回避误判。测试只用合成任务，无需调用路由、编排或 runtime 命令。

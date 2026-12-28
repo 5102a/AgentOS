@@ -4,6 +4,8 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["route", "expected_scope", "verified_catalog", "now"],
+  "if": {"properties": {"route": {"properties": {"kind": {"const": "review"}}}}},
+  "then": {"properties": {"expected_scope": {"required": ["author", "author_model"]}}},
   "properties": {
     "route": {
       "type": "object",
@@ -33,8 +35,13 @@
         "scope": {"enum": ["project", "task"]},
         "external_authorized": {"type": "boolean"},
         "worktree_isolated": {"type": "boolean"},
-        "author": {"enum": ["codex", "agy", "omp"]}
-      }
+        "author": {"enum": ["codex", "agy"]},
+        "author_model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium"]}
+      },
+      "dependentRequired": {"author": ["author_model"], "author_model": ["author"]},
+      "if": {"properties": {"author": {"const": "agy"}}},
+      "then": {"properties": {"author_model": {"enum": ["gemini-4-neon", "gemini-helium"]}}},
+      "else": {"properties": {"author_model": {"const": "gpt-6.3-astra"}}}
     },
     "verified_catalog": {
       "type": "array",
@@ -44,12 +51,22 @@
         "additionalProperties": false,
         "required": ["client", "model", "effort", "provider_model_id", "provider_effort"],
         "properties": {
-          "client": {"enum": ["codex", "agy"]},
-          "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium"]},
-          "effort": {"enum": ["medium", "high", "xhigh", "max"]},
-          "provider_model_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,95}$"},
-          "provider_effort": {"enum": ["medium", "high", "xhigh", "max"]}
-        }
+          "client": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"},
+          "provider_model_id": {"type": "string"}, "provider_effort": {"type": "string"}
+        },
+        "allOf": [
+          {"oneOf": [
+            {"properties": {"client": {"const": "codex"}, "model": {"const": "gpt-6.3-astra"}, "provider_model_id": {"const": "gpt-6.3-astra"}}},
+            {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-4-neon"}, "provider_model_id": {"const": "gemini-4-neon"}}},
+            {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-helium"}, "provider_model_id": {"const": "gemini-helium"}}}
+          ]},
+          {"oneOf": [
+            {"properties": {"effort": {"const": "medium"}, "provider_effort": {"const": "medium"}}},
+            {"properties": {"effort": {"const": "high"}, "provider_effort": {"const": "high"}}},
+            {"properties": {"effort": {"const": "xhigh"}, "provider_effort": {"const": "xhigh"}}},
+            {"properties": {"client": {"const": "codex"}, "effort": {"const": "max"}, "provider_effort": {"const": "max"}}}
+          ]}
+        ]
       }
     }
   },
