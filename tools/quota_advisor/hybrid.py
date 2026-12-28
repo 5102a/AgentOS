@@ -8,6 +8,7 @@ import time
 
 import decision
 import outcomes
+import policy
 from fleet import GO, SLOTS, select
 from sources import TTL, number, status
 
@@ -17,19 +18,19 @@ ASTRA = "gpt-6.3-astra"
 # Separate mode, never selected by ordinary effort fallback.
 PERSISTENT = "persistent"
 FOCUS = {
-    "swarm": r"(?i)(?<![\w-])/swarm\b|多智能体协作|多代理协作|多 Agent 协作",
-    "iterative": r"(?:多轮|反复|迭代|长时|长周期|持续排查|跨仓迁移|多阶段|多方案|逐轮|iterat(?:ive|ion)|long.running|multi.stage)",
-    "critical": r"关键决策|高风险|不可逆|重大故障|最终裁决|critical decision|high.stakes",
+    "swarm": policy.SWARM,
+    "iterative": r"(?:多轮|反复|迭代|长时|长周期|持续排查|跨仓迁移|多阶段|多方案|逐轮|直到.{0,10}(?:达标|通过)|until .{0,18}pass|iterat(?:ive|ion)|long.running|multi.stage)",
+    "critical": r"关键决策|高风险|不可逆|重大故障|关键事故|数据丢失|最终裁决|critical decision|high.stakes",
     "system": "架构|系统设计|architecture|分布式",
-    "debug": "排错|定位|死锁|竞态|崩溃|bug|故障|排查",
+    "debug": "排错|定位|死锁|竞态|崩溃|bug|故障|排查|deadlock|race condition|root cause",
     "visual": "审美|视觉设计|配色|visual design",
     "frontend": "页面|前端|布局|组件|frontend|界面",
     "interaction": "交互|手势|动画|拖拽|interaction",
     "maintenance": "重构|维护|refactor|解耦",
-    "performance": "性能|延迟|吞吐|performance",
-    "integration": "联调|跨模块|集成|integration",
+    "performance": "性能|延迟|吞吐|performance|latency|throughput",
+    "integration": "联调|跨模块|集成|integration|cross.module",
     "backend": "后端|服务端|数据库|backend",
-    "tests": "测试|回归|验收|test",
+    "tests": "测试|回归|验收|\btests?\b|unit.test|regression",
 }
 DEFAULTS = {
     "architecture": ["system", "backend"],
@@ -82,7 +83,22 @@ def task_features(row, text, focus):
         re.IGNORECASE,
     ):
         tags.remove("iterative")
-    axes = [a for tag in tags for a in SIGNALS.get(tag, [tag])]
+    # Boilerplate test instructions must not replace the actual task axes.
+    core = [t for t in tags if t != "tests" or focus == "tests"]
+    axes = [a for tag in core for a in SIGNALS.get(tag, [tag])]
+    if not axes:
+        axes = list(DEFAULTS[row["kind"]])
+    if "tests" in tags and focus != "tests" and row["kind"] == "build":
+        axes.append("maintenance")
+    complex_scope = bool(
+        re.search(
+            r"跨仓|多阶段|端到端|多方案|多约束|多平台|多步推理|反例|一致性验证|multi.stage|multi.step|end.to.end|counterexample|adversarial|failure modes|statistical significance",
+            text,
+            re.IGNORECASE,
+        )
+    )
+    if complex_scope:
+        tags.append("complex_scope")
     return {
         "kind": row["kind"],
         "size": row["size"],
@@ -137,13 +153,14 @@ def budget(info, client, cost, priority, short_cost=None):
     return {"projected": left, "pace_margin": round(pace, 2)}
 
 
-def persistent_prior(rows, size, base):
+def persistent_prior(rows, size, base, tags=()):
     # Window movement may include other activity. It can raise a reserve,
     # never establish task spend or reduce the uncalibrated floor.
     draws = [
         number(r["pool_draw_pp"], 100)
         for r in sorted(rows, key=lambda x: x.get("end") or 0, reverse=True)
         if r.get("size") == size
+        and outcomes.same_focus(r, tags)
         and r.get("model") == ASTRA
         and r.get("effort") == PERSISTENT
         and r.get("pool") == "codex"
@@ -175,12 +192,39 @@ def can_sustain(info, projected):
     )
 
 
+def fit_for(model, axes):
+    # Do not let a partial benchmark win by skipping the hard part.
+    if not axes or not all(a in model["scores"] for a in axes):
+        return None
+    return sum(model["scores"][a] for a in axes) / len(axes)
+
+
+def local_points(fit, margin, delta=0, *, sustained=False, continuity=False):
+    return round(
+        fit
+        + (6 if sustained else 0)
+        + delta
+        + max(-15, min(8, margin * 0.24))
+        + (2 if continuity else 0),
+        2,
+    )
+
+
 def build(screen, inv, q, now, profile, text="", focus=None):
     if screen["kind"] not in DEFAULTS or any(
         b != "通用估算，未检查具体项目" for b in screen["blockers"]
     ):
         return None
+    lock = policy.exact(
+        text,
+        screen.get("exact", {}).get("model"),
+        screen.get("exact", {}).get("effort"),
+    )
+    if lock.get("conflict") or screen.get("exact", {}).get("conflict"):
+        return None
     task = task_features(screen, text, focus)
+    if lock:
+        task["exact"] = lock
     pools = {k: pool_info(k, q.get(k), now) for k in POOLS}
     caps = profile["models"]
     rows = profile.get("outcomes", [])
@@ -222,6 +266,8 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     critical = "critical" in task["tags"]
     difficult = (
         critical
+        or task["size"] == "large"
+        or "complex_scope" in task["tags"]
         or "iterative" in task["tags"]
         or task["kind"] in ("architecture", "review")
         or bool(
@@ -233,6 +279,9 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     key_only = []
     blocked = {}
     for m, model in caps.items():
+        if lock.get("model", m) != m:
+            blocked[m] = "不符合指定模型"
+            continue
         client = model["client"]
         rule = screen["reasons"].get(client, {})
         if not rule.get("screened"):
@@ -253,15 +302,16 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         else:
             slots = [client]
         levels = [e for e in LEVELS if e in model["efforts"]]
+        if lock.get("effort") and lock["effort"] not in model["efforts"]:
+            blocked[m] = "不支持指定强度"
+            continue
         if not slots or not levels:
             blocked[m] = "缺少精确的模型、强度或钱包保护证明"
             continue
-        axes = task["axes"]
-        evidence = [model["scores"][a] for a in axes if a in model["scores"]]
-        if not evidence:
+        fit = fit_for(model, task["axes"])
+        if fit is None:
             blocked[m] = "缺少相关能力证据"
             continue
-        fit = sum(evidence) / len(evidence)
         for k in slots:
 
             def option(
@@ -289,7 +339,13 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                     default=levels[0],
                 )
                 if sustained:
+                    if lock.get("effort", PERSISTENT) != PERSISTENT:
+                        return None
                     effort = PERSISTENT
+                elif lock.get("effort"):
+                    if lock["effort"] not in levels:
+                        return None
+                    effort = lock["effort"]
                 group = long_history if sustained else history
                 evidence = group.get(f"{m}/{effort}/{k}") if scope == "full" else None
                 delta = outcomes.adjustment(evidence, group)
@@ -313,12 +369,12 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                         != k
                     ):
                         return None
-                score = (
-                    fit
-                    + (6 if sustained else 0)
-                    + delta
-                    + max(-15, min(8, b["pace_margin"] * 0.24))
-                    + (2 if task["current"] == client else 0)
+                score = local_points(
+                    fit,
+                    b["pace_margin"],
+                    delta,
+                    sustained=sustained,
+                    continuity=task["current"] == client,
                 )
                 return {
                     "model": m,
@@ -348,8 +404,9 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                 and PERSISTENT in model["efforts"]
                 and model["pools"] == ["codex"]
                 and long_task(task)
+                and lock.get("effort", PERSISTENT) == PERSISTENT
             ):
-                reserve = persistent_prior(rows, task["size"], full)
+                reserve = persistent_prior(rows, task["size"], full, task["tags"])
                 extended = option("full", reserve, sustained=True)
                 if extended:
                     extended["budget_basis"] = (
@@ -437,6 +494,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
 def fingerprint(state, q):
     # The binding, eligibility and all windows are rechecked on every cache hit.
     key = [
+        "route-v2",
         state["task"],
         state["capabilities"],
         state["history"],
@@ -470,10 +528,28 @@ def fingerprint(state, q):
 def score(state, deadline, cache, now, root, allow, force, q):
     options = state["options"]
     ranks = sorted([x["local"] for x in options], reverse=True)
-    close = len(ranks) > 1 and ranks[0] - ranks[1] <= 7
-    complex_task = state["task"]["kind"] in ("architecture", "review") or any(
-        len(p["parts"]) > 1 for p in options
+    close = len(ranks) > 1 and round(ranks[0] - ranks[1], 2) <= 2
+    # Request an independent ranking when budgets or experience overturn
+    # the competence leader. Ignore near-ties in the capability evidence.
+    singles = [
+        p["parts"][0]
+        for p in options
+        if len(p["parts"]) == 1 and p["parts"][0]["scope"] == "full"
+    ]
+    conflict = bool(
+        singles
+        and max(r["fit"] for r in singles)
+        - max(singles, key=lambda r: r["local"])["fit"]
+        >= 3
     )
+    complex_task = (
+        state["task"]["kind"] in ("architecture", "review")
+        or state["task"]["size"] == "large"
+        or bool(
+            {"debug", "critical", "iterative", "complex_scope", "integration"}
+            & set(state["task"]["tags"])
+        )
+    ) or any(len(p["parts"]) > 1 for p in options)
     key = fingerprint(state, q)
     hit = cache.get(key, {})
     ids = {p["id"] for p in options} | {"wait"}
@@ -481,7 +557,7 @@ def score(state, deadline, cache, now, root, allow, force, q):
         scores = hit["scores"]
         if abs(sum(number(v, 100) for v in scores.values()) - 100) < 1:
             return "D1.3 Ultra · 缓存", scores
-    if len(options) < 2 or not (force or close or complex_task):
+    if len(options) < 2 or not (force or close or complex_task or conflict):
         return "本地快速判断", {}
     if not allow:
         return "本地预估 · 可请求评分", {}
@@ -536,7 +612,11 @@ def compare(
     if deadline <= int(time.time()):
         return {"source": "数据到期", "reason": "等待刷新", "plans": []}
     if not ranked:
-        out["reason"] = "没有通过权限、额度和计费检查的方案"
+        out["reason"] = (
+            "指定模型或强度不可用，等待复核"
+            if state["task"].get("exact")
+            else "没有通过权限、额度和计费检查的方案"
+        )
         return out
     if scores:
         out["until"] = min(deadline, cache[fingerprint(state, q)]["at"] + 600)
@@ -595,4 +675,124 @@ def history(samples):
         "agree": sum(s["baseline"] == s["hybrid"][0][0] for s in pairs),
         "scored": len(live),
         "last": live[-1] if live else None,
+    }
+
+
+def compare_vela(result, root, q, *, decide=False):
+    """Isolated trial ranking. Never produce a routable plan or share the live cache."""
+    import copy
+
+    import opendesign_billing as billing
+
+    state = copy.deepcopy(result["snapshot"])
+    task = state["task"]
+    if task.get("exact") or any(
+        r["client"] == "omp" for p in state["options"] for r in p["parts"]
+    ):
+        return {"status": "存在指定条件或已有 OMP 候选，跳过独立对照"}
+    state["validation_context"] = {
+        "mode": "evaluation only, no dispatch",
+        "AMR": "Ultra via Vela. Funding check only, wallet fallback possible. High requested but unconfirmed. No OMP access.",
+    }
+    deadline = result["until"]
+    budget_pp = state["weekly_cost_pp_prior"]
+    previews = {}
+    omitted = {}
+    for name in (
+        "deepseek-v4.1-flash-1214",
+        "kimi-k3.2-flash",
+        "minimax-m4",
+        "glm-5.4",
+    ):
+        spec = state["capabilities"].get(name, {})
+        if "omp" not in spec.get("pools", []):
+            continue
+        fit = fit_for(spec, task["axes"])
+        if fit is None:
+            omitted[name] = "对应能力证据不足"
+            continue
+        try:
+            data = billing.comparison_preview(root / "opendesign", name)
+            if (
+                data.get("model") != name
+                or data.get("funding") != "coding_plan"
+                or not data.get("covered")
+                or billing.window_check(data, budget_pp)
+            ):
+                raise ValueError()
+            previews[name] = (data, fit)
+        except Exception:  # noqa: BLE001 - never include provider errors or credentials
+            omitted[name] = "未核实套餐覆盖"
+    now = int(time.time())
+    # All four variants share the same paid plan. Use its tightest reported limits.
+    if not previews:
+        return {"status": "没有可对照的 Vela 模型", "omitted": omitted}
+    info = [pool_info("omp", d, now) for d, _ in previews.values()]
+    if any(x["state"] != "有效" for x in info):
+        return {"status": "Vela 快照失效"}
+    common = {"state": "有效"}
+    for window in ("week", "short"):
+        wins = [i[window] for i in info if window in i]
+        if wins:
+            if len(wins) != len(info):
+                return {"status": "Vela 窗口不一致"}
+            common[window] = min(wins, key=lambda w: w["left"])
+    state["pools"]["omp"] = common
+    b = budget(common, "omp", budget_pp, task["priority"])
+    if not b:
+        return {"status": "Vela 余量不足"}
+    for name, (row, fit) in previews.items():
+        deadline = min(
+            deadline, row["generated"] + TTL, row["reset"], row.get("until", deadline)
+        )
+        state["blocked"].pop(name, None)
+        state["capabilities"][name].update(
+            pools=["omp"],
+            efforts=["high"],
+            effort_evidence="requested only",
+            channel="Vela Ultra evaluation",
+        )
+        part = {
+            "model": name,
+            "client": "vela-eval",
+            "pool": "omp",
+            "scope": "full",
+            "effort": "high",
+            "week_estimate_pp": budget_pp,
+            "short_estimate_pp": budget_pp * 2 if "short" in common else None,
+            "fit": round(fit, 1),
+            "local": local_points(fit, b["pace_margin"]),
+            **b,
+        }
+        state["options"].append(
+            {
+                "id": "p" + str(len(state["options"]) + 1),
+                "label": name + " (Vela Ultra test, high requested, full)",
+                "parts": [part],
+                "local": part["local"],
+            }
+        )
+    if now >= deadline:
+        return {"status": "快照失效，等待刷新"}
+    source, scores = score(state, deadline, {}, now, root, decide, decide, q)
+    if time.time() >= deadline:
+        return {"status": "快照失效，等待刷新"}
+    ranking = sorted(
+        state["options"],
+        key=lambda p: scores[p["id"]] if scores else p["local"],
+        reverse=True,
+    )
+    return {
+        "status": "仅对照 · Ultra 可能回退钱包 · Vela High 仅请求，未核实实际档位",
+        "source": source,
+        "wait": scores.get("wait"),
+        "omitted": omitted,
+        "ranking": [
+            {
+                "label": p["label"],
+                "local": p["local"],
+                "preference": scores.get(p["id"]),
+            }
+            for p in ranking
+        ],
     }

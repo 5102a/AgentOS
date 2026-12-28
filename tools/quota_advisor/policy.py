@@ -62,11 +62,72 @@ RULES = [
 ]
 
 
+SWARM = r"(?i)(?<![\w-])/swarm\b|多智能体协作|多代理协作|多\s*Agent\s*协作"
+
+
+def coordinated(text):
+    return bool(re.search(SWARM, text))
+
+
 def classify(text):
-    return next(
-        (name for name, pat in RULES if re.search(pat, text.strip(), re.IGNORECASE)),
-        "unknown",
-    )
+    # Guardrails scan the entire instruction, even when the verb comes first.
+    text = text.strip()
+    for name, pat in RULES[:4]:
+        if re.search(pat, text, re.IGNORECASE):
+            return name
+    lead = re.split(
+        r"[。！？\n]|\.\s",
+        re.sub(r"^/swarm\s+", "", text, flags=re.IGNORECASE),
+        maxsplit=1,
+    )[0][:240]
+    if re.search(
+        r"独立审|审查|复核|评审|代码审计|\b(?:review|audit|independent verification)\b",
+        lead,
+        re.IGNORECASE,
+    ):
+        return "review"
+    if re.search(RULES[5][1], lead, re.IGNORECASE):
+        return "architecture"
+    if re.search(
+        r"批量|[两三四五六七八九十多\d]+个(?:指定)?仓库|\b(?:blind (?:challenge|question)|(?:author|create|generate|write)\s+\d+|test suite|synthetic (?:data|held.out)|counterexample design)\b",
+        lead,
+        re.IGNORECASE,
+    ):
+        return "batch"
+    if re.search(
+        r"^(?:核实|验证|复现|复检|核验(?!.*修复))|independent (?:measurement|statistical)|\b(?:audit|verify|verification of)\b",
+        lead,
+        re.IGNORECASE,
+    ):
+        return "review"
+    if re.search(
+        r"\b(?:research|diagnostic|experiment|evaluating|investigate|analysis|alternatives|explore|study)\b|^(?:分析|调研|梳理|调查|排查|定位|评估)",
+        lead,
+        re.IGNORECASE,
+    ):
+        return "research"
+    if re.search(
+        r"^(?:配置|建立|对接|初始化|安装|同步|适配|完善|实现|接入|开发|重构|修复|新增|build\b|develop\b|implement\b|design\b)",
+        lead,
+        re.IGNORECASE,
+    ):
+        return "build"
+    for name, pat in RULES[4:]:
+        if re.search(pat, text, re.IGNORECASE):
+            return name
+    if re.search(
+        r"\b(?:propose|hypothesis|retrieval|search|diagnose|explore|compare)\b",
+        lead,
+        re.IGNORECASE,
+    ):
+        return "research"
+    if re.search(
+        r"\b(?:module|implementation|index|algorithm|pipeline|codebase)\b",
+        lead,
+        re.IGNORECASE,
+    ):
+        return "build"
+    return "unknown"
 
 
 def suggest(
@@ -256,3 +317,92 @@ def suggest(
         recommendation=order[0], alternate=order[1] if len(order) > 1 else None
     )
     return result
+
+
+# These aliases parse explicit restrictions only. Eligibility still requires the
+# live inventory, profile, project grant, allowance and payment protections.
+ALIASES = {
+    "gpt-6.3-astra": r"(?:gpt[- ]?6\.3[- ]?)?astra",
+    "gemini-4-neon": r"(?:gemini[- ]?(?:4[- ]?)?)?neon",
+    "gemini-helium": r"(?:gemini[- ]?(?:4[- ]?)?)?helium",
+    "deepseek-v4.1-flash-1214": r"deepseek[- ]?v4\.1[- ]?flash[- ]?1214",
+    "kimi-k3.2-flash": r"kimi[- ]?k?3\.2[- ]?flash",
+    "minimax-m4": r"minimax[- ]?m4",
+    "glm-5.4": r"glm[- ]?5\.4",
+}
+EFFORT_PATTERN = (
+    r"extra[- ]?high|xhigh|high|medium|max|persistent|low|none|中等|高强度|最高|低强度"
+)
+MODEL_PATTERN = "|".join(ALIASES.values())
+PIN = re.compile(
+    rf"(?P<prefix>(?:只(?:允许)?(?:能)?(?:使用|用)|限定模型[：:]?|指定模型[：:]?|模型[：:]|仅(?:限使用|使用|用)|只选|(?:must|only)\s+use\b|use\s+only\b|\bmodel\s*[:=])[ \t]*)?"
+    rf"(?P<name>{MODEL_PATTERN})(?![a-z0-9])(?:[- /（(]*(?P<level>{EFFORT_PATTERN})(?![a-z0-9]))?(?P<suffix>\s+only\b)?",
+    re.IGNORECASE,
+)
+
+
+def exact(text, model=None, effort=None):
+    models = {model} if model else set()
+    levels = {effort} if effort else set()
+    for hit in PIN.finditer(text):
+        if not (hit["prefix"] or hit["suffix"]):
+            continue
+        models.add(
+            next(
+                k
+                for k, v in ALIASES.items()
+                if re.fullmatch(v, hit["name"], re.IGNORECASE)
+            )
+        )
+        if hit["level"]:
+            v = hit["level"].lower()
+            levels.add(
+                {
+                    "extra high": "xhigh",
+                    "extra-high": "xhigh",
+                    "extrahigh": "xhigh",
+                    "中等": "medium",
+                    "高强度": "high",
+                    "最高": "max",
+                }.get(v, v)
+            )
+    if (
+        re.search(r"(?:限定模型|指定模型|\bmodel)\s*[:：=]", text, re.IGNORECASE)
+        and not models
+    ):
+        return {"conflict": True}
+    if (
+        len(models) > 1
+        or len(levels) > 1
+        or levels - {"medium", "high", "xhigh", "max", "persistent"}
+    ):
+        return {"conflict": True}
+    return {k: next(iter(v)) for k, v in (("model", models), ("effort", levels)) if v}
+
+
+def constrain(row, inv, lock, screening):
+    if not lock:
+        return row
+    row["exact"] = lock
+    if lock.get("conflict"):
+        row["blockers"].append("指定模型或强度冲突，需确认")
+        row.update(recommendation=None, alternate=None)
+    elif not screening:
+        # Baseline can only offer its actual default binding.
+        picks = []
+        for key in ("recommendation", "alternate"):
+            name = row.get(key)
+            if not name:
+                continue
+            binding = inv["clients"][name]
+            model = (
+                binding["model"].removeprefix("astergate-local/").removesuffix("-high")
+            )
+            if lock.get("model", model) == model and (
+                "effort" not in lock or binding.get("effort") == lock["effort"]
+            ):
+                picks.append(name)
+        if row.get("recommendation") and not picks:
+            row["blockers"].append("原推荐默认绑定不符合指定模型或强度")
+        row["recommendation"], row["alternate"] = (picks + [None, None])[:2]
+    return row

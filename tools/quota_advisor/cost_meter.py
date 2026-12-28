@@ -609,7 +609,7 @@ class Learning:
             if r["kind"] == kind
             and r["size"] == size
             and r["effort"] == level
-            and (not r.get("focus") or r["focus"] in tags)
+            and outcomes.same_focus(r, tags)
         ][-30:]
         estimates = [v["units"] * self.factor for _, v in same] if self.factor else []
         # Keep sparse estimates shrunk toward the existing full-task budget.

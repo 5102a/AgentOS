@@ -6,7 +6,7 @@ import statistics
 
 import receipts
 from fleet import SLOTS
-from policy import classify
+from policy import classify, coordinated
 from sources import TTL, number, private, stamp, status
 
 POOLS = ("codex", "agy", *SLOTS)
@@ -84,6 +84,7 @@ def interval(path, task, now):
                 elapsed = 0
                 actors = set()
                 kind = classify(text)
+                swarm = coordinated(text)
                 periods = []
             if prior != "active":
                 periods.append([at, None])
@@ -105,6 +106,7 @@ def interval(path, task, now):
         "active_seconds": elapsed,
         "periods": periods,
         "kind": kind,
+        "swarm": swarm,
         "actor": next(iter(actors))
         if len(actors) == 1 and next(iter(actors)) in ("codex", "agy", "omp")
         else None,
@@ -219,6 +221,8 @@ def observe(rows, task, path, q, now):
             }
             rows.append(r)
     t.pop("kind")
+    if t.pop("swarm"):
+        r["focus"] = "swarm"
     if r.get("actor") and t["actor"] != r["actor"]:
         r["gap"] = True
         if r.get("multiple"):
@@ -356,6 +360,13 @@ def first_outcome_known(r):
     return "reworks" in r or (r["result"] == "fail" and r.get("first_attempt_failed"))
 
 
+def same_focus(r, tags):
+    focus = r.get("focus")
+    if (focus == "swarm") != ("swarm" in tags):
+        return False
+    return not focus or focus in tags
+
+
 def stats(rows, kind, size, tags):
     groups = {}
     for r in rows:
@@ -363,7 +374,7 @@ def stats(rows, kind, size, tags):
             not eligible(r)
             or r["kind"] != kind
             or r["size"] != size
-            or (r.get("focus") and r["focus"] not in tags)
+            or not same_focus(r, tags)
         ):
             continue
         groups.setdefault((r["model"], r["effort"], r["pool"]), []).append(r)

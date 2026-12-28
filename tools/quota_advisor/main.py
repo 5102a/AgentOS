@@ -17,6 +17,7 @@ import cost_meter
 import gemini_meter
 import hybrid
 import outcomes
+import policy
 import receipts
 from display import dashboard, summary
 from fleet import overview, register
@@ -71,6 +72,7 @@ def inventory(config, root):
         model = (a.get("binding") or {}).get("model")
         clients[name] = {
             "model": model,
+            "effort": (a.get("binding") or {}).get("effort"),
             "matches": bool(model and model == config["models"].get(name)),
         }
     try:
@@ -185,12 +187,23 @@ def parser():
                 default="normal",
             )
             a.add_argument("--author", choices=CLIENTS, help="独立审查时的原作者")
+            a.add_argument("--model", choices=policy.ALIASES, help="精确模型，禁止换模")
+            a.add_argument(
+                "--effort",
+                choices=(*hybrid.LEVELS, hybrid.PERSISTENT),
+                help="精确强度，不降档",
+            )
             a.add_argument("--require", choices=CLIENTS, help="只考虑该客户端")
             a.add_argument("--local-only", action="store_true")
             a.add_argument(
                 "--focus",
                 choices=hybrid.FOCUS,
                 help="iterative 表示有验收标准的多轮任务，critical 表示单次关键判断。仅用于混合推荐",
+            )
+            a.add_argument(
+                "--compare-vela",
+                action="store_true",
+                help="仅通用类型，另列 Vela 套餐模型对照。仅 --decide 触发外部评分",
             )
             mode = a.add_mutually_exclusive_group()
             mode.add_argument(
@@ -249,7 +262,12 @@ def task_row(task, inv, q, now, args=None, *, screening=False):
     if task.get("state", "active") != "active":
         res.update(recommendation=None, alternate=None)
         res["blockers"].insert(0, "任务未处于进行中")
-    return res
+    lock = policy.exact(
+        task.get("next", ""),
+        getattr(args, "model", None),
+        getattr(args, "effort", None),
+    )
+    return policy.constrain(res, inv, lock, screening)
 
 
 def active(desk):
@@ -373,6 +391,20 @@ def feedback(args, root, desk, q, now):
         if not re.fullmatch("[一-龥，]+", safe):
             safe = "请核对工作轮次、模型与强度、额度窗口和数值"
         raise SystemExit("反馈未保存 · " + safe) from None
+
+
+def trial_allowed(args):
+    return args.type in ("build", "batch", "research", "architecture") and not any(
+        (
+            args.cached,
+            args.local_only,
+            args.task,
+            args.project,
+            args.require,
+            args.model,
+            args.effort,
+        )
+    )
 
 
 def calculate(args, root, conf):
@@ -536,6 +568,7 @@ def calculate(args, root, conf):
                 and not cli.cached
                 and not cli.local_only
                 and not cli.no_score
+                and not cli.compare_vela
                 and (cli.decide or profile.get("score_on_recommend") is True)
             )
             result = hybrid.compare(
@@ -610,7 +643,7 @@ def calculate(args, root, conf):
                 if record["result"] == "pending" and not record.get("model"):
                     if args.type in hybrid.DEFAULTS:
                         record["kind"] = args.type
-                    if args.focus:
+                    if args.focus and record.get("focus") != "swarm":
                         record["focus"] = args.focus
                     if args.size != "medium":
                         record["size"] = args.size
@@ -619,7 +652,16 @@ def calculate(args, root, conf):
                 results = {"error": True}
         started = time.monotonic()
         result = parallel(task, args)
-        if not args.cached and not args.local_only and "hybrid" in result:
+        if args.compare_vela:
+            result["vela_comparison"] = {"status": "对照不可用"}
+            if trial_allowed(args) and result.get("hybrid", {}).get("snapshot"):
+                try:
+                    result["vela_comparison"] = hybrid.compare_vela(
+                        result["hybrid"], root, q, decide=args.decide
+                    )
+                except Exception:  # noqa: BLE001 - isolate optional preview
+                    result["vela_comparison"] = {"status": "对照校验失败"}
+        elif not args.cached and not args.local_only and "hybrid" in result:
             try:
                 path = root / "route-comparisons.json"
                 samples = load(path, [])
@@ -783,6 +825,8 @@ def main():
         p.error("请配合 --manual-od 使用")
     if args.cmd == "recommend" and not (args.type or args.task):
         p.error("请指定 项目 任务 或 --type")
+    if args.cmd == "recommend" and args.compare_vela and not trial_allowed(args):
+        p.error("Vela 对照仅适用于无项目、无限定的在线通用开发、批量、调研和架构类型")
     if args.cmd == "recommend" and args.decide and (args.cached or args.local_only):
         p.error("离线查询不允许请求决策评分")
     while True:

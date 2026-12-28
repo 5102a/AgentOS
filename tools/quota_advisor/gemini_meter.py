@@ -389,7 +389,7 @@ class Learning:
             if group(r) == k
             and r["kind"] == kind
             and r["size"] == size
-            and (not r.get("focus") or r["focus"] in tags)
+            and outcomes.same_focus(r, tags)
         ][-30:]
         if baseline is None:
             stats = outcomes.stats(self.rows, kind, size, tags).get(k + "/agy")

@@ -268,3 +268,36 @@ must not contribute to the quality adjustment. A process error alone cannot
 establish a failed acceptance. Never synthesize task debits or predictions for
 completed history. Inspect the distinction with a cached recommendation using
 the swarm focus and one without it.
+
+## Checking a constrained recommendation
+
+For an exact candidate use the canonical model id and effort, e.g.
+'agentos recommend --cached --type build --model gemini-4-neon --effort high'.
+The client filter alone permits variants. The two optional flags constrain
+every part of a plan including the backup. An explicit text restriction such
+as "Use Gemini 4 Neon High only" is also recognized. Prefer the structured
+flags for automation. Contradictory constraints, unsupported effort, missing
+capability evidence or exhausted windows can result in no choice. The
+baseline can only offer a matching default binding. No model is switched.
+
+The primary goal and explicit focus determine the comparison axes. Routine
+requests for tests retain the task's primary axes. Large or multi-stage work
+can use extra-high reasoning. Iteration with validation is still required
+for Persistent. A coordinated run and a single-worker run belong to separate
+cohorts for quality, duration and both shadow meters.
+
+The local fast path now uses a two-point trigger for ordinary comparisons.
+Large, complex, critical, split and materially conflicting choices can still
+request a decision. A three-point or larger competence gap to the local winner
+counts as a conflict. The existing uncertainty check on returned preferences
+is separate. Dashboard refresh never buys a decision. External validation via
+a different provider is not an OMP binding or a final acceptance outcome.
+
+For a separate capability comparison use
+'agentos recommend --type build --focus frontend --compare-vela --no-score'.
+This manual view checks fresh Ultra funding previews for named variants.
+The ranking is advisory only, excludes missing evidence, and cannot change
+the primary pick, backups, project grants or training labels. No task text
+is accepted. To request one paid decision for the comparison replace
+'--no-score' with '--decide'. Vela model calls are never launched by this
+command. Its High label is a requested setting, not an effort attestation.

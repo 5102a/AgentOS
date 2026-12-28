@@ -219,3 +219,38 @@ def window_check(q, cost):
     if any(x["remaining"] * 100 < cost * cap for x in q["windows"]):
         return "至少一个编程窗口不足"
     return None
+
+
+def comparison_preview(root, model):
+    """Explicit operator comparison only. No prompts, credentials or model execution."""
+    workspace = json.loads(private(root / "target.json", 4096))["workspace"]
+    ensure(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{1,99}", workspace))
+    ensure(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{1,99}", model))
+    raw = probe(
+        [
+            str(root / "vela"),
+            "billing",
+            "funding-check",
+            "--workspace-id",
+            workspace,
+            "--format",
+            "json",
+            "--model",
+            model,
+        ],
+        root,
+        seconds=12,
+        amr_home=root / "profile",
+    )
+    now = int(time.time())
+    row = parse_preview(raw, workspace, model, now)
+    ensure(
+        raw["codingPlan"]["tier"] == "ultra_200"
+        and row["eligible"]
+        and row["covered"]
+        and row["funding"] == "coding_plan"
+        and row["check"] == "available"
+        and row["task_check"] == "ready"
+        and row.get("reset")
+    )
+    return {**row, "at": now, "ttl": TTL}

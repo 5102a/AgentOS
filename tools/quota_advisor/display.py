@@ -123,6 +123,20 @@ def summary(data):
             if h.get("wait") is not None:
                 lines.extend("  " + option_text(p) for p in h["plans"])
                 lines.append(f"  等待 · 偏好 {h['wait']:.1f}%　相对偏好不代表成功率")
+        if "vela_comparison" in data:
+            trial = data["vela_comparison"]
+            lines.append("Vela · " + trial["status"] + " · " + trial.get("source", ""))
+            for x in trial.get("ranking", []):
+                grade = (
+                    f"偏好 {x['preference']:.2f}%"
+                    if x["preference"] is not None
+                    else f"本地 {x['local']:.2f}"
+                )
+                lines.append(f"  {x['label']} · {grade}")
+            if trial.get("wait") is not None:
+                lines.append(f"  等待 · 偏好 {trial['wait']:.2f}%")
+            for m, why in trial.get("omitted", {}).items():
+                lines.append(f"  {m} · {why}")
     if data.get("codex_meter"):
         lines.append(meter_text(data))
     if data.get("gemini_meter"):
