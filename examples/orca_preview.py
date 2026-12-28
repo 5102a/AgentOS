@@ -1,0 +1,385 @@
+"""Pure, fail-closed projection of a live AgentOS route. See docs/orca-preview.md."""
+
+import re
+
+ADVISORY = ("角色未开放原生调用", "工作区读取未开放")
+HARD = (
+    "缺少可靠的任务类型，请指定 --type",
+    "涉及授权或外部变更，交还负责人确认",
+    "仅建议使用已授权的本地工具",
+    "媒体单独核价，核实授权、入口、规格与期限",
+    "仅考虑已获准的专用判断入口，核实费用与最小输入",
+    "独立审查需确认原作者，使用 --author",
+    "未登记或已停用的项目",
+    "未配置工厂角色，仅供项目规划",
+    "工作树未获得角色授权",
+    "通用估算，未检查具体项目",
+    "指定模型或强度冲突，需确认",
+    "任务未处于进行中",
+    "本地快照不可用，仅提供订阅目录建议",
+    "仅限隔离材料的条件建议，未验证单次隔离环境与禁超额证明",
+    "仅提供选型，未核验本次执行许可及服务端并发",
+    "未核验项目角色",
+)
+CLIENTS = ("codex", "agy", "omp", "vela")
+VENDORS = {"codex": "openai", "agy": "google"}
+KNOWN_VENDORS = ("openai", "google", "anthropic", "deepseek", "moonshot", "zhipu")
+MODELS = ("gpt-6.3-astra", "gemini-4-neon", "gemini-helium")
+EFFORTS = ("medium", "high", "xhigh", "max", "persistent")
+KINDS = ("build", "research", "architecture", "batch", "review")
+MODES = ("one", "auto", "top", "team", "panel")
+STATES = ("ok", "wait", "partial", "hold")
+SEATS = ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "F1")
+GAPS = (
+    "initial_shortfall",
+    "final_shortfall",
+    "visual_shortfall",
+    "vendor_shortfall",
+    "total_shortfall",
+)
+
+
+def _object(value):
+    return value if type(value) is dict else {}
+
+
+def _array(value):
+    return value if type(value) is list else []
+
+
+def _enum(value, options):
+    return value if type(value) is str and value in options else None
+
+
+def _count(value):
+    return value if type(value) is int and 0 <= value <= 8 else None
+
+
+def _number(value, high):
+    return type(value) in (int, float) and 0 <= value <= high
+
+
+def _time(value):
+    return value if _number(value, 10**12) else None
+
+
+def _seat(row):
+    # Never copy the input object, account, free-form role, label or reason.
+    return {
+        "seat": _enum(row.get("seat"), SEATS),
+        "stage": _enum(row.get("stage"), ("initial", "final")),
+        "client": _enum(row.get("client"), CLIENTS),
+        "vendor": _enum(row.get("vendor"), KNOWN_VENDORS),
+        "model": _enum(row.get("model"), MODELS),
+        "effort": _enum(row.get("effort"), EFFORTS),
+        "scope": _enum(row.get("scope"), ("key", "implementation", "full")),
+        "basis": _enum(row.get("basis"), ("screened", "conditional", "packet", "alternative")),
+    }
+
+
+def _group(group):
+    return {
+        **{key: _count(group.get(key)) for key in GAPS},
+        "waves": [
+            [_enum(seat, SEATS) for seat in _array(wave)] for wave in _array(group.get("waves"))
+        ],
+    }
+
+
+def _catalog_match(client, model, effort, catalog):
+    """Accept only an unambiguous, host-attested pair. Never derive a provider ID."""
+    matches = []
+    for row in _array(catalog):
+        if (
+            type(row) is not dict
+            or row.keys() != {"client", "model", "effort", "provider_model_id", "provider_effort"}
+            or any(type(v) is not str for v in row.values())
+        ):
+            return None
+        if (row["client"], row["model"], row["effort"]) == (client, model, effort):
+            matches.append(row)
+    if len(matches) != 1 or matches[0]["provider_effort"] != effort:
+        return None
+    provider = matches[0]["provider_model_id"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,95}", provider):
+        return None
+    if client == "codex" and model == MODELS[0] and provider == model:
+        agent = "codex"
+    elif client == "agy" and model in MODELS[1:] and effort in EFFORTS[:3]:
+        # An explicit record cannot override a contradictory model/effort label.
+        if any(other in provider for other in MODELS if other != model):
+            return None
+        suffix = provider.rsplit("-", 1)[-1]
+        if suffix in EFFORTS and suffix != effort:
+            return None
+        if any(r["model"] != model and r["provider_model_id"] == provider for r in catalog):
+            return None
+        agent = "antigravity"
+    else:
+        return None
+    return {"agent": agent, "model": provider, "effort": effort}
+
+
+def _single(route, expected, catalog, hard):
+    selection = route["selection"]
+    planning = selection["planning"]
+    plan = selection["selected"][0]
+    part = _object(plan["parts"][0])
+    rank = _object(planning["ranked"][0])
+    client = _enum(part.get("client"), CLIENTS)
+    model = _enum(part.get("model"), MODELS)
+    effort = _enum(part.get("effort"), EFFORTS)
+    vendor = VENDORS.get(client)
+    if not vendor or not model or not effort or effort == "persistent":
+        hard.append("unsupported_binding")
+        return None
+
+    # planning.advice copies these fields from each screened part.
+    shared = (
+        "client",
+        "model",
+        "effort",
+        "pool",
+        "scope",
+        "role",
+        "seat",
+        "images",
+        "fit",
+        "capacity",
+        "projected",
+    )
+    if (
+        any(
+            (k in rank) != (k in part)
+            or rank.get(k) != part.get(k)
+            or type(rank.get(k)) is not type(part.get(k))
+            for k in shared
+        )
+        or rank.get("basis") != "screened"
+        or _count(rank.get("rank")) != 1
+        or rank.get("vendor") != vendor
+        or part.get("vendor", vendor) != vendor
+        or part.get("scope") != "full"
+        or part.get("pool") != client
+        or part.get("basis", "screened") != "screened"
+        or "stage" in part
+        or "seat" in part
+        or "stage" in rank
+        or planning.get("requested_model") not in (None, model)
+        or planning.get("requested_effort") not in (None, effort)
+    ):
+        hard.append("seat_mismatch")
+
+    excluded = planning.get("excluded_vendors")
+    author = expected.get("author")
+    if (
+        type(excluded) is not list
+        or any(v not in KNOWN_VENDORS for v in excluded)
+        or vendor in excluded
+        or (
+            route.get("kind") == "review"
+            and (
+                author not in ("codex", "agy")
+                or author == client
+                or VENDORS[author] not in excluded
+            )
+        )
+    ):
+        hard.append("author_or_vendor")
+
+    # A different blocked option (including persistent) is not a veto on this seat.
+    blocked = selection.get("blocked")
+    projected = part.get("projected")
+    if (
+        type(blocked) is not dict
+        or any(key in blocked for key in (model, client, model + "@" + client))
+        or type(projected) is not dict
+        or "week" not in projected
+        or (client == "agy" and "short" not in projected)
+        or any(k not in ("week", "short") or not _number(v, 100) for k, v in projected.items())
+        or any(not _number(v, 100) for v in _object(rank.get("projected")).values())
+        or part.get("capacity") not in ("ample", "selective", "tight")
+        or plan.get("band") not in ("available", "selective", "reserve")
+    ):
+        hard.append("quota_or_policy")
+
+    wait = selection.get("wait")
+    preference = plan.get("preference")
+    unscored = wait is None and preference is None
+    beats_wait = _number(wait, 100) and _number(preference, 100) and preference - wait >= 2
+    if "wait" not in selection or "preference" not in plan or not (unscored or beats_wait):
+        hard.append("wait_margin")
+
+    candidate = _catalog_match(client, model, effort, catalog)
+    if candidate is None:
+        hard.append("unverified_pair")
+    return candidate
+
+
+def _classify_blockers(route, panel, rows, hard):
+    # The panel copies the original screen and appends panel-only restrictions.
+    # An unexpected blocker location is drift, even when its text is known.
+    advisory = []
+    for row in rows:
+        if row is not route and "execution_blockers" not in row:
+            continue
+        blockers = row.get("execution_blockers")
+        if type(blockers) is not list or (row is not route and row is not panel):
+            hard.append("invalid_blockers")
+        for b in _array(blockers):
+            if b in ADVISORY and route.get("mode") == "observe":
+                if row is route or b not in advisory:
+                    advisory.append(b)
+            else:
+                hard.append(b if b in HARD + ADVISORY else "unknown_execution_blocker")
+    return advisory
+
+
+def preview(route, *, expected_scope, verified_catalog, now):
+    """Use coordinator-supplied scope, authorization, catalog and Unix time only."""
+    route = _object(route)
+    expected = _object(expected_scope)
+    selection = _object(route.get("selection"))
+    planning = _object(selection.get("planning"))
+    panel = _object(selection.get("panel"))
+    packet = _object(planning.get("packet"))
+    selected = _array(selection.get("selected"))
+    parts = [_object(p) for s in selected for p in _array(_object(s).get("parts"))]
+    ranked = [_object(r) for r in _array(planning.get("ranked"))]
+    mode = _enum(selection.get("mode"), MODES)
+    scope = _enum(route.get("scope"), ("project", "task", "generic"))
+    status = _enum(selection.get("status"), STATES)
+    kind = _enum(route.get("kind"), KINDS + ("hold", "unknown", "decision", "local", "media"))
+    ident = route.get("route_id")
+    at, until = _time(route.get("at")), _time(selection.get("until"))
+    hard = []
+    if (
+        route.get("schema") != "agentos.route/v1"
+        or route.get("mode") != "observe"
+        or route.get("execution_allowed") is not False
+    ):
+        hard.append("invalid_route")
+    if type(ident) is not int or ident <= 0:
+        ident = None
+        hard.append("invalid_route_id")
+    if any(k in route for k in ("events", "origin", "history", "history_error", "options")):
+        hard.append("history")
+    if scope not in ("project", "task") or scope != expected.get("scope"):
+        hard.append("scope_mismatch")
+    if (
+        expected.get("external_authorized") is not True
+        or expected.get("worktree_isolated") is not True
+    ):
+        hard.append("external_checks")
+    if at is None or until is None or _time(now) is None or not at <= now < until:
+        hard.append("invalid_window")
+
+    rows = [route, selection, planning, panel, packet, *map(_object, selected), *parts, *ranked]
+    advisory = _classify_blockers(route, panel, rows, hard)
+    if any(r.get(k) == "hold" for r in rows for k in ("kind", "status", "admission_status")):
+        hard.append("hold")
+    elif kind not in KINDS:
+        hard.append("unsupported_kind")
+    if status != "ok":
+        hard.append(status or "invalid_status")
+    if (
+        any(r.get("status", "ok") != "ok" for r in rows if r is not planning)
+        or planning.get("admission_status") != "ok"
+        or _count(selection.get("shortfall")) != 0
+        or _count(planning.get("admission_shortfall")) != 0
+        or _count(planning.get("shortfall")) != 0
+        or any(
+            r.get("admission_status", "ok") != "ok"
+            or any(_count(r.get(k, 0)) != 0 for k in (*GAPS, "shortfall", "admission_shortfall"))
+            for r in rows
+        )
+    ):
+        hard.append("admission")
+    if (
+        planning.get("status") != "recommended"
+        or planning.get("kind") != kind
+        or planning.get("mode") != mode
+        or planning.get("execution_allowed") is not False
+        or planning.get("automatic_substitution") is not False
+        or planning.get("alternatives") != []
+    ):
+        hard.append("planning")
+    if any(
+        r.get(key, False) is not False
+        for r in rows
+        for key in (
+            "execution_allowed",
+            "dispatch",
+            "recommendation_only",
+            "automatic_substitution",
+            "wallet_enabled",
+            "paid_fallback",
+            "retry",
+            "confirmation_required",
+            "isolated",
+        )
+    ) or any(
+        r.get("standbys", []) != []
+        or r.get("funding", "subscription") != "subscription"
+        or r.get("hard_blockers", []) != []
+        for r in rows
+    ):
+        hard.append("policy")
+    is_packet = any(
+        "packet" in r
+        or r.get("basis") == "packet"
+        or any(
+            r.get(k, False) is not False
+            for k in ("packet_only", "read_only_packet", "--read-only-packet")
+        )
+        for r in rows
+    )
+    if is_packet:
+        hard.append("packet")
+    if mode not in ("one", "auto") or any("panel" in r for r in (route, selection, planning)):
+        hard.append("plan_only")
+    candidate = None
+    if (
+        len(selected) != 1
+        or len(parts) != 1
+        or len(ranked) != 1
+        or _count(selection.get("count")) != 1
+        or _count(planning.get("target")) != 1
+    ):
+        hard.append("not_single")
+    elif not hard:
+        candidate = _single(route, expected, verified_catalog, hard)
+
+    return {
+        "schema": "agentos.orca.preview/v1",
+        "execution_allowed": False,
+        "dispatch": False,
+        "route_id": ident,
+        "at": at,
+        "until": until,
+        "scope": scope,
+        "mode": _enum(route.get("mode"), ("observe",)),
+        "kind": kind,
+        "selection_mode": mode,
+        "status": status,
+        "shortfall": _count(selection.get("shortfall")),
+        "planning_status": _enum(
+            planning.get("status"),
+            ("recommended", "conditional", "alternative_only", "incompatible", "hold"),
+        ),
+        "planning_shortfall": _count(planning.get("shortfall")),
+        "seats": [_seat(p) for p in parts],
+        "ranked": [_seat(r) for r in ranked],
+        "panel": _group(panel) if mode == "panel" or "panel" in selection else None,
+        "packet": {
+            **_group(packet),
+            "status": _enum(packet.get("status"), STATES + ("unverified",)),
+            "shortfall": _count(packet.get("shortfall")),
+            "seats": [_seat(_object(s)) for s in _array(packet.get("seats"))],
+        }
+        if is_packet
+        else None,
+        "advisory_blockers": advisory,
+        "hard_blockers": list(dict.fromkeys(hard)),
+        "candidate": None if hard else candidate,
+    }

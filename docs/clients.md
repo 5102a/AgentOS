@@ -2,6 +2,8 @@
 
 Use a disposable workspace for the first test. Choose one access path for each action. A client can use the SDK or MCP for controlled execution and send hook observations for its native tools. Both can be active at once, so distinguish event sources before counting actions.
 
+For a coordinator that only needs to inspect a recommendation, see the [Orca preview v1 contract (中文)](orca-preview.md). The standalone example requires no SDK state or client enrollment.
+
 ## Scope and enrollment
 
 The local operator chooses a private state directory, workspace root and allowed agent IDs. The following setup creates a new, isolated example and pins a read-only byte counter.

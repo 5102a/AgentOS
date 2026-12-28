@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Local arguments for preview(**request) — AgentOS route v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["route", "expected_scope", "verified_catalog", "now"],
+  "properties": {
+    "route": {
+      "type": "object",
+      "required": ["schema", "mode", "route_id", "at", "scope", "kind", "execution_allowed", "execution_blockers", "selection"],
+      "not": {"anyOf": [
+        {"required": ["history_error"]}, {"required": ["events"]}, {"required": ["history"]},
+        {"required": ["origin"]}, {"required": ["options"]}
+      ]},
+      "properties": {
+        "schema": {"const": "agentos.route/v1"},
+        "mode": {"const": "observe"},
+        "route_id": {"type": "integer", "minimum": 1},
+        "at": {"$ref": "#/$defs/time"},
+        "scope": {"enum": ["project", "task", "generic"]},
+        "kind": {"enum": ["build", "review", "batch", "architecture", "research", "hold", "local", "unknown", "media", "decision"]},
+        "execution_allowed": {"const": false},
+        "execution_blockers": {"$ref": "#/$defs/blockers"},
+        "selection": {"$ref": "#/$defs/selection"}
+      }
+    },
+    "now": {"$ref": "#/$defs/time"},
+    "expected_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "external_authorized", "worktree_isolated"],
+      "properties": {
+        "scope": {"enum": ["project", "task"]},
+        "external_authorized": {"type": "boolean"},
+        "worktree_isolated": {"type": "boolean"},
+        "author": {"enum": ["codex", "agy", "omp"]}
+      }
+    },
+    "verified_catalog": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["client", "model", "effort", "provider_model_id", "provider_effort"],
+        "properties": {
+          "client": {"enum": ["codex", "agy"]},
+          "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium"]},
+          "effort": {"enum": ["medium", "high", "xhigh", "max"]},
+          "provider_model_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,95}$"},
+          "provider_effort": {"enum": ["medium", "high", "xhigh", "max"]}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "time": {"type": "number", "minimum": 0, "maximum": 1000000000000},
+    "score": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+    "gap": {"type": "integer", "minimum": 0, "maximum": 8},
+    "target": {"type": "integer", "minimum": 1, "maximum": 7},
+    "mode": {"enum": ["one", "auto", "top", "team", "panel"]},
+    "status": {"enum": ["ok", "wait", "partial", "hold"]},
+    "blockers": {"type": "array", "items": {"type": "string"}},
+    "part": {
+      "type": "object",
+      "required": ["client", "model", "effort"],
+      "properties": {
+        "client": {"enum": ["codex", "agy", "omp", "vela"]},
+        "model": {"type": "string"},
+        "effort": {"type": "string"},
+        "vendor": {"type": "string"},
+        "scope": {"enum": ["full", "implementation", "key"]},
+        "pool": {"type": "string"},
+        "capacity": {"type": "string"},
+        "projected": {"type": "object"},
+        "seat": {"type": "string"},
+        "stage": {"enum": ["initial", "final"]},
+        "basis": {"enum": ["screened", "packet", "conditional", "alternative"]},
+        "rank": {"$ref": "#/$defs/target"},
+        "packet_only": {"type": "boolean"},
+        "recommendation_only": {"type": "boolean"}
+      }
+    },
+    "parts": {"type": "array", "items": {"$ref": "#/$defs/part"}},
+    "group": {
+      "type": "object",
+      "properties": {
+        "execution_blockers": {"$ref": "#/$defs/blockers"},
+        "execution_allowed": {"const": false},
+        "initial_shortfall": {"$ref": "#/$defs/gap"},
+        "final_shortfall": {"$ref": "#/$defs/gap"},
+        "visual_shortfall": {"$ref": "#/$defs/gap"},
+        "vendor_shortfall": {"$ref": "#/$defs/gap"},
+        "total_shortfall": {"$ref": "#/$defs/gap"},
+        "waves": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        "seats": {"$ref": "#/$defs/parts"},
+        "standbys": {"type": "array"},
+        "status": {"enum": ["ok", "wait", "partial", "hold", "unverified"]},
+        "shortfall": {"$ref": "#/$defs/gap"}
+      }
+    },
+    "selection": {
+      "type": "object",
+      "required": ["mode", "count", "status", "shortfall", "selected", "planning"],
+      "properties": {
+        "mode": {"$ref": "#/$defs/mode"},
+        "count": {"$ref": "#/$defs/target"},
+        "status": {"$ref": "#/$defs/status"},
+        "shortfall": {"$ref": "#/$defs/gap"},
+        "until": {"$ref": "#/$defs/time"},
+        "blocked": {"type": "object"},
+        "wait": {"$ref": "#/$defs/score"},
+        "selected": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["parts"],
+            "properties": {
+              "band": {"type": "string"},
+              "preference": {"$ref": "#/$defs/score"},
+              "parts": {"$ref": "#/$defs/parts"}
+            }
+          }
+        },
+        "panel": {"$ref": "#/$defs/group"},
+        "planning": {
+          "type": "object",
+          "required": ["mode", "kind", "target", "status", "admission_status", "admission_shortfall",
+            "shortfall", "execution_allowed", "automatic_substitution", "excluded_vendors", "ranked", "alternatives"],
+          "properties": {
+            "mode": {"$ref": "#/$defs/mode"},
+            "kind": {"type": "string"},
+            "target": {"$ref": "#/$defs/target"},
+            "status": {"enum": ["recommended", "conditional", "alternative_only", "incompatible", "hold"]},
+            "admission_status": {"$ref": "#/$defs/status"},
+            "admission_shortfall": {"$ref": "#/$defs/gap"},
+            "shortfall": {"$ref": "#/$defs/gap"},
+            "execution_allowed": {"const": false},
+            "automatic_substitution": {"const": false},
+            "excluded_vendors": {"type": "array", "items": {"type": "string"}},
+            "requested_model": {"type": ["string", "null"]},
+            "requested_effort": {"type": ["string", "null"]},
+            "ranked": {"$ref": "#/$defs/parts"},
+            "alternatives": {"$ref": "#/$defs/parts"},
+            "packet": {"$ref": "#/$defs/group"}
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agentos.orca.preview/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "execution_allowed", "dispatch", "route_id", "at", "until", "scope",
+    "mode", "kind", "selection_mode", "status", "shortfall", "planning_status", "planning_shortfall",
+    "seats", "ranked", "panel", "packet", "advisory_blockers", "hard_blockers", "candidate"],
+  "properties": {
+    "schema": {"const": "agentos.orca.preview/v1"},
+    "execution_allowed": {"const": false},
+    "dispatch": {"const": false},
+    "route_id": {"type": ["integer", "null"], "minimum": 1},
+    "at": {"$ref": "#/$defs/time"},
+    "until": {"$ref": "#/$defs/time"},
+    "scope": {"enum": ["project", "task", "generic", null]},
+    "mode": {"enum": ["observe", null]},
+    "kind": {"enum": ["build", "research", "architecture", "batch", "review", "hold", "unknown", "decision", "local", "media", null]},
+    "selection_mode": {"enum": ["one", "auto", "top", "team", "panel", null]},
+    "status": {"enum": ["ok", "wait", "partial", "hold", null]},
+    "shortfall": {"$ref": "#/$defs/gap"},
+    "planning_status": {"enum": ["recommended", "conditional", "alternative_only", "incompatible", "hold", null]},
+    "planning_shortfall": {"$ref": "#/$defs/gap"},
+    "seats": {"$ref": "#/$defs/seats"},
+    "ranked": {"$ref": "#/$defs/seats"},
+    "panel": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/panel"}]},
+    "packet": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/packet"}]},
+    "advisory_blockers": {"type": "array", "items": {"$ref": "#/$defs/advisory"}},
+    "hard_blockers": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"anyOf": [
+        {"$ref": "#/$defs/advisory"},
+        {"enum": [
+          "缺少可靠的任务类型，请指定 --type", "涉及授权或外部变更，交还负责人确认",
+          "仅建议使用已授权的本地工具", "媒体单独核价，核实授权、入口、规格与期限",
+          "仅考虑已获准的专用判断入口，核实费用与最小输入", "独立审查需确认原作者，使用 --author",
+          "未登记或已停用的项目", "未配置工厂角色，仅供项目规划", "工作树未获得角色授权",
+          "通用估算，未检查具体项目", "指定模型或强度冲突，需确认", "任务未处于进行中",
+          "本地快照不可用，仅提供订阅目录建议", "仅限隔离材料的条件建议，未验证单次隔离环境与禁超额证明",
+          "仅提供选型，未核验本次执行许可及服务端并发", "未核验项目角色",
+          "invalid_route", "invalid_route_id", "history", "scope_mismatch", "external_checks",
+          "invalid_window", "invalid_blockers", "unknown_execution_blocker", "hold", "unsupported_kind",
+          "wait", "partial", "invalid_status", "admission", "planning", "policy", "packet", "plan_only",
+          "not_single", "unsupported_binding", "seat_mismatch", "author_or_vendor", "quota_or_policy",
+          "wait_margin", "unverified_pair"
+        ]}
+      ]}
+    },
+    "candidate": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/candidate"}]}
+  },
+  "if": {"properties": {"hard_blockers": {"minItems": 1}}},
+  "then": {"properties": {"candidate": {"type": "null"}}},
+  "else": {
+    "properties": {
+      "candidate": {"$ref": "#/$defs/candidate"},
+      "mode": {"const": "observe"},
+      "scope": {"enum": ["project", "task"]},
+      "kind": {"enum": ["build", "research", "architecture", "batch", "review"]},
+      "route_id": {"type": "integer"},
+      "at": {"type": "number"},
+      "until": {"type": "number"},
+      "selection_mode": {"enum": ["one", "auto"]},
+      "status": {"const": "ok"},
+      "shortfall": {"const": 0},
+      "planning_status": {"const": "recommended"},
+      "planning_shortfall": {"const": 0},
+      "seats": {"minItems": 1, "maxItems": 1, "items": {"properties": {"scope": {"const": "full"}}}},
+      "ranked": {"minItems": 1, "maxItems": 1, "items": {"properties": {"scope": {"const": "full"}, "basis": {"const": "screened"}}}},
+      "panel": {"type": "null"},
+      "packet": {"type": "null"}
+    }
+  },
+  "$defs": {
+    "advisory": {"enum": ["角色未开放原生调用", "工作区读取未开放"]},
+    "time": {"type": ["number", "null"], "minimum": 0, "maximum": 1000000000000},
+    "gap": {"type": ["integer", "null"], "minimum": 0, "maximum": 8},
+    "seat_id": {"enum": ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "F1", null]},
+    "seats": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["seat", "stage", "client", "vendor", "model", "effort", "scope", "basis"],
+        "properties": {
+          "seat": {"$ref": "#/$defs/seat_id"},
+          "stage": {"enum": ["initial", "final", null]},
+          "client": {"enum": ["codex", "agy", "omp", "vela", null]},
+          "vendor": {"enum": ["openai", "google", "anthropic", "deepseek", "moonshot", "zhipu", null]},
+          "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium", null]},
+          "effort": {"enum": ["medium", "high", "xhigh", "max", "persistent", null]},
+          "scope": {"enum": ["key", "implementation", "full", null]},
+          "basis": {"enum": ["screened", "conditional", "packet", "alternative", null]}
+        }
+      }
+    },
+    "group": {
+      "type": "object",
+      "required": ["initial_shortfall", "final_shortfall", "visual_shortfall", "vendor_shortfall", "total_shortfall", "waves"],
+      "properties": {
+        "initial_shortfall": {"$ref": "#/$defs/gap"},
+        "final_shortfall": {"$ref": "#/$defs/gap"},
+        "visual_shortfall": {"$ref": "#/$defs/gap"},
+        "vendor_shortfall": {"$ref": "#/$defs/gap"},
+        "total_shortfall": {"$ref": "#/$defs/gap"},
+        "waves": {"type": "array", "items": {"type": "array", "items": {"$ref": "#/$defs/seat_id"}}}
+      }
+    },
+    "panel": {"$ref": "#/$defs/group", "unevaluatedProperties": false},
+    "packet": {
+      "$ref": "#/$defs/group",
+      "unevaluatedProperties": false,
+      "required": ["status", "shortfall", "seats"],
+      "properties": {
+        "status": {"enum": ["ok", "wait", "partial", "hold", "unverified", null]},
+        "shortfall": {"$ref": "#/$defs/gap"},
+        "seats": {"$ref": "#/$defs/seats"}
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "model", "effort"],
+      "properties": {
+        "agent": {"enum": ["codex", "antigravity"]},
+        "model": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,95}$"},
+        "effort": {"enum": ["medium", "high", "xhigh", "max"]}
+      },
+      "if": {"properties": {"agent": {"const": "codex"}}},
+      "then": {"properties": {"model": {"const": "gpt-6.3-astra"}}},
+      "else": {"properties": {"effort": {"enum": ["medium", "high", "xhigh"]}}}
+    }
+  }
+}
