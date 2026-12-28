@@ -77,6 +77,9 @@ def arguments(parser):
 
 def spec(args):
     if all(x is None for x in (args.select, args.count, args.strategy, args.scenario)):
+        if args.require == "vela" or args.od_slot:
+            # A Vela-only request has no legacy execution client to display.
+            return {"mode": "one", "count": 1, "strategy": "strong"}
         return None
     kind = args.select or ("top" if args.count is not None else "auto")
     n = (
@@ -130,11 +133,16 @@ def team(state, members):
         r["role"] = "关键判断" if r["scope"] == "key" else roles[i]
         r["capacity"] = hybrid.headroom(r, state["pools"])
     levels = {r["capacity"] for r in parts}
-    if "specialist" in levels and (
-        parts[0]["pool"] not in hybrid.PRIMARY_POOLS
-        or any(r["capacity"] == "specialist" for r in parts[:-1])
-    ):
-        return None
+    if "specialist" in levels:
+        only_vela = all(r["client"] == "vela" for r in parts)
+        if only_vela and not state["task"].get("vela_only"):
+            return None
+        if not only_vela and parts[0]["pool"] not in hybrid.PRIMARY_POOLS:
+            return None
+        if any(
+            r["capacity"] == "specialist" and r["client"] != "vela" for r in parts[:-1]
+        ):
+            return None
     pair = (
         len(pools) > 1
         and levels == {"ample"}
@@ -145,7 +153,10 @@ def team(state, members):
         band = "specialist"
     return {
         "label": " + ".join(
-            f"{r['model']} ({r['pool']}, {r['effort']}, {r['role']})" for r in parts
+            f"{r['model']} (Vela {r['account']}, high requested, {r['role']})"
+            if r["client"] == "vela"
+            else f"{r['model']} ({r['pool']}, {r['effort']}, {r['role']})"
+            for r in parts
         ),
         "parts": parts,
         "local": round(
@@ -161,6 +172,14 @@ def options(state, request):
     state["task"]["request"] = request
     valid = [p for p in state["options"] if p["band"] not in ("partial", "secondary")]
     mode = request["mode"]
+    if (mode == "top" and request["count"] > 1) or (
+        mode == "team"
+        and request["count"]
+        > len({p["parts"][0]["model"] for p in valid if len(p["parts"]) == 1})
+    ):
+        valid.extend(
+            {**p, "band": "extended"} for p in state["options"] if p.get("allow_list")
+        )
     if mode == "auto":
         return valid
     singles = [
@@ -193,8 +212,8 @@ def options(state, request):
         for lead in group:
             if (
                 lead["pool"] in hybrid.PRIMARY_POOLS
-                and lead["fit"] >= max(r["fit"] for r in group) - 15
-            ):
+                or (lead["client"] == "vela" and state["task"].get("vela_only"))
+            ) and lead["fit"] >= max(r["fit"] for r in group) - 15:
                 add([lead, *(r for r in group if r != lead)])
     return list(teams.values())
 

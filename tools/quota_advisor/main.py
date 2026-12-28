@@ -22,6 +22,7 @@ import receipts
 import route_log
 import route_view
 import selection
+import vela_routes
 from display import STYLE, dashboard, summary
 from fleet import overview, register
 from opendesign_billing import review, vela
@@ -198,7 +199,14 @@ def parser():
                 choices=(*hybrid.LEVELS, hybrid.PERSISTENT),
                 help="精确强度，不降档",
             )
-            a.add_argument("--require", choices=CLIENTS, help="只考虑该客户端")
+            a.add_argument(
+                "--od-slot",
+                choices=("go02", "go03", "go04", "go05", "ultra"),
+                help="限定 Vela 账号，仅推荐",
+            )
+            a.add_argument(
+                "--require", choices=(*CLIENTS, "vela"), help="只考虑该客户端"
+            )
             a.add_argument("--local-only", action="store_true")
             a.add_argument(
                 "--focus",
@@ -241,7 +249,7 @@ def task_row(task, inv, q, now, args=None, *, screening=False):
             "size": args.size,
             "priority": args.priority,
             "author": args.author,
-            "pin": args.require,
+            "pin": "vela" if getattr(args, "od_slot", None) else args.require,
             "local": args.local_only,
         }
     if auto in ("hold", "local", "media", "decision") and kind != auto:
@@ -272,6 +280,8 @@ def task_row(task, inv, q, now, args=None, *, screening=False):
         getattr(args, "model", None),
         getattr(args, "effort", None),
     )
+    if screening and getattr(args, "od_slot", None):
+        res["vela_slot"] = "omp" if args.od_slot == "ultra" else args.od_slot
     return policy.constrain(res, inv, lock, screening)
 
 
@@ -412,6 +422,7 @@ def trial_allowed(args):
             args.task,
             args.project,
             args.require,
+            args.od_slot,
             args.model,
             args.effort,
         )
@@ -551,6 +562,32 @@ def calculate(args, root, conf):
         )
         if routes:
             guard["expires"] = min(p.expires for p in routes.values())
+    if (
+        not getattr(args, "compare_vela", False)
+        and not getattr(args, "local_only", False)
+        and getattr(args, "type", None) != "local"
+        and getattr(args, "require", None) in (None, "vela")
+    ):
+        try:
+            inv["vela_routes"] = vela_routes.refresh(
+                od,
+                candidates,
+                q,
+                None if args.cached else write,
+                force=args.refresh,
+                early=105
+                if getattr(args, "tick", False)
+                else 80
+                if getattr(args, "decide", False)
+                else 0,
+            )
+        except Exception:  # noqa: BLE001 - exclude failed preflights only
+            inv["vela_routes"] = {}
+        now = int(time.time())
+        for row in accounts:
+            row["vela_models"] = vela_routes.brief(inv["vela_routes"]).get(
+                row["slot"], []
+            )
     try:
         profile = load(root / "routing.json")
         cache = load(root / "route-cache.json", {})
@@ -644,6 +681,7 @@ def calculate(args, root, conf):
                         and load(desk / "tasks" / cli.project / cli.task / "task.json")
                         != task
                     )
+                    or not vela_routes.unchanged(od, inv.get("vela_routes"))
                     or int(time.time()) >= result["until"]
                 ):
                     raise ValueError()
@@ -720,6 +758,7 @@ def calculate(args, root, conf):
                             )
                             != task
                         )
+                        or not vela_routes.unchanged(od, inv.get("vela_routes"))
                         or int(time.time()) >= chosen["until"]
                     ):
                         raise ValueError()
@@ -958,6 +997,12 @@ def main():
         and (args.monthly is not None or args.gift_until)
     ):
         p.error("请配合 --manual-od 使用")
+    if (
+        args.cmd == "recommend"
+        and args.od_slot
+        and (args.history or args.require not in (None, "vela"))
+    ):
+        p.error("--od-slot 只能用于 Vela 推荐")
     if args.cmd == "recommend" and args.history:
         if (
             args.project

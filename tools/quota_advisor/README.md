@@ -46,7 +46,7 @@ Run the offline suites with `python3 -IB -m unittest discover -s tools/quota_adv
 
 ### Multiple OpenDesign workspaces
 
-A private fleet.json selects monitored Go login slots with active_go alongside the original Ultra profile. Removed slots keep their login records but are excluded from queries, quota totals, enrollment and ranking. Without active_go the original roster applies. Each uses the same trusted Vela binary. The two DeepSeek model IDs have different routing pools. Every sample validates its own workspace, model, tier and windows. Stale, mismatched or duplicate records cannot contribute another account's quota. The currently installed route has no independent no-wallet guarantee, so all such routes stay out of both ranking positions.
+A private fleet.json selects monitored Go login slots with active_go alongside the original Ultra profile. Removed slots keep their login records but are excluded from queries, quota totals, enrollment and ranking. Without active_go the original roster applies. Each uses the same trusted Vela binary. The two DeepSeek model IDs have different routing pools. Every sample validates its own workspace, model, tier and windows. Stale, mismatched or duplicate records cannot contribute another account's quota. The installed OMP route has no independent no-wallet guarantee, so OMP stays out of both ranking positions. See the separate Vela recommendation mode below.
 
 Enrollment uses a short-lived local device-login receiver, isolated AMR_HOME per account and the official HTTPS workspace directory. Only enrollment reads the authorized control credential, and only in memory for that directory. A device login alone does not verify the existing model key. The visible console prefix can corroborate a gateway label but cannot authorize wallet use. Never log activation URLs or operator configuration. The periodic collector uses the CLI only. It checks each account separately and never runs a model. Among protected eligible routes, Go with near-term window resets takes priority before Ultra coding credits, then verified membership gifts.
 
@@ -62,7 +62,7 @@ decision-template.json containing instructions and wait strings. Each model has 
 supported efforts, per-axis scores and optional tested effort and Go multiplier.
 Use an empty effort list where the requested level is unverified. Set review_at
 to a conservative Unix timestamp for the next promotional entitlement review.
-The comparator does not infer free usage. OpenDesign still needs the exact
+The comparator does not infer free usage. OpenDesign execution still needs the exact
 binding, positive account-specific protection and fresh plan checks. No
 OpenDesign gifts, API wallet, other execution providers or shadow dispatch.
 
@@ -400,3 +400,25 @@ Model counts include every selected team member or listed alternative.
 Latency measures recommendation work, excluding initial data collection.
 Older records can omit fields or include only the original comparison time.
 History has no path into outcome training or task dispatch.
+
+## OpenDesign recommendations through Vela
+
+Enable advisory selection with an owner-only (0600) file named
+`opendesign/vela-routing.json` containing `{"version":1,"recommend_only":true}`.
+Removing it disables this path at the next read. Refresh checks each active
+workspace and exact model through Vela billing. Only positive Coding Plan
+previews qualify. Cache entries expire within two minutes or at a window
+boundary. Stale or ambiguous evidence removes the affected choice. The four
+Go profiles support DeepSeek V4.1 Flash 1214, Kimi K3.2 Flash and MiniMax M4.
+Ultra also supports GLM-5.4. Each subscription has one shared budget across
+its models. No promotional or unlimited coverage is inferred.
+
+Use `agentos recommend --type batch --require vela --no-score` for one pick.
+Add `--select top -n 4` for alternatives or `--select team -n 4 --strategy independent`
+for distinct pools. Narrow a request with `--od-slot ultra --model glm-5.4`.
+Unpinned hybrid requests keep the strong-model policy. The original OMP
+execution checks and the isolated `--compare-vela` diagnostic are unchanged.
+The dashboard and history separate Vela suggestions from execution grants.
+High is requested only. A funding preview cannot rule out wallet fallback.
+No model runs as a result of account refresh or local selection. Explicit
+online proposal generation and decision scoring can consume credits.

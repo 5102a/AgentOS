@@ -201,6 +201,15 @@ def suggest(
             block.append("工作区读取未开放")
     else:
         block.append("通用估算，未检查具体项目")
+    if screening and inventory.get("vela_routes"):
+        # Vela is a planning channel only. It cannot expand project roles.
+        result["vela_allowed"] = (
+            "omp" in eligible
+            and pin in (None, "vela")
+            and not (kind == "review" and author == "omp")
+            and not inventory.get("error")
+        )
+        result["vela_only"] = pin == "vela"
     cost = {"small": 1, "medium": 4, "large": 10}[size]
     urgent = priority == "urgent"
 

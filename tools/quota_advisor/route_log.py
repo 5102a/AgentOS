@@ -26,6 +26,12 @@ ORIGINS = {
 MODES = {"classic": "原混合推荐", "trial": "专项对照", **selection.MODES}
 STATUS = {"ok": "已推荐", "partial": "部分满足", "wait": "等待", "comparison": "仅对照"}
 PART_FIELDS = [
+    "account",
+    "funding",
+    "wallet_enabled",
+    "effort_evidence",
+    "recommendation_only",
+    "eligible_pools",
     "model",
     "effort",
     "client",
@@ -198,7 +204,10 @@ def transition(row):
         [
             [
                 p.get("band"),
-                [compact(r, ("model", "effort", "scope", "pool")) for r in p["parts"]],
+                [
+                    compact(r, ("model", "effort", "scope", "pool", "client"))
+                    for r in p["parts"]
+                ],
             ]
             for p in row["options"]
             if p["id"] in row["selected"] or p["id"] == row.get("alternate")

@@ -28,7 +28,17 @@ def payload(snapshot, template):
                     {
                         k: v
                         for k, v in r.items()
-                        if k not in ("fit", "local", "experience_delta")
+                        if k
+                        not in (
+                            "fit",
+                            "local",
+                            "experience_delta",
+                            "eligible_pools",
+                            "wallet_enabled",
+                            "account",
+                            "recommendation_only",
+                            "channel",
+                        )
                     }
                     for r in p["parts"]
                 ],

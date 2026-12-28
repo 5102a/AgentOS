@@ -9,7 +9,8 @@ import time
 import decision
 import outcomes
 import policy
-from fleet import GO, SLOTS, select
+import vela_routes
+from fleet import GO, LABEL, SLOTS, select
 from sources import TTL, number, status
 
 POOLS = ("codex", "agy", *SLOTS)
@@ -217,6 +218,7 @@ POLICY_LABEL = {
     "selective": "按任务能力分配强模型",
     "specialist": "按任务维度选择专项备选",
     "reserve": "主力余量紧张，保留关键工作",
+    "extended": "专项扩展候选，需复核任务匹配度",
     "partial": "只够关键判断，实施待定",
     "secondary": "仅展示，未满足专项接手条件",
 }
@@ -281,7 +283,26 @@ def prioritize(state):
                 and b["fit"] >= max(55, best_specialist - 5)
                 and (len(parts) == 1 or a["pool"] in PRIMARY_POOLS)
             )
-            if not matches or (protected and len(parts) == 1):
+            if (
+                b["client"] == "vela"
+                and len(parts) == 1
+                and (
+                    task.get("exact", {}).get("model") == b["model"]
+                    or task.get("vela_only")
+                    and not protected
+                )
+            ):
+                band = "specialist" if matches else "extended"
+            elif (
+                b["client"] == "vela"
+                and len(parts) == 1
+                and not protected
+                and not matches
+            ):
+                # Only explicit multi-model lists may expand the fallback set.
+                plan["allow_list"] = True
+                band = "secondary"
+            elif not matches or (protected and len(parts) == 1):
                 band = "secondary"
             else:
                 band = "specialist"
@@ -310,6 +331,88 @@ def priority_order(options, scores):
     )
 
 
+def add_vela(
+    inv, q, now, task, caps, pools, history, routes, blocked, full, deadline, only
+):
+    """Select a fresh account per model before handing plans to either scorer."""
+    lock = task.get("exact", {})
+    taken = set()
+    for m in reversed(vela_routes.MODELS):
+        model = caps.get(m)
+        if not model or model["client"] != "omp" or lock.get("model", m) != m:
+            continue
+        if any(r["model"] == m for r in routes):
+            continue
+        if lock.get("effort", "high") != "high":
+            blocked[m] = "Vela 仅支持请求 High，不能满足指定强度"
+            continue
+        fit = fit_for(model, task["axes"])
+        if fit is None:
+            blocked[m] = "缺少相关能力证据"
+            continue
+        available = []
+        for slot in model["pools"]:
+            if only and slot != only:
+                continue
+            factor = model.get("go_factor", 1) if slot in GO else 1
+            # Multipliers are a relative cost signal, never a measured spend.
+            cost = full * factor
+            info = vela_routes.choices(
+                inv.get("vela_routes", {}), q, slot, m, now, cost
+            )
+            if not info:
+                continue
+            pool = pool_info(slot, info, now)
+            short = vela_routes.short_estimate(inv["vela_routes"][slot][m], cost)
+            budgeted = budget(pool, "omp", cost, task["priority"], short)
+            if not budgeted:
+                continue
+            margin = budgeted["pace_margin"]
+            key = (
+                slot in taken,
+                margin < 0,
+                slot not in GO,
+                info.get("short_reset") or info["reset"],
+                -margin,
+                slot,
+            )
+            available.append((key, slot, info, pool, budgeted, cost))
+        if not available:
+            blocked[m] = "无通过 Vela 套餐预检且余量充足的账号"
+            continue
+        _, slot, info, pool, b, cost = min(available)
+        taken.add(slot)
+        evidence = history.get(f"{m}/high/{slot}")
+        delta = outcomes.adjustment(evidence, history)
+        deadline = min(deadline, info["until"])
+        pools[slot] = pool
+        blocked.pop(m, None)
+        probe = inv["vela_routes"][slot][m]
+        routes.append(
+            {
+                "model": m,
+                "client": "vela",
+                "scope": "full",
+                "pool": slot,
+                "account": LABEL[slot],
+                "channel": "Vela",
+                "eligible_pools": [x[1] for x in sorted(available)],
+                "effort": "high",
+                "effort_evidence": "requested_only",
+                "funding": "coding_plan",
+                "wallet_enabled": probe.get("wallet_enabled"),
+                "recommendation_only": True,
+                "fit": round(fit, 1),
+                "experience_delta": delta,
+                "week_estimate_pp": round(cost, 3),
+                "short_estimate_pp": vela_routes.short_estimate(probe, cost),
+                "local": round(local_points(fit, b["pace_margin"], delta), 2),
+                **b,
+            }
+        )
+    return deadline
+
+
 def build(screen, inv, q, now, profile, text="", focus=None):
     if screen["kind"] not in DEFAULTS or any(
         b != "通用估算，未检查具体项目" for b in screen["blockers"]
@@ -325,6 +428,8 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     task = task_features(screen, text, focus)
     if lock:
         task["exact"] = lock
+    if screen.get("vela_only"):
+        task["vela_only"] = True
     pools = {k: pool_info(k, q.get(k), now) for k in POOLS}
     caps = profile["models"]
     rows = profile.get("outcomes", [])
@@ -526,10 +631,29 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                 blocked[m + "@" + k] = "窗口无效或余量不足"
             if client == "omp" and (whole or part):
                 deadline = min(deadline, inv["od_routes"][k].expires)
+    if screen.get("vela_allowed"):
+        deadline = add_vela(
+            inv,
+            q,
+            now,
+            task,
+            caps,
+            pools,
+            history,
+            routes,
+            blocked,
+            full,
+            deadline,
+            screen.get("vela_slot"),
+        )
     options = []
 
     def add(parts, score):
         def label(r):
+            if r["client"] == "vela":
+                return (
+                    f"{r['model']} (Vela {r['account']}, high requested, {r['scope']})"
+                )
             return f"{r['model']} ({r['pool']}, {r['effort']}, {r['scope']})"
 
         options.append(
@@ -587,6 +711,14 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         < profile["review_at"]
         else "excluded",
     }
+    for part in routes:
+        if part["client"] == "vela":
+            state["capabilities"][part["model"]].update(
+                channel="Vela recommendation only",
+                efforts=["high"],
+                effort_evidence="requested only",
+                pools=part["eligible_pools"],
+            )
     if now < profile["review_at"]:
         deadline = min(deadline, profile["review_at"])
     state["benchmark_axes"] = {
@@ -600,7 +732,9 @@ def build(screen, inv, q, now, profile, text="", focus=None):
 def fingerprint(state, q):
     # The binding, eligibility and all windows are rechecked on every cache hit.
     key = [
-        "strong-first-v1",
+        "vela-planning-v1"
+        if any(r["client"] == "vela" for p in state["options"] for r in p["parts"])
+        else "strong-first-v1",
         [
             (p["band"], [part["capacity"] for part in p["parts"]])
             for p in state["options"]
@@ -761,7 +895,7 @@ def compare(
         POLICY_LABEL[first["band"]]
         + " · "
         + " · ".join(
-            f"{r['pool']} 预计周余 {r['projected']['week']:.1f}%"
+            f"{r.get('account', r['pool'])} 预计周余 {r['projected']['week']:.1f}%"
             + (
                 f" / 短窗余 {r['projected']['short']:.1f}%"
                 if "short" in r["projected"]

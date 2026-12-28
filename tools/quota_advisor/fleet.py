@@ -309,13 +309,14 @@ def table(data):
             window(r, "week"),
             r.get("api_wallet_preview", "未知"),
         ]
+        vela_models = "、".join(r.get("vela_models", [])) or "暂无"
         items.append(
             "<tr>"
             + "".join("<td>" + escape(v) + "</td>" for v in fields)
-            + f'<td><span data-end="{end}">{escape(reason)}</span></td></tr>'
+            + f'<td><span data-end="{end}">{escape(reason)}</span></td><td><span data-end="{end}">{escape(vela_models)}</span></td></tr>'
         )
     return f"""<div style="overflow-x:auto;margin:12px 0 5px">
-<b>OpenDesign · {sum(r["slot"] in GO for r in rows)} Go + 1 Ultra</b>　<small style="display:inline">额度有效 {live}/{len(rows)} · 通过路由核验 {sum(r["protected"] for r in rows)}/{len(rows)} · 剩余比例与本机重置时间</small>
+<b>OpenDesign · {sum(r["slot"] in GO for r in rows)} Go + 1 Ultra</b>　<small style="display:inline">额度有效 {live}/{len(rows)} · OMP 通过路由核验 {sum(r["protected"] for r in rows)}/{len(rows)} · 剩余比例与本机重置时间</small>
 <table style="border-collapse:collapse;width:100%;font-size:12px;text-align:left;white-space:nowrap;line-height:2">
-<thead style="color:#536c6d;background:#f6f8fa"><tr><th>监控编号</th><th>网关密钥</th><th>网关路由</th><th>密钥核对</th><th>5 小时</th><th>7 天</th><th>API 钱包预查</th><th>推荐状态</th></tr></thead>
+<thead style="color:#536c6d;background:#f6f8fa"><tr><th>监控编号</th><th>网关密钥</th><th>网关路由</th><th>密钥核对</th><th>5 小时</th><th>7 天</th><th>API 钱包预查</th><th>OMP 状态</th><th>Vela 套餐推荐（请求 High，钱包回退未排除）</th></tr></thead>
 <tbody>{"".join(items)}</tbody></table></div>"""

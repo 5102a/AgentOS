@@ -3,11 +3,12 @@
 from datetime import datetime
 from html import escape
 
-from fleet import table, window
+from fleet import LABEL, table, window
 from outcomes import describe as outcomes_text
 from plan_only import notice
 from policy import KINDS, LABELS
 from selection import MODES, STRATEGIES
+from vela_routes import WARNING
 
 
 def clock(t):
@@ -85,7 +86,7 @@ def summary(data):
                 r["pool"]: r["projected"] for r in p["parts"]
             }.items():
                 lines.append(
-                    f"   {pool} 预计周余 {windows['week']:.1f}%"
+                    f"   {LABEL.get(pool, pool)} 预计周余 {windows['week']:.1f}%"
                     + (
                         f" · 5h 余 {windows['short']:.1f}%"
                         if "short" in windows
@@ -99,6 +100,8 @@ def summary(data):
         lines.append(f"候选生成 · {x['generator']}　决策评分 · {x['judge']}")
         if x.get("generation_note"):
             lines.append(x["generation_note"])
+        if any(r["client"] == "vela" for p in x["selected"] for r in p["parts"]):
+            lines.append(WARNING)
         if x.get("wait") is not None:
             lines.append(f"等待偏好 {x['wait']:.1f}% · 偏好不代表成功率")
         return "\n".join(lines)
@@ -116,6 +119,9 @@ def summary(data):
                     "5h " + window(row, "short"),
                     "7 天 " + window(row, "week"),
                     row["reason"] or "可参与排序",
+                    "Vela 可推荐 " + "、".join(row["vela_models"])
+                    if row.get("vela_models")
+                    else "",
                 ]
             )
         )
@@ -318,7 +324,9 @@ def option_text(plan):
             x
             for x in [
                 r["model"],
-                r["effort"],
+                ("Vela " + r["account"] + " · 请求 High · 钱包回退未排除")
+                if r["client"] == "vela"
+                else r["effort"],
                 r.get("role", scope),
                 r["pool"] if r["client"] == "omp" else "",
             ]

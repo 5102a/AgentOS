@@ -69,7 +69,9 @@ def label(p):
                 None,
                 (
                     r["model"],
-                    r.get("effort"),
+                    "Vela " + r["account"] + " 请求 High"
+                    if r.get("client") == "vela"
+                    else r.get("effort"),
                     r.get("role")
                     or {"key": "关键判断", "implementation": "实现与验证"}.get(
                         r.get("scope")
@@ -110,6 +112,8 @@ def candidate(p, row):
         if p.get(k) is not None:
             lines.append(f"{title} {p[k]}{suffix}")
     for member in p["parts"]:
+        if member.get("client") == "vela":
+            lines.append("仅推荐 · 钱包回退未排除")
         if member.get("fit") is not None:
             lines.append(f"{member['model']} 匹配 {member['fit']}")
         for field, caption in (
