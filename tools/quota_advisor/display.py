@@ -123,6 +123,8 @@ def summary(data):
             if h.get("wait") is not None:
                 lines.extend("  " + option_text(p) for p in h["plans"])
                 lines.append(f"  等待 · 偏好 {h['wait']:.1f}%　相对偏好不代表成功率")
+    if data.get("codex_meter"):
+        lines.append(meter_text(data))
     if data.get("outcomes"):
         lines.append(outcomes_text(data["outcomes"]))
     return "\n".join(lines)
@@ -248,7 +250,7 @@ def dashboard(data, plans, examples):
 <p>{escape(history_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2><small>原推荐与混合方案并行展示。偏好仅在同一次决策内比较，非成功率。自动刷新不发起模型评分。</small>{"".join(map(line, examples))}
-{attention_table(data)}{outcome_table(data)}
+{meter_table(data)}{attention_table(data)}{outcome_table(data)}
 <footer><b>如何复查</b><p>任务实绩 <code>agentos feedback 项目 任务</code> · 按实际执行模型填写验收结果，未知用量不归因。</p><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗为预算估计，达到同类实耗样本门槛后校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
@@ -308,6 +310,9 @@ def comparison(row, compact=False):
             text += "　Persistent 未入选 · " + blocked
         if h.get("reason"):
             text += "　" + h["reason"]
+    comparison_rows = row.get("budget_comparison", [])
+    if comparison_rows:
+        text += "　" + budget_text(comparison_rows, compact)
     return text
 
 
@@ -394,4 +399,76 @@ def attention_table(data, limit=12):
         + "<small>查看详情　agentos feedback 项目名 任务名 --round 轮次　·　未知用量可略过</small></details>"
         if rows
         else ""
+    )
+
+
+def budget_text(entries, compact=False):
+    def show(x):
+        n = x["shadow_pp"]
+        val = (
+            f"{n:g}"
+            if n is not None
+            else (f"积累中 {x['samples']}/3" if x["samples"] < 3 else "待校准")
+        )
+        return f"{x['effort']} {x['baseline_pp']:g} / {val}"
+
+    return "原预算 / 对照估算（周百分点） " + " · ".join(show(x) for x in entries)
+
+
+def meter_text(data):
+    m = data.get("codex_meter")
+    if not m:
+        return ""
+    if m.get("error"):
+        return "Codex 计量对照暂不可用，原推荐继续"
+    n = m["completed"]
+    phase = "待复核" if n >= 2 else ("观察中" if m["window"].get("full") else "预热")
+    count = sum(v["events"] for v in m["levels"].values())
+    shared = sum(v["events"] for v in m["shared"].values())
+    return f"Codex 预算对照 · {phase} {n}/2 周期 · 含历史 {count:,} 条计量，未分摊 {shared:,} 条 · 已核实对照 {m['confirmed']['n']} 项 · 不改变推荐"
+
+
+def meter_table(data):
+    m = data.get("codex_meter")
+    if not m:
+        return ""
+    heading = f"<h2>Codex 分档计量</h2><small>{escape(meter_text(data))}</small>"
+    if m.get("error"):
+        return heading
+    sections = []
+    current = (
+        m["meter_by_cycle"].get(str(m["window"].get("reset")), {}).get("levels", {})
+    )
+    for e in ("medium", "high", "xhigh", "max", "persistent", "unknown"):
+        v = m["levels"].get(e)
+        if not v and e != "unknown":
+            sections.append(
+                f"<section><div>{e}</div><small>等待实测样本</small></section>"
+            )
+        if v:
+            this_week = current.get(e, {}).get("total")
+            count = (
+                f"本周已记录 {this_week:,} tokens"
+                if this_week is not None
+                else "本周无可归窗记录"
+            )
+            sections.append(f"""<section><div>{e}<small>{count}</small><small>累计 {v["events"]:,} 条 · 共享 {m["shared"].get(e, {}).get("events", 0):,} 条</small></div>
+            <div>非缓存输入 {v["new"]:,}<small>缓存输入 {v["cached"]:,}</small></div>
+            <div>输出 {v["output"]:,}<small>含推理 {v["reasoning"]:,} · 速度未知 {v["unknown_speed"]:,} 条</small></div></section>""")
+
+    def error_text(label, s):
+        return f"{label} {s['n']} 项" + (
+            f" · 平均绝对误差（原 / 新） {s['baseline_mae']:g} / {s['shadow_mae']:g} 个百分点 · 低估 {s['baseline_under']} / {s['shadow_under']} 次"
+            if s["n"]
+            else ""
+        )
+
+    basis = (
+        "已核实用量" if m["factor_basis"] == "verified" else "历史账户变化，仅作近似"
+    )
+    return (
+        heading
+        + "".join(sections)
+        + f"""<small>分项含历史记录 · 下一次周重置 {clock(m["window"].get("reset"))} · 校准依据 {basis}（{m["calibration_n"]} 项） · 已记录事前预算 {m["frozen"]} 项</small>
+    <small>{error_text("独立核实", m["confirmed"])}　{error_text("窗口观察", m["observational"])} · 估计不等于账单，期满不会自动切换。</small>"""
     )

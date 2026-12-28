@@ -125,6 +125,17 @@ class Shadow(unittest.TestCase):
         self.assertIn("原推荐", (self.desk / "额度与推荐.html").read_text())
         self.send.assert_not_called()
 
+    def test_shadow_failure_cannot_change_plans(self):
+        with patch.object(time, "time", return_value=self.now):
+            before = self.rec("--cached", "--no-score")
+            with patch.object(main.cost_meter, "refresh", side_effect=ValueError()):
+                after = self.rec("--cached", "--no-score")
+        self.assertEqual(before["hybrid"], after["hybrid"])
+        self.assertEqual(before["recommendation"], after["recommendation"])
+        self.assertTrue(after["codex_meter"]["error"])
+        self.assertNotIn("codex_meter", json.dumps(before["hybrid"]))
+        self.send.assert_not_called()
+
     def test_blockers_and_review(self):
         for extra in [
             ["--require", "omp"],

@@ -72,7 +72,7 @@ def private(path, limit=1048576):
         return f.read(limit + 1)
 
 
-def probe(argv, cwd, rpc=False, seconds=22, *, amr_home=None):
+def probe(argv, cwd, rpc=False, seconds=22, *, amr_home=None, usage_thread=None):
     # Children receive no task text, project cwd, inherited API keys or caller stdio.
     env = {
         k: os.environ[k]
@@ -103,7 +103,14 @@ def probe(argv, cwd, rpc=False, seconds=22, *, amr_home=None):
             if rpc:
                 send(
                     "initialize",
-                    {"clientInfo": {"name": "quota_advisor", "version": "1.0"}},
+                    {
+                        "clientInfo": {"name": "quota_advisor", "version": "1.0"},
+                        **(
+                            {"capabilities": {"experimentalApi": True}}
+                            if usage_thread
+                            else {}
+                        ),
+                    },
                     id=1,
                 )
             else:
@@ -135,8 +142,12 @@ def probe(argv, cwd, rpc=False, seconds=22, *, amr_home=None):
                             return result
                         send("initialized", {})
                         send(
-                            "account/rateLimits/read",
-                            {"excludeResetCreditDetails": True},
+                            "account/usage/read"
+                            if usage_thread
+                            else "account/rateLimits/read",
+                            {"threadId": usage_thread}
+                            if usage_thread
+                            else {"excludeResetCreditDetails": True},
                             id=2,
                         )
                         expected = 2

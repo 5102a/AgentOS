@@ -194,3 +194,34 @@ and weekly pace no more than 12 points behind. A short window is checked
 when supplied. All margins are local policy choices, not provider prices.
 Keep other reasoning profiles, client settings and automatic execution
 unchanged. Revert the private effort-list addition to remove this candidate.
+
+## Local Codex budget comparison
+
+The operator extension uses cost_meter.py with the existing Python summary,
+static report and compact quota panel. Reuse the comparison text, sections
+and native disclosure element. No scripts, network assets or new controls.
+Keep the home summary short. The detailed report and feedback command expose
+observations, combined evidence, forecasts and missing measurements separately.
+Check synthetic concurrency, window changes, idempotence, and identical plans
+with the comparison enabled or disabled. The observer only runs under the
+existing private refresh lock. It must never update route inputs or scores.
+
+The refresh event and periodic tick read task-bound usage counters, including
+direct child sessions. During overlap, check tool invocations locally for
+explicit task names or worktree references without retaining tool contents. The private cost-shadow.json checkpoint contains
+pseudonymous links and usage aggregates. Treat it as local operator data.
+A reset identifier on a usage event selects its week. Keep missing identifiers
+out of weekly totals. Replayed records must be aggregated once, never counted
+again from a hook. Mark ambiguous or partial data ineligible for calibration.
+
+A local relative weight uses 200, 10 and 1000 per million uncached input,
+cached input and output tokens, with a provisional factor of two for requested
+priority service. This is a version-specific sensitivity assumption, never
+a debit. Revisit the weights if service terms change. Use verified weekly
+points first and label account movement separately when data is sparse.
+
+After warm-up, count two weekly windows with observed resets and no sampling
+gap above one hour. Freeze predictions only near the start of new tasks.
+Expose both absolute error and underestimation counts separately for verified
+and observational samples. Missing outcomes and stale data cannot authorize a
+promotion. Review the results manually, even after two complete windows.

@@ -231,6 +231,13 @@ def normalize(client, data, catalog):
         if client != "codex"
         else data.get("status") == "completed",
     }
+    if client == "codex":
+        from cost_meter import tier, vector
+
+        item["breakdown"] = vector(data.get("token_usage"))
+        item["tier"] = tier(data.get("service_tier"))
+        if data.get("turn_id"):
+            item["turn"] = digest(str(data["turn_id"]))
     if session:
         item["thread"] = digest(session)
     attempt = data.get("request_id") or data.get("messageId")

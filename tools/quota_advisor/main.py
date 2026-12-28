@@ -13,6 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cost_meter
 import hybrid
 import outcomes
 import receipts
@@ -353,7 +354,13 @@ def feedback(args, root, desk, q, now):
         if changes:
             outcomes.update(r, args, load(root / "routing.json"))
             write(db, rows[-500:])
-        return outcomes.report(r)
+        result = outcomes.report(r)
+        try:
+            _, detail, _ = cost_meter.compare(cost_meter.read(root), rows)
+            result["codex_cost"] = detail.get(cost_meter.key(r))
+        except Exception:  # noqa: BLE001 - evidence collection must not block feedback
+            result["cost_error"] = True
+        return result
     except (ValueError, KeyError, TypeError, OSError) as exc:
         safe = str(exc)
         if not re.fullmatch("[一-龥，]+", safe):
@@ -481,6 +488,17 @@ def calculate(args, root, conf):
             results = {"error": True}
             profile["outcomes"] = []
 
+    learning = None
+    meter = {}
+    if profile and not results.get("error"):
+        try:
+            update = args.cmd == "quota" and not args.cached
+            learning, _, meter = cost_meter.refresh(
+                root, desk, rows, q, now, write if update else None, conf.get("codex")
+            )
+        except Exception:  # noqa: BLE001 - isolate the shadow observer
+            meter = {"error": True}
+
     def parallel(task, cli=None, kind=None):
         row = (
             task_row(task, inv, q, now, cli) if not kind else suggest(kind, inv, q, now)
@@ -537,6 +555,10 @@ def calculate(args, root, conf):
                 "plans": [],
                 "reason": "输入或评分校验失败",
             }
+        try:
+            row["budget_comparison"] = cost_meter.preview(learning, row["hybrid"])
+        except Exception:  # noqa: BLE001 - never replace a valid recommendation
+            row["budget_comparison"] = []
         return row
 
     if args.cmd == "recommend":
@@ -607,6 +629,7 @@ def calculate(args, root, conf):
             except (OSError, ValueError, TypeError, AttributeError):
                 result["comparison_log_error"] = True
         result["outcomes"] = results
+        result["codex_meter"] = meter
         result["at"] = now
         result["opendesign_policy"] = guard
         result["opendesign_accounts"] = accounts
@@ -636,6 +659,7 @@ def calculate(args, root, conf):
         "mode": "observe",
         "at": now,
         "quota": q,
+        "codex_meter": meter,
         "outcomes": results,
         "attention": outcomes.attention(rows, desk)
         if profile and not results.get("error")
@@ -671,6 +695,7 @@ def calculate(args, root, conf):
                 "mode": "observe",
                 "plans": plans,
                 "examples": examples,
+                "codex_meter": meter,
                 "history": data.get("history", {}),
                 "outcomes": results,
                 "opendesign_policy": guard,

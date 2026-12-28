@@ -499,6 +499,30 @@ def text(r):
         lines.append(
             f"已观测 {r['tokens_observed']:,} tokens · 有计量 {r['metered_attempts']}/{r['attempts']} · 与订阅窗口分开"
         )
+    if r.get("codex_cost"):
+        info = r["codex_cost"]
+        for effort, v in info["levels"].items():
+            lines.append(
+                f"分项 {effort} · 新输入 {v['new']:,} · 缓存 {v['cached']:,} · 输出 {v['output']:,}（含推理 {v['reasoning']:,}）"
+            )
+        if info["partial"]:
+            lines.append("归属不完整，不能以此校准任务实耗")
+        if info["estimate_pp"] is not None:
+            lines.append(f"按计量推算 {info['estimate_pp']:.3f} 个百分点，仅对照")
+        elif info.get("unverified_running_pp") is not None:
+            lines.append(
+                f"当前分项折算约 {info['unverified_running_pp']:.3f} 个周百分点，未核实，不写回实耗"
+            )
+        if info.get("thread_credit_micros"):
+            lines.append(
+                f"线程估算积分 {sum(info['thread_credit_micros'].values()) / 1e6:g}，不等于周额度"
+            )
+        if info.get("baseline"):
+            pred = info["baseline"]
+            val = pred["shadow_pp"]
+            lines.append(
+                f"原预算 {pred['baseline_pp']:g} · 对照预算 {val if val is not None else '积累中'} 个百分点"
+            )
     if r.get("confirm"):
         lines.append("待确认 · " + "、".join(r["confirm"]))
     if r["observed_pp"] and r.get("usage_source") != "confirmed":

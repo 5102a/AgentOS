@@ -5,7 +5,15 @@ import hashlib
 from datetime import datetime
 from html import escape
 
-from display import attention_table, card, comparison, history_text, name, valid_until
+from display import (
+    attention_table,
+    card,
+    comparison,
+    history_text,
+    meter_text,
+    name,
+    valid_until,
+)
 from fleet import LABEL, table
 from outcomes import describe as outcomes_text
 from plan_only import notice
@@ -102,6 +110,7 @@ def panel(data, plans, examples):
 {rows}<div class="types">{types}</div>
 <small style="margin-top:8px">{escape(history_text(data))}</small>
 <small>{escape(outcomes_text(data.get("outcomes")))}</small>{attention_table(data, 3)}
+<small>{escape(meter_text(data))}</small>
 <small style="margin-top:8px">混合路由对照 · 本地分与模型偏好分开显示，偏好不代表成功率 · 自动刷新不调用评分模型 · {note}</small>"""
     limit = valid_until(data)
     revision = digest(f"{limit}:{content}:{STYLE}:{SCRIPT}")
