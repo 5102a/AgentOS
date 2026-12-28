@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hybrid
 import outcomes
+import receipts
 from display import dashboard, summary
 from fleet import overview, register
 from opendesign_billing import review, vela
@@ -255,12 +256,14 @@ def active(desk):
     return tasks
 
 
-def track(desk, rows, q, now):
+def track(desk, rows, q, now, root=None, profile=None):
+    items = []
     known = {
         r["task"]
         for r in rows
         if r["end"] is None or not r.get("meter_closed") and now - r["end"] < 2 * TTL
     }
+    sources = load(root / "review-sources.json", {}) if root else {}
     for path in (desk / "tasks").glob("*/*/task.json"):
         try:
             task = load(path)
@@ -269,12 +272,27 @@ def track(desk, rows, q, now):
                 or task["id"] != path.parent.name
             ):
                 continue
-            if task["state"] != "active" and outcomes.key(task) not in known:
+            uid = outcomes.key(task)
+            if task["state"] == "review" and uid in sources:
+                known.add(uid)
+            if (
+                task["state"] != "active"
+                and uid not in known
+                and (
+                    not root
+                    or not (root / "receipts" / (uid + ".jsonl")).is_file()
+                    or now - stamp(task["updated"]) > 2 * TTL
+                )
+            ):
                 continue
-            outcomes.observe(rows, task, path.parent, q, now)
+            row = outcomes.observe(rows, task, path.parent, q, now)
+            items.append((row, task))
         except (ValueError, OSError, KeyError, TypeError, AttributeError):
             continue
     outcomes.overlaps(rows)
+    if root:
+        index = receipts.enrich(root, items, profile, now)
+        write(root / "receipt-index.json", index)
 
 
 def feedback(args, root, desk, q, now):
@@ -440,7 +458,7 @@ def calculate(args, root, conf):
             db = root / "outcomes.json"
             rows = load(db, [])
             if args.cmd == "quota" and not args.cached:
-                track(desk, rows, q, now)
+                track(desk, rows, q, now, root, profile)
                 rows = rows[-500:]
                 write(db, rows)
             results = outcomes.summary(rows)
@@ -604,6 +622,9 @@ def calculate(args, root, conf):
         "at": now,
         "quota": q,
         "outcomes": results,
+        "attention": outcomes.attention(rows, desk)
+        if profile and not results.get("error")
+        else [],
         "opendesign_policy": guard,
         "opendesign_accounts": accounts,
         "paused": (root / "paused").exists(),

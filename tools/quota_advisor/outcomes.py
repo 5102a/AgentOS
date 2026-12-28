@@ -4,6 +4,7 @@ import hashlib
 import json
 import statistics
 
+import receipts
 from fleet import SLOTS
 from policy import classify
 from sources import TTL, number, private, stamp, status
@@ -71,15 +72,21 @@ def interval(path, task, now):
     closed = None
     last = 0
     actors = set()
+    periods = []
     for at, state, client, text in events:
         if prior == "active":
             elapsed += at - last
+            if state != "active":
+                periods[-1][1] = at
         if state == "active":
             if start is None or prior in ("review", "done"):
                 start = at
                 elapsed = 0
                 actors = set()
                 kind = classify(text)
+                periods = []
+            if prior != "active":
+                periods.append([at, None])
             actors.add(client)
         prior = state
         last = at
@@ -96,6 +103,7 @@ def interval(path, task, now):
         "end": closed,
         "state": prior,
         "active_seconds": elapsed,
+        "periods": periods,
         "kind": kind,
         "actor": next(iter(actors))
         if len(actors) == 1 and next(iter(actors)) in ("codex", "agy", "omp")
@@ -177,6 +185,23 @@ def observe(rows, task, path, q, now):
         raise ValueError()
     if not r or r["start"] != t["start"]:
         if r and r["result"] == "rework":
+            if r.get("model"):
+                r["prior_worker"] = [r["model"], r["effort"]]
+            for name in (
+                "manual_result",
+                "manual_model",
+                "acceptance_source",
+                "model",
+                "model_source",
+                "effort",
+                "pool",
+                "candidate_model",
+                "tokens_observed",
+                "attempts",
+                "metered_attempts",
+                "meter_source",
+            ):
+                r.pop(name, None)
             r["previous_seconds"] = r["active_seconds"]
             r["multiple"] = True
             r["result"] = "pending"
@@ -201,6 +226,8 @@ def observe(rows, task, path, q, now):
                 r.pop(k, None)
     r.update(t)
     r["active_seconds"] += r.get("previous_seconds", 0)
+    if len(r.get("periods", [])) > 1:
+        r["gap"] = True
     if not r.get("multiple"):
         measure(r, q, now)
     return r
@@ -234,6 +261,13 @@ def overlaps(rows):
 
 
 def update(r, args, profile):
+    if (
+        args.effort
+        and not args.model
+        and r.get("candidate_model")
+        and not r.get("model")
+    ):
+        args.model = r["candidate_model"]
     if args.model and r.get("model") and args.model != r["model"]:
         for field in ("pool", "effort", "week_pp", "short_pp", "usage_source"):
             r.pop(field, None)
@@ -264,7 +298,11 @@ def update(r, args, profile):
     if args.result == "rework" and not r.get("reworks"):
         raise ValueError("返工次数需为正数")
     if args.result:
-        r["result"] = args.result
+        r.update(result=args.result, manual_result=True, acceptance_source="operator")
+    if args.reworks is not None:
+        r["manual_reworks"] = True
+    if args.model or args.effort or args.pool:
+        r.update(manual_model=True, model_source="operator")
     if args.confirm_usage:
         if (
             r.get("pool") != r.get("meter_pool")
@@ -328,7 +366,7 @@ def stats(rows, kind, size, tags):
             ),
             "attempts_known": len(attempts),
         }
-        for field in ("seconds", "reworks", "week_pp", "short_pp"):
+        for field in ("seconds", "reworks", "week_pp", "short_pp", "tokens_observed"):
             if field == "seconds":
                 values = [
                     r.get("seconds", r["active_seconds"])
@@ -341,6 +379,13 @@ def stats(rows, kind, size, tags):
                     r[field]
                     for r in (recent if field == "reworks" else good)
                     if field in r
+                    and (
+                        field != "tokens_observed"
+                        or (
+                            not r.get("multiple")
+                            and r.get("metered_attempts") == r.get("attempts")
+                        )
+                    )
                 ]
             info[field + "_n"] = len(values)
             if values:
@@ -377,6 +422,10 @@ def summary(rows):
     checked = [r for r in usable if "reworks" in r]
     return {
         "tracked": len(rows),
+        "automatic": sum(
+            r.get("model_source") in ("client_hook", "turn_usage") for r in rows
+        ),
+        "needs_confirmation": sum(bool(receipts.missing(r)) for r in rows),
         "groups": breakdown(usable),
         "observed": sum(bool(observed(r)) for r in rows),
         "last_closed_seconds": max(
@@ -402,7 +451,7 @@ def describe(s):
     if "error" in s:
         return "任务反馈不可用，暂停经验校准"
     return (
-        f"真实反馈 · 通过 {s['accepted']} · 未通过 {s['failed']} · 待验收 {s['pending']} · 返工 {s['rework']} 次"
+        f"真实反馈 · 自动识别 {s.get('automatic', 0)} · 通过 {s['accepted']} · 未通过 {s['failed']} · 待验收 {s['pending']} · 返工 {s['rework']} 次"
         + (f" · 首次通过 {s['first_pass']}/{s['known']}" if s["known"] else "")
         + (
             f" · 最近一轮在办 {s['last_closed_seconds']} 秒"
@@ -414,7 +463,10 @@ def describe(s):
 
 
 def report(r):
-    out = {k: v for k, v in r.items() if k not in ("task", "latest", "opening")}
+    out = {
+        k: v for k, v in r.items() if k not in ("task", "latest", "opening", "periods")
+    }
+    out["confirm"] = receipts.missing(r)
     out["observed_pp"] = observed(r)
     out["learnable"] = eligible(r)
     return out
@@ -427,6 +479,14 @@ def text(r):
         f"实际 {r.get('model', '待确认')} · {r.get('effort', '强度待确认')} · 在办 {r['active_seconds']} 秒 · 核实用时 {r.get('seconds', '未知')} 秒",
         f"实耗（百分点） 周 {r.get('week_pp', '未知')} · 短窗 {r.get('short_pp', '未知')}",
     ]
+    if r.get("candidate_model") and not r.get("model"):
+        lines.append("已观测模型　" + r["candidate_model"])
+    if r.get("tokens_observed") is not None:
+        lines.append(
+            f"已观测 {r['tokens_observed']:,} tokens · 有计量 {r['metered_attempts']}/{r['attempts']} · 与订阅窗口分开"
+        )
+    if r.get("confirm"):
+        lines.append("待确认 · " + "、".join(r["confirm"]))
     if r["observed_pp"] and r.get("usage_source") != "confirmed":
         lines.append("观察到的窗口变化（未自动归因） " + str(r["observed_pp"]))
     lines.append(
@@ -444,7 +504,7 @@ def aggregate(history):
         if stats["n"] < 3:
             continue
         public = dict(stats)
-        for field in ("seconds", "reworks", "week_pp", "short_pp"):
+        for field in ("seconds", "reworks", "week_pp", "short_pp", "tokens_observed"):
             if stats[field + "_n"] < 3:
                 public.pop(field, None)
         if stats["attempts_known"] < 3:
@@ -477,3 +537,28 @@ def breakdown(rows):
             }
         )
     return result
+
+
+def attention(rows, desk):
+    pending = [(r, receipts.missing(r)) for r in rows if r.get("end")]
+    if not pending:
+        return []
+    labels = {
+        key({"project": p.parents[1].name, "id": p.parent.name}): p.parents[1].name
+        + " / "
+        + p.parent.name
+        for p in (desk / "tasks").glob("*/*/task.json")
+    }
+    return [
+        {
+            "task": labels[r["task"]],
+            "round": r["round"],
+            "fields": needs,
+            "model": r.get("model") or r.get("candidate_model"),
+            "effort": r.get("effort") or r.get("candidate_effort"),
+            "seconds": r.get("seconds", r["active_seconds"]),
+            "tokens": r.get("tokens_observed"),
+        }
+        for r, needs in reversed(pending)
+        if needs and r["task"] in labels
+    ][:12]

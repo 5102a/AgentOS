@@ -135,3 +135,38 @@ the decision request is aggregate only, and a changed aggregate invalidates
 cached preferences. Partial plans have no assumed subtask measurements.
 The original ranking, eligibility, wallet protection and execution remain
 independent of feedback.
+
+## Passive receipts
+
+Install receipts.py with the other private modules. bridge.add_observation
+upgrades the previously integrated workbench. Its only build-side operation is
+to observe a preconfigured exact acceptance suite on a clean, unchanged Git
+revision. It never starts the suite. A failed observer leaves the original
+invocation and exit status intact. Run the receipt collector with an isolated
+Python interpreter. The single argument is codex, agy or omp. Command hooks
+receive JSON on stdin and return no actions. Use the native PostModelRequest
+and PostInvocation events respectively, and install observation.ts for OMP.
+Do not approve a client's hook trust prompt on behalf of an operator.
+
+Only an unambiguous indexed active task can receive a client event. The index
+expires after 240 seconds. A local Codex thread explicitly associated by an
+active task update can also supply turn configuration and incremental usage
+from the most recent 16 MiB of its local session file. This is client evidence,
+not independent proof of the provider's backend. Do not record input/output
+text, environment snapshots, raw request IDs, credentials or repository paths.
+Treat measured tokens as observations. Never equate them to window percentages.
+Each private task receipt file stops appending at 4 MiB. Pause stops collection
+on refresh and hooks. Keep the ordinary quota cache lock for the derived ledger.
+
+The administrator may supply two optional owner-only JSON files outside the
+repository. acceptance.json maps project then task to the full argv array of
+an independently approved complete acceptance suite. review-sources.json maps
+a task digest to a repo slug, pr number and list of reviewers. Without a
+mapping the collector never looks up reviews. Mapped reviews use read-only
+GitHub CLI queries for the PR's current commit in review state. Stale reviews
+and unrecognized authorities are not approvals. A hundred or more reviews,
+a dirty tree, absent evidence or ambiguous attribution require local review.
+Manual feedback takes precedence. Only explicit operator verdicts or configured
+evidence are accepted. Environment markers help suppress client self-reports
+but are not an authentication boundary. Resubmission after a return counts as
+the same task outcome. Repeated observations do not create additional samples.

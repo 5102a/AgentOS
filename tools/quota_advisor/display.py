@@ -248,7 +248,7 @@ def dashboard(data, plans, examples):
 <p>{escape(history_text(data))}</p><p>{escape(outcomes_text(data.get("outcomes")))}</p>
 <h2>进行中的任务 · {len(plans)}</h2>{"".join(map(line, plans)) or "没有进行中的任务。"}
 <h2>通用任务参考</h2><small>原推荐与混合方案并行展示。偏好仅在同一次决策内比较，非成功率。自动刷新不发起模型评分。</small>{"".join(map(line, examples))}
-{outcome_table(data)}
+{attention_table(data)}{outcome_table(data)}
 <footer><b>如何复查</b><p>任务实绩 <code>agentos feedback 项目 任务</code> · 按实际执行模型填写验收结果，未知用量不归因。</p><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
 <small>周消耗是演示估计，尚未以真实结果校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
@@ -360,10 +360,29 @@ def outcome_table(data):
 
         parts.append(f"""<section><div>{escape(label)}<small>{status}</small></div>
         <div>通过 {r["passed"]}/{r["n"]} · 首次 {first}<small>返工次数 {metric("reworks")}</small></div>
-        <div>用时 {metric("seconds")} 秒<small>周用量 {metric("week_pp")} · 短窗 {metric("short_pp")} 个百分点</small></div></section>""")
+        <div>用时 {metric("seconds")} 秒<small>周用量 {metric("week_pp")} · 短窗 {metric("short_pp")} 个百分点 · 观测 tokens {metric("tokens_observed")}</small></div></section>""")
     return (
         "<h2>按任务和实际模型查看反馈</h2><small>每组最近 30 条。返工取中位数。耗时和用量按通过验收的样本取中位数，括号内为样本数。未核实秒数时采用在办时长。</small>"
         + "".join(parts)
         if parts
+        else ""
+    )
+
+
+def attention_table(data, limit=12):
+    rows = []
+    for r in data.get("attention", [])[:limit]:
+        metered = f" · 已观测 {r['tokens']:,} tokens" if r["tokens"] is not None else ""
+        who = " ".join(filter(None, [r["model"], r["effort"]]))
+        rows.append(
+            f"<div><b>{escape(r['task'])} · 第 {r['round']} 轮</b>　{escape(who)} · {r['seconds']} 秒{metered}<small>待确认　{escape('、'.join(r['fields']))}</small></div>"
+        )
+    return (
+        "<details><summary>待确认的实绩 · "
+        + str(data["outcomes"]["needs_confirmation"])
+        + " 轮</summary>"
+        + "".join(rows)
+        + "<small>查看详情　agentos feedback 项目名 任务名 --round 轮次　·　未知用量可略过</small></details>"
+        if rows
         else ""
     )

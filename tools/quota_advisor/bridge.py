@@ -86,6 +86,51 @@ def patch(text):
     text = text.replace(
         end, end.removesuffix("    return 0") + REFRESH + "    return 0"
     )
-    text = integrate(text)
+    text = add_observation(integrate(text))
+    compile(text, "workbench", "exec")
+    return text
+
+
+_OBSERVE = """
+def _observe_work(function,*args):
+    # Fail open for the underlying operation and closed for learning.
+    try:
+        import runpy
+        folder=Path(__file__).with_name('quota-advisor')
+        if not (folder/'receipts.py').is_file() or (folder/'paused').exists():return None
+        if function.startswith('suite') and not (folder/'acceptance.json').is_file():return None
+        if str(folder) not in sys.path:sys.path.insert(0,str(folder))
+        return runpy.run_path(str(folder/'receipts.py'))[function](folder,*args)
+    except Exception:
+        return None
+
+"""
+_TASK_MARKER = """        if op in ('start','update'):
+            try:
+                from datetime import datetime as _clock
+                item=desk.one(a.name,a.task)
+                _observe_work('marker',a.name,a.task,item.get('agent'),getattr(a,'check',None),item['state']=='active',int(_clock.fromisoformat(item['updated']).timestamp()))
+            except Exception:
+                pass
+"""
+_BUILD = "            return sp.run(argv,cwd=cwd,env=env,pass_fds=[x.fileno() for x in handles]).returncode"
+
+
+def add_observation(text):
+    target = "        print(desk.render(deep=op=='status'))"
+    if _OBSERVE in text or any(
+        text.count(k) != 1 for k in (target, _BUILD, "class Desk:")
+    ):
+        raise ValueError("unexpected workbench version")
+    text = text.replace("class Desk:", _OBSERVE + "class Desk:").replace(
+        target, _TASK_MARKER + target
+    )
+    text = text.replace(
+        _BUILD,
+        """            ticket=_observe_work('suite_start',name,key,cwd,argv)
+            status=sp.run(argv,cwd=cwd,env=env,pass_fds=[x.fileno() for x in handles]).returncode
+            if ticket:_observe_work('suite_end',ticket,cwd,status)
+            return status""",
+    )
     compile(text, "workbench", "exec")
     return text
