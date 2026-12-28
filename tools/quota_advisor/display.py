@@ -7,6 +7,7 @@ from fleet import table, window
 from outcomes import describe as outcomes_text
 from plan_only import notice
 from policy import KINDS, LABELS
+from selection import MODES, STRATEGIES
 
 
 def clock(t):
@@ -67,6 +68,34 @@ def readings(k, x):
 
 def summary(data):
     lines = ["AgentOS · 仅推荐，不派单　" + clock(data["at"])]
+    if "selection" in data:
+        x = data["selection"]
+        lines.append(
+            f"{data['label']} · {MODES[x['mode']]} · {STRATEGIES[x['strategy']]} · {x['reason']}"
+        )
+        for index, p in enumerate(x["selected"], 1):
+            lines.append(f"{index}. " + option_text(p))
+            for pool, windows in {
+                r["pool"]: r["projected"] for r in p["parts"]
+            }.items():
+                lines.append(
+                    f"   {pool} 预计周余 {windows['week']:.1f}%"
+                    + (
+                        f" · 5h 余 {windows['short']:.1f}%"
+                        if "short" in windows
+                        else ""
+                    )
+                )
+        if x["shortfall"]:
+            lines.append(f"缺 {x['shortfall']} 个，未用重复模型或不合格方案填充")
+        if x["mode"] == "top":
+            lines.append("列表是替代选项，Neon 和 Helium 共享额度。")
+        lines.append(f"候选生成 · {x['generator']}　决策评分 · {x['judge']}")
+        if x.get("generation_note"):
+            lines.append(x["generation_note"])
+        if x.get("wait") is not None:
+            lines.append(f"等待偏好 {x['wait']:.1f}% · 偏好不代表成功率")
+        return "\n".join(lines)
     if data.get("inventory_error"):
         lines.append("客户端登记不可用，推荐暂停")
     lines.append(notice(data.get("opendesign_policy")))
@@ -284,7 +313,7 @@ def option_text(plan):
             for x in [
                 r["model"],
                 r["effort"],
-                scope,
+                r.get("role", scope),
                 r["pool"] if r["client"] == "omp" else "",
             ]
             if x

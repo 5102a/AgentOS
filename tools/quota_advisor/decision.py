@@ -36,6 +36,9 @@ def payload(snapshot, template):
             for p in snapshot["options"]
         ],
     }
+    extra = ""
+    if "request" in snapshot["task"]:
+        extra = " Follow task.request. Within each band, fit prioritizes relevant ability, conserve prioritizes projected spare capacity. Treat proposed_axes as contextual suggestions only. For top, score every independently useful alternative, including different models from shared pools unless independent is requested. For team, assess the allocation and combined window projections."
     return {
         "model": MODEL,
         "state": json.dumps(
@@ -46,7 +49,8 @@ def payload(snapshot, template):
                 "type": "choice",
                 "criteria": choices,
                 "instructions": template["instructions"]
-                + " Prefer a capable cross-pool pair on complex builds when both strong pools are ample. Otherwise use the ample strong pool. Preserve tight pools for critical work and favor task-matched specialists for routine work when both are tight. Respect the wait option.",
+                + " Prefer a capable cross-pool pair on complex builds when both strong pools are ample. Otherwise use the ample strong pool. Preserve tight pools for critical work and favor task-matched specialists for routine work when both are tight. Respect the wait option."
+                + extra,
             }
         },
     }

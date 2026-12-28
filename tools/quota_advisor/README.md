@@ -4,7 +4,7 @@ Optional Python 3.11+ operator tool for an existing local Python workbench. It r
 
 ## Wiring
 
-The trusted operator installs main.py, policy.py, sources.py, opendesign_billing.py, panel.py and display.py in a private quota-advisor directory adjacent to the local workbench script. Keep home.js alongside bridge.py when building the adapter. The bridge.patch function returns a modified copy of a supported workbench source and rejects incompatible templates. Keep a backup, review the diff and replace the script atomically. To disconnect, restore the backup after checking for intervening edits and regenerate the local dashboard. The runtime and its policy files do not need restoration.
+The trusted operator installs main.py, policy.py, sources.py, opendesign_billing.py, panel.py, selection.py, proposals.py and display.py in a private quota-advisor directory adjacent to the local workbench script. Keep home.js alongside bridge.py when building the adapter. The bridge.patch function returns a modified copy of a supported workbench source and rejects incompatible templates. Keep a backup, review the diff and replace the script atomically. To disconnect, restore the backup after checking for intervening edits and regenerate the local dashboard. The runtime and its policy files do not need restoration.
 
 The adapter expects a private settings.json (directory mode 0700, files mode 0600). The following are field names only. Never put a real configuration in source control.
 
@@ -30,7 +30,7 @@ Run `python3 -IB tools/quota_advisor/test_advisor.py` in the worktree. Tests use
 
 ## Optional OpenDesign provider
 
-Install the Vela CLI version pinned by the upstream [OpenDesign development tools](https://github.com/nexu-io/open-design/blob/main/tools/dev/package.json) as opendesign/vela under the private operator extension directory. The private directory, profile subdirectory and executable must all be owned by the operator with no group or other access. Use the CLI's prod profile and set AMR_HOME to that profile subdirectory for device login. The operator must authorize the login locally. Do not collect the login URL or device code in telemetry. The advisor never reads credential contents, signs in, changes subscription settings or starts an agent run.
+Install the Vela CLI version pinned by the upstream [OpenDesign development tools](https://github.com/nexu-io/open-design/blob/main/tools/dev/package.json) as opendesign/vela under the private operator extension directory. The private directory, profile subdirectory and executable must all be owned by the operator with no group or other access. Use the CLI's prod profile and set AMR_HOME to that profile subdirectory for device login. The operator must authorize the login locally. Do not collect the login URL or device code in telemetry. The billing collector never reads credential contents, signs in, changes subscription settings or starts an agent run. See explicit selection requests below for the separate proposal invocation.
 
 The owner-only opendesign/target.json contains the verified workspace identifier in workspace and the exact public model identifier in model. The latter must correspond to the current gateway binding. Never commit the file. The client calls the [official billing preview](https://github.com/nexu-io/open-design/blob/main/apps/daemon/src/integrations/vela-billing.ts) using funding-check, or preflight on CLI failure. A negative structured response is final. Probes carry neither task text nor an external model prompt. The results are scoped and the two-minute cache respects window boundaries. An unconfirmed funding source, model mismatch, stale response or malformed credits suppresses the OpenDesign candidate. Coding Plan also requires a usable window and reset time.
 
@@ -38,7 +38,7 @@ The owner-only opendesign/target.json contains the verified workspace identifier
 
 The sole OpenDesign execution candidate is OMP. Both first and alternate rankings require positive route-level protection covering all accounts and retries, scoped to the current workspace, model and Vela preview. The policy accepts only coding_plan and independently identified member_gift. A missing or enabled API wallet flag, ambiguous wallet, stale proof, gateway-selected billing or manual snapshot cannot qualify. A pinned OMP request returns no candidate on denial. Settings, historical checks and urgency cannot bypass these rules.
 
-The current Vela preview is advisory. The installed AsterGate integration supplies no independent guarantee against API wallet fallback. In this deployment OMP stays excluded, including when the displayed API wallet is empty. Protection is an in-memory input for an independent enforcement adapter, exercised with synthetic fixtures only. The advisor does not restrict manual calls, change keys, send prompts or change the execution runtime.
+The current Vela preview is advisory. The installed AsterGate integration supplies no independent guarantee against API wallet fallback. In this deployment OMP stays excluded, including when the displayed API wallet is empty. Protection is an in-memory input for an independent enforcement adapter, exercised with synthetic fixtures only. OMP checks do not restrict manual calls, change keys, send prompts or change the execution runtime.
 
 The optional owner-only opendesign/billing-review.json binds a dated manual review to the target workspace and model. Only timestamp, counts and display observations reach the UI. Never store key material, prefixes or account names. The advisor checks the same active tier, member, expiry and balance using workspace-snapshot before labeling the reviewed cycle’s gift. On mismatch it leaves the balance unclassified. An API wallet observation is historical and cannot authorize routing. Review again on rotation, workspace change or renewal.
 
@@ -324,3 +324,48 @@ a tight primary. Numeric thresholds are heuristics, not success rates.
 A surviving member of a pair is a possible solo replacement only when its
 whole-task plan independently qualified. Recheck current capacity before
 use. A true backup must use a disjoint pool.
+
+## Explicit selection requests
+
+Use `agentos recommend` with a registered project and task, a generic
+`--type`, or a generic `--scenario`. A scenario is classified locally.
+Do not include secrets in command arguments. The new selection surface returns
+a recommendation in `selection` with status `ok`, `partial` or `wait`.
+Read `selected` for the answer and `candidates` for the alternatives.
+The latter may include choices below the wait threshold.
+
+| Arguments | Result |
+|---|---|
+| --select one | One model capable of the whole task |
+| --select top -n 3 | Three distinct substitutes, or the available subset and shortfall |
+| --select team -n 2 | One complete two-member allocation, or wait |
+| --select auto | One complete single or split choice from the existing hybrid policy |
+
+The current allowlist has seven model IDs. The top default is three and
+team defaults to two. Supplying only -n implies top. Team checks sum the
+full projected costs by shared pool except for already priced key stages.
+One lead per subset is considered with supporting roles ordered by local
+suitability. The short list is bounded to twelve plans. Roles describe work
+within the requested task and grant no new project permissions.
+Use --strategy strong (default), fit or conserve for local ranking and to
+guide the judge within each capacity band. Independent requires different
+pools. Explicit model and effort constraints still apply to every member.
+
+New selection requests stay local unless --decide is explicit. Classic
+queries and the homepage retain their previous behavior. With multiple
+options, the online path uses a fresh Vela Ultra funding check and one
+isolated DeepSeek V4.1 Flash 1214 proposal turn, followed by D1.3 Ultra
+scoring. Install the matching trusted OpenCode binary as opendesign/opencode
+with owner-only mode 0700 alongside Vela. The funding preview cannot rule
+out wallet fallback. High is requested. Verify the provider and model from
+the lifecycle receipt. This separate operator invocation never enables OMP.
+Do not use --decide on selection requests when wallet fallback is unacceptable.
+The generators see task features, grouped statistics, model evidence and
+window summaries. The original scenario and project identifiers stay local.
+Only approved allocation IDs and relevant capability axes can be proposed.
+Preserve the local leader and fill requested list coverage from legal options.
+Reuse equivalent proposals for up to two minutes and preferences for up to
+ten minutes, subject to refreshed eligibility, resource bands and deadlines.
+A proposal failure leaves local options for the judge. A scoring failure
+retains a local ranking. Neither stage retries through another execution
+model. No selection request dispatches tasks or writes an outcome.

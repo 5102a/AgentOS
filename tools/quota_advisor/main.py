@@ -19,6 +19,7 @@ import hybrid
 import outcomes
 import policy
 import receipts
+import selection
 from display import dashboard, summary
 from fleet import overview, register
 from opendesign_billing import review, vela
@@ -175,6 +176,7 @@ def parser():
                 "--gift-until", type=stamp, help="赠送额度到期时间，需含时区"
             )
         else:
+            selection.arguments(a)
             a.add_argument("project", nargs="?", type=identifier)
             a.add_argument("task", nargs="?", type=identifier)
             a.add_argument("--type", choices=KINDS)
@@ -209,7 +211,7 @@ def parser():
             mode.add_argument(
                 "--decide",
                 action="store_true",
-                help="比较多个方案时请求一次 D1.3 评分，可能计费，命中缓存则复用",
+                help="请求 D1.3 评分。新选型模式还会请求 DeepSeek 1214 生成候选，可能计费",
             )
             mode.add_argument(
                 "--no-score", action="store_true", help="仅做本地比较，不发起决策请求"
@@ -420,6 +422,7 @@ def calculate(args, root, conf):
             args.cached = True
         if args.resume:
             (root / "paused").unlink(missing_ok=True)
+    request = selection.spec(args) if args.cmd == "recommend" else None
     old = load(root / "quota.json", {})
     if args.cmd == "feedback":
         return feedback(args, root, desk, old, now)
@@ -485,7 +488,11 @@ def calculate(args, root, conf):
             auto,
             args.refresh,
             boundary=boundary,
-            early=105 if getattr(args, "tick", False) else 0,
+            early=105
+            if getattr(args, "tick", False)
+            else 80
+            if request and args.decide
+            else 0,
         )
         write(root / "quota.json", old)
     try:
@@ -627,6 +634,68 @@ def calculate(args, root, conf):
             task = load(desk / "tasks" / args.project / args.task / "task.json")
             if not task or task["project"] != args.project or task["id"] != args.task:
                 raise ValueError()
+        if request:
+            if args.scenario:
+                task["next"] = args.scenario
+            screen = task_row(task, inv, q, now, args, screening=True)
+            online = args.decide and not (
+                args.cached or args.local_only or args.no_score
+            )
+            failure = {
+                **request,
+                "selected": [],
+                "shortfall": request["count"],
+                "status": "wait",
+                "generator": "—",
+                "judge": "—",
+                "reason": "输入、权限或评分校验失败",
+            }
+            try:
+                if not profile:
+                    raise ValueError()
+                chosen = selection.recommend(
+                    screen,
+                    inv,
+                    q,
+                    now,
+                    profile,
+                    cache,
+                    root,
+                    text=task.get("next", ""),
+                    focus=args.focus,
+                    request=request,
+                    online=online,
+                )
+                if online and chosen.get("candidates"):
+                    live = inventory(conf, root)
+                    if (
+                        any(
+                            live.get(k) != inv.get(k)
+                            for k in ("clients", "spaces", "roles")
+                        )
+                        or (
+                            args.task
+                            and load(
+                                desk / "tasks" / args.project / args.task / "task.json"
+                            )
+                            != task
+                        )
+                        or int(time.time()) >= chosen["until"]
+                    ):
+                        raise ValueError()
+                    if chosen["judge"] == "D1.3 Ultra" or chosen.get("proposed_axes"):
+                        write(
+                            root / "route-cache.json", dict(list(cache.items())[-40:])
+                        )
+            except Exception:  # noqa: BLE001 - no upstream output
+                chosen = failure
+            return {
+                "mode": "observe",
+                "at": now,
+                "kind": screen["kind"],
+                "label": screen["label"],
+                "selection": chosen,
+            }
         if (
             args.task
             and not args.cached
@@ -823,7 +892,12 @@ def main():
         and (args.monthly is not None or args.gift_until)
     ):
         p.error("请配合 --manual-od 使用")
-    if args.cmd == "recommend" and not (args.type or args.task):
+    if args.cmd == "recommend":
+        try:
+            selection.spec(args)
+        except ValueError as exc:
+            p.error(str(exc))
+    if args.cmd == "recommend" and not (args.type or args.task or args.scenario):
         p.error("请指定 项目 任务 或 --type")
     if args.cmd == "recommend" and args.compare_vela and not trial_allowed(args):
         p.error("Vela 对照仅适用于无项目、无限定的在线通用开发、批量、调研和架构类型")
