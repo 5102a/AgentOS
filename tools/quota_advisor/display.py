@@ -34,6 +34,8 @@ def readings(k, x):
         more += " · 预查 " + label
         if "gift" in x:
             more += f" · 会员赠送 ${x['gift']:.4f}"
+            if "recharge_usd" in x:
+                more += f" · 充值 ${x['recharge_usd']:.4f}"
         elif "display_balance" in x:
             more += f" · 未分类余额 ${x['display_balance']:.4f}"
         if x.get("needs_login"):
@@ -96,8 +98,20 @@ def summary(data):
                         else ""
                     )
                 )
+        if any(p.get("band") == "gift_hold" for p in x.get("candidates", [])):
+            lines.append("本轮保留 Ultra 赠额 · 专项未获明确评分支持")
         if x["shortfall"]:
             lines.append(f"缺 {x['shortfall']} 个，未用重复模型或不合格方案填充")
+        if x["mode"] == "top" and x["shortfall"]:
+            excluded = [
+                p
+                for p in x.get("candidates", [])
+                if p not in x["selected"] and p.get("band") != "gift_hold"
+            ]
+            if excluded:
+                lines.append(
+                    "未入选，仅供核对 · " + "、".join(option_text(p) for p in excluded)
+                )
         if x["mode"] == "top":
             lines.append("列表是替代选项，Neon 和 Helium 共享额度。")
         lines.append(f"候选生成 · {x['generator']}　决策评分 · {x['judge']}")

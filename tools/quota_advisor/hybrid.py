@@ -226,6 +226,7 @@ POLICY_LABEL = {
     "reserve": "主力余量紧张，保留关键工作",
     "extended": "专项扩展候选，需复核任务匹配度",
     "partial": "只够关键判断，实施待定",
+    "gift_hold": "本轮保留赠额，专项未获评分支持",
     "secondary": "仅展示，未满足专项接手条件",
 }
 ORDER = {name: index for index, name in enumerate(POLICY_LABEL)}
@@ -332,9 +333,31 @@ def prioritize(state):
         plan["band"] = band
 
 
+def gift_guard(plans, scores, *, online=False):
+    """Require positive evidence over the best eligible subscription and wait."""
+    if not scores and not online:
+        return plans
+    threshold = (
+        max(
+            [scores.get("wait", 0)]
+            + [
+                scores.get(p["id"], 0)
+                for p in plans
+                if p["band"] not in ("gift", "secondary", "partial")
+            ]
+        )
+        + 2
+    )
+    return [
+        {**p, "band": "gift_hold"}
+        if p["band"] == "gift" and scores.get(p["id"], 0) < threshold
+        else p
+        for p in plans
+    ]
+
+
 def priority_order(options, scores):
-    # Scores retain their original meaning. They only break ties within
-    # a resource band, including when the external judge is used.
+    # Compare original scores within each eligible resource band.
     return sorted(
         options,
         key=lambda p: (ORDER[p["band"]], -(scores[p["id"]] if scores else p["local"])),
@@ -763,7 +786,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
 def fingerprint(state, q):
     # The binding, eligibility and all windows are rechecked on every cache hit.
     key = [
-        "vela-planning-v1"
+        "vela-planning-v2"
         if any(r["client"] == "vela" for p in state["options"] for r in p["parts"])
         else "strong-first-v1",
         [
@@ -771,6 +794,7 @@ def fingerprint(state, q):
             for p in state["options"]
         ],
         state["task"],
+        state.get("benchmark_axes", {}),
         state["capabilities"],
         state["history"],
         state["blocked"],
@@ -876,7 +900,9 @@ def compare(
     options = state["options"]
     for p in options:
         p["preference"] = scores.get(p["id"])
-    ranked = priority_order(options, scores)
+    ranked = priority_order(
+        gift_guard(options, scores, online=allow and len(options) > 1), scores
+    )
     out = {
         "source": source,
         "plans": ranked,
@@ -892,6 +918,9 @@ def compare(
             if state["task"].get("exact")
             else "没有通过权限、额度和计费检查的方案"
         )
+        return out
+    if ranked[0]["band"] == "gift_hold":
+        out["reason"] = POLICY_LABEL["gift_hold"]
         return out
     # A low-fit specialist is informational only, never a forced fallback.
     if ranked[0]["band"] == "secondary" and not state["task"].get("exact", {}).get(
@@ -917,7 +946,7 @@ def compare(
         (
             p
             for p in ranked[1:]
-            if p["band"] not in ("secondary", "partial")
+            if p["band"] not in ("secondary", "partial", "gift_hold")
             and not used.intersection(r["pool"] for r in p["parts"])
         ),
         None,

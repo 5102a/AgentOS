@@ -449,3 +449,27 @@ on the same axes, before quota adjustments. Example queries include
 and the same command with `--focus frontend`. At most one Claude candidate
 survives. No team, bulk, sustained or conserve request may include it.
 No model pin bypasses a guard. Legacy OMP and automatic dispatch remain off.
+
+### Auditing gift balances and scored selections
+
+For Ultra, reconcile the private Vela profile's active subscription and
+recharge credits with the member-scoped snapshot, matching the balances
+in integer units. If the split cannot be reconciled, or a nonzero recharge
+balance exists, omit Claude advice. Billing snapshots may settle later than
+a model response. Matching observations do not disable wallet fallback.
+
+In scored comparisons a gift suggestion must lead both wait and eligible
+non-gift options by at least two preference points. Hold it on scorer failure.
+Local-only estimates still show conditional suggestions after the specialty
+checks. Go-only single-model tie breaking can favor a stronger, less expensive
+specialist in the same band when it clears wait, has at least 60% of the
+leader's preference, a higher task fit, no worse local score and smaller
+estimated draws on both windows. Do not fill a short list with rejected
+models. Show unselected alternatives separately. A proposal timeout after
+25 seconds leaves validated local options available for scoring.
+
+Cache the validated proposal set and judge scores separately. Recheck current
+permissions, exact models, quota windows and gift eligibility before reuse.
+A planner cache hit avoids a request. Only provider-reported cached input
+tokens are evidence of a model-side cache read. Never infer a billing discount
+from latency, or record a regression probe as a completed delivery.

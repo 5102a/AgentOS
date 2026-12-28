@@ -232,7 +232,43 @@ def rank(plans, request, scores):
         metric = {"fit": fit, "conserve": room}.get(request["strategy"], p["local"])
         return hybrid.ORDER[p["band"]], -scores.get(p.get("id"), metric), -p["local"]
 
-    return sorted(plans, key=key)
+    ranked = sorted(plans, key=key)
+    # Resolve bounded disagreements for a single Go specialist. Never promote
+    # a plan below the wait cutoff, or cross a band, client or task boundary.
+    if (
+        not scores
+        or len(ranked) < 2
+        or request["mode"] != "one"
+        or request["strategy"] != "strong"
+    ):
+        return ranked
+    first = ranked[0]
+
+    def go(p):
+        return (
+            p["band"] == "specialist"
+            and len(p["parts"]) == 1
+            and p["parts"][0]["client"] == "vela"
+            and p["parts"][0]["pool"] in hybrid.GO
+            and scores[p["id"]] >= scores["wait"] + 2
+        )
+
+    if not go(first):
+        return ranked
+    a = first["parts"][0]
+    for idx, p in enumerate(ranked[1:], 1):
+        b = p["parts"][0]
+        if (
+            go(p)
+            and scores[p["id"]] >= scores[first["id"]] * 0.6
+            and b["fit"] > a["fit"]
+            and b["local"] >= a["local"]
+            and b["week_estimate_pp"] < a["week_estimate_pp"]
+            and b["short_estimate_pp"] < a["short_estimate_pp"]
+        ):
+            ranked.insert(0, {**ranked.pop(idx), "economy": True})
+            break
+    return ranked
 
 
 def choose(ranked, request, scores):
@@ -241,6 +277,8 @@ def choose(ranked, request, scores):
     pools = set()
     total = request["count"] if request["mode"] == "top" else 1
     for p in ranked:
+        if p["band"] == "gift_hold":
+            continue
         ms = {r["model"] for r in p["parts"]}
         ps = {r["pool"] for r in p["parts"]}
         if request["mode"] == "top" and (
@@ -256,6 +294,7 @@ def choose(ranked, request, scores):
             if (
                 scores
                 and last["band"] == p["band"]
+                and not last.get("economy")
                 and last["preference"] - p["preference"] < 2
             ):
                 selected.pop()
@@ -268,6 +307,8 @@ def choose(ranked, request, scores):
         return [], "等待或没有满足条件的方案"
     if len(selected) < total:
         return selected, "符合约束的不同模型或独立额度池不足，未补齐"
+    if selected[0].get("economy"):
+        return selected, "同档 Go 分项更强，周与短窗预计消耗均更低"
     return selected, hybrid.POLICY_LABEL[selected[0]["band"]]
 
 
@@ -312,7 +353,7 @@ def recommend(
         report["generator"] = "快照即将过期，使用本地候选"
     if online and len(plans) > 1 and deadline - time.time() > 25:
         try:
-            token = "generator-v1:" + hybrid.fingerprint(state, q)
+            token = "generator-v2:" + hybrid.fingerprint(state, q)
             hit = cache.get(token, {})
             reused = 0 <= now - hit.get("at", 0) < 120
             choices = (
@@ -336,6 +377,15 @@ def recommend(
             # Only known IDs and capability axes survive. Keep the strongest
             # local option and fill gaps to avoid reducing requested coverage.
             keep = set(choices) | {plans[0]["id"]}
+            if request["mode"] == "one" and plans[0]["band"] == "specialist":
+                keep.update(p["id"] for p in plans if p["band"] == "specialist")
+            # Keep an explicit non-gift comparator even for narrow proposals.
+            if plans[0]["band"] == "gift":
+                keep.update(
+                    p["id"]
+                    for p in plans
+                    if p["band"] in ("available", "selective", "pair")
+                )
             required = request["count"] if request["mode"] == "top" else 1
 
             def identity(p):
@@ -362,7 +412,11 @@ def recommend(
         )
     if time.time() >= deadline:
         return stop("评分后快照失效，等待刷新")
-    ranked = rank(plans, request, scores)
+    ranked = rank(
+        hybrid.gift_guard(plans, scores, online=online and len(plans) > 1),
+        request,
+        scores,
+    )
     for plan in ranked:
         plan["preference"] = scores.get(plan["id"])
     selected, reason = choose(ranked, request, scores)

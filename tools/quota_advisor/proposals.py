@@ -28,7 +28,9 @@ def context(state):
         "task": state["task"],
         "history": state["history"],
         "models": {
-            name: spec["scores"]
+            name: {
+                k: v for k, v in spec["scores"].items() if k in state["task"]["axes"]
+            }
             for name, spec in state["capabilities"].items()
             if any(r["model"] == name for p in state["options"] for r in p["parts"])
         },
@@ -163,7 +165,7 @@ def generate(root, state, deadline):
     ):
         raise ValueError()
     seconds = min(
-        45,
+        25,
         min(deadline, row["reset"], row["generated"] + row["ttl"]) - time.time() - 12,
     )
     if seconds < 10:

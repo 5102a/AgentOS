@@ -56,6 +56,7 @@ class Gift(unittest.TestCase):
         self.base.update(
             workspace_tag=self.tag,
             gift=700,
+            recharge_usd=0,
             gift_until=self.cfg["expires"],
             tier="ultra_200",
             source="vela",

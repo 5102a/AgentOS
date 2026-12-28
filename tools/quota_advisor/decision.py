@@ -49,6 +49,8 @@ def payload(snapshot, template):
     extra = ""
     if "request" in snapshot["task"]:
         extra = " Follow task.request. Within each band, fit prioritizes relevant ability, conserve prioritizes projected spare capacity. Treat proposed_axes as contextual suggestions only. For top, score every independently useful alternative, including different models from shared pools unless independent is requested. For team, assess the allocation and combined window projections."
+    if any(p.get("band") == "gift" for p in snapshot["options"]):
+        extra += " Compare the eligible gift specialist against ordinary options on the requested benchmark axes. A gift requires manual confirmation. Favor a subscription when quality is similar. Do not treat gift eligibility as automatic priority."
     return {
         "model": MODEL,
         "state": json.dumps(

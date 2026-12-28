@@ -90,6 +90,8 @@ def refresh(root, candidates, q, write, *, force=False, early=0):
         and status(base, now) == "有效"
         and base.get("gift_until") == cfg["expires"]
         and base.get("wallet_enabled") is True
+        and type(base.get("recharge_usd")) in (int, float)
+        and base["recharge_usd"] == 0
         and type(base.get("gift")) in (int, float)
         and 0 <= base["gift"] <= 700
     ):

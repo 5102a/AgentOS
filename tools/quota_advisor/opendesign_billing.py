@@ -7,6 +7,7 @@ import re
 import stat
 import subprocess
 import time
+from decimal import Decimal
 
 from sources import TTL, private, probe, stamp
 
@@ -125,6 +126,30 @@ def review(root):
     return None
 
 
+def split_balance(summary, total):
+    """Personal summary has no workspace ID. Require the scoped total to match."""
+    ensure(summary["membershipTier"] == "ultra_200")
+    ensure(
+        summary["subscriptionStatus"]
+        == summary["subscriptionEntitlementStatus"]
+        == "active"
+    )
+    scale = summary["creditsPerUsd"]
+    ensure(type(scale) is int and scale == 10000)
+    values = []
+    for k in ("subscriptionCredits", "rechargeCredits", "totalAvailableCredits"):
+        credit = amount(summary["balances"][k])
+        usd = summary[k + "Usd"]
+        ensure(
+            isinstance(usd, str) and re.fullmatch(r"[0-9]{1,12}([.][0-9]{1,4})?", usd)
+        )
+        ensure(Decimal(usd) * scale == credit)
+        values.append(credit)
+    gift, cash, combined = values
+    ensure(gift + cash == combined and Decimal(total) * scale == combined)
+    return gift / scale, cash / scale
+
+
 def member_gift(root, profile, workspace, raw, row):
     audit = review(root)
     if not audit or not audit.get("gift_expires") or "display_balance" not in row:
@@ -206,6 +231,16 @@ def vela(root, *, binary=None):
     row["tier"] = tier if tier in ("ultra_200", "go") else "unconfirmed"
     try:
         member_gift(root, profile, workspace, raw, row)
+        if row["tier"] == "ultra_200" and "gift" in row:
+            row.pop("gift")
+            summary = probe(
+                [str(binary), "billing", "summary", "--format", "json"],
+                root,
+                seconds=6,
+                amr_home=profile,
+            )
+            gift, cash = split_balance(summary, raw["balanceUsd"])
+            row.update(gift=gift, recharge_usd=cash)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         # A missing or mismatched gift snapshot cannot authorize any wallet.
         pass
