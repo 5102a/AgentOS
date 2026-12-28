@@ -251,7 +251,7 @@ def dashboard(data, plans, examples):
 {attention_table(data)}{outcome_table(data)}
 <footer><b>如何复查</b><p>任务实绩 <code>agentos feedback 项目 任务</code> · 按实际执行模型填写验收结果，未知用量不归因。</p><p>刷新额度 <code>agentos quota --refresh</code>　本地缓存对照 <code>agentos recommend 项目 任务 --cached</code> · 主动查询省略 --cached 时可能产生一次决策费用</p>
 <p>前台监控 <code>agentos quota --watch</code>　每两分钟检查，按 Ctrl+C 停止。</p>
-<small>周消耗是演示估计，尚未以真实结果校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
+<small>周消耗为预算估计，达到同类实耗样本门槛后校准。百分比只在各自窗口内比较。过期或读取失败时保留旧值供参考。</small>
 <small>AGY 第三方组当前未绑定。OpenDesign 优先读取 Vela 实时预查，手动读数另行标明。仅套餐策略约束推荐。独立调用与网关执行仍须单独保护。OpenRouter 仅供专用判断。</small></footer>
 <script>{SCRIPT}</script></html>"""
 
@@ -280,6 +280,10 @@ def option_text(plan):
     delta = plan["parts"][0].get("experience_delta", 0)
     if delta and plan["preference"] is None:
         suffix += f"（实绩调整 {delta:+.1f}）"
+    primary = plan["parts"][0]
+    if primary["effort"] == "persistent":
+        basis = "实耗校准" if primary.get("budget_basis") == "task_history" else "暂估"
+        suffix += f" · 多轮验证，{basis}周预算 {primary['week_estimate_pp']:g} 个百分点"
     return " → ".join(part(r) for r in plan["parts"]) + suffix
 
 
@@ -297,6 +301,11 @@ def comparison(row, compact=False):
     if not compact:
         if first:
             text += "　跨池备选 " + (option_text(alt) if alt else "无")
+        if h.get("bounded") in plans:
+            text += "　同池短任务备选 " + option_text(plans[h["bounded"]])
+        blocked = h.get("snapshot", {}).get("blocked", {}).get("persistent")
+        if blocked:
+            text += "　Persistent 未入选 · " + blocked
         if h.get("reason"):
             text += "　" + h["reason"]
     return text

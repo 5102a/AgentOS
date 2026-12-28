@@ -171,13 +171,26 @@ evidence are accepted. Environment markers help suppress client self-reports
 but are not an authentication boundary. Resubmission after a return counts as
 the same task outcome. Repeated observations do not create additional samples.
 
-### Historical Persistent runs
+### Astra Persistent recommendations
 
-A Codex client receipt or turn usage record can establish GPT-6.3 Astra's
-Persistent mode. Its own historical group supports acceptance, correction,
-retraction, and performance statistics. Never infer a standard reasoning level
-from a thread's current setting. Keep Persistent outside the recommendation
-ladder, comparison timings, and the decision payload. For historical tasks
-that shared a session interval, omit the shared token counters and mark
-`shared_interval` so the observed wall time cannot calibrate task duration.
-Independent verified durations can still be recorded.
+Persistent is a separate full-task alternative, enabled only by the exact
+Astra Codex profile listing persistent in efforts. Preserve the existing
+workbench comparison text and CLI, no new controls or execution path.
+For medium or large non-urgent jobs, --focus iterative declares repeated
+experiments with a checkable end condition. --focus critical marks a bounded
+high-consequence judgment. The task description can supply these signals
+locally. Raw text never enters a decision request. Preserve the original
+recommendation and show the budget or rejection in the hybrid comparison.
+Test the cached CLI, offline snapshots and isolated fixtures after changes.
+
+Use separate history by kind, size, effort and pool. Shared intervals have
+no attributable latency or token count. Historical pool_draw_pp tracks
+account movement only. Three or more clean observations of the same size
+can increase the initial budget using twice their median. Never substitute
+these movements for confirmed task consumption. Calibrate the prior using
+verified per-task measurements as they accumulate. Persistent requires
+30 weekly points and 15 short-window points after the provisional budget,
+and weekly pace no more than 12 points behind. A short window is checked
+when supplied. All margins are local policy choices, not provider prices.
+Keep other reasoning profiles, client settings and automatic execution
+unchanged. Revert the private effort-list addition to remove this candidate.

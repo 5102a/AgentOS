@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import statistics
 import time
 
 import decision
@@ -12,7 +13,12 @@ from sources import TTL, number, status
 
 POOLS = ("codex", "agy", *SLOTS)
 LEVELS = ("medium", "high", "xhigh", "max")
+ASTRA = "gpt-6.3-astra"
+# Separate mode, never selected by ordinary effort fallback.
+PERSISTENT = "persistent"
 FOCUS = {
+    "iterative": r"(?:多轮|反复|迭代|长时|长周期|持续排查|跨仓迁移|多阶段|多方案|逐轮|iterat(?:ive|ion)|long.running|multi.stage)",
+    "critical": r"关键决策|高风险|不可逆|重大故障|最终裁决|critical decision|high.stakes",
     "system": "架构|系统设计|architecture|分布式",
     "debug": "排错|定位|死锁|竞态|崩溃|bug|故障|排查",
     "visual": "审美|视觉设计|配色|visual design",
@@ -43,6 +49,8 @@ AXES = (
     "visual",
 )
 SIGNALS = {
+    "iterative": ["reason", "delivery"],
+    "critical": ["system", "reason"],
     "debug": ["system", "reason", "backend"],
     "integration": ["delivery", "system"],
     "tests": ["delivery", "maintenance"],
@@ -56,6 +64,22 @@ def task_features(row, text, focus):
     tags = [k for k, v in FOCUS.items() if re.search(v, text, re.IGNORECASE)]
     if focus and focus not in tags:
         tags.append(focus)
+    if (
+        "iterative" in tags
+        and focus != "iterative"
+        and not re.search(
+            r"验证|复现|测试|回归|验收|对照|达标|基准|通过率|收敛|benchmark|tests?|verify|validation",
+            text,
+            re.IGNORECASE,
+        )
+    ):
+        tags.remove("iterative")
+    if "iterative" in tags and re.search(
+        r"等用户|等授权|需人工确认|仅监控|只监控|批量跑|批量执行|等待审批|只做一次|不做多轮|不用反复|无需多轮|不用多轮|不必反复|不要反复|只读一次|单次|仅一次|只需一次|快速回答|只给结论|不要使用\s*persistent|one.shot|no iteration",
+        text,
+        re.IGNORECASE,
+    ):
+        tags.remove("iterative")
     axes = [a for tag in tags for a in SIGNALS.get(tag, [tag])]
     return {
         "kind": row["kind"],
@@ -111,6 +135,44 @@ def budget(info, client, cost, priority, short_cost=None):
     return {"projected": left, "pace_margin": round(pace, 2)}
 
 
+def persistent_prior(rows, size, base):
+    # Window movement may include other activity. It can raise a reserve,
+    # never establish task spend or reduce the uncalibrated floor.
+    draws = [
+        number(r["pool_draw_pp"], 100)
+        for r in sorted(rows, key=lambda x: x.get("end") or 0, reverse=True)
+        if r.get("size") == size
+        and r.get("model") == ASTRA
+        and r.get("effort") == PERSISTENT
+        and r.get("pool") == "codex"
+        and outcomes.eligible(r)
+        and not r.get("shared_interval")
+        and not r.get("overlap")
+        and "pool_draw_pp" in r
+    ][:30]
+    floor = base * 1.5
+    return max(floor, 2 * statistics.median(draws)) if len(draws) >= 3 else floor
+
+
+def long_task(task):
+    return (
+        "iterative" in task["tags"]
+        and task["size"] in ("medium", "large")
+        and task["priority"] != "urgent"
+        and "critical" not in task["tags"]
+        and task["kind"] in ("research", "build", "architecture", "review")
+    )
+
+
+def can_sustain(info, projected):
+    week = info["week"]
+    return (
+        projected["week"] >= 30
+        and projected.get("short", 100) >= 15
+        and week["left"] >= week["pace_target"] - 12
+    )
+
+
 def build(screen, inv, q, now, profile, text="", focus=None):
     if screen["kind"] not in DEFAULTS or any(
         b != "通用估算，未检查具体项目" for b in screen["blockers"]
@@ -119,13 +181,28 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     task = task_features(screen, text, focus)
     pools = {k: pool_info(k, q.get(k), now) for k in POOLS}
     caps = profile["models"]
+    rows = profile.get("outcomes", [])
     history = outcomes.stats(
-        # Observation-only modes must not skew cross-model timing or enter
-        # the decision snapshot when they cannot be recommended.
         [r for r in profile.get("outcomes", []) if r.get("effort") in LEVELS],
         task["kind"],
         task["size"],
         task["tags"],
+    )
+    long_history = (
+        outcomes.stats(
+            [
+                r
+                for r in rows
+                if r.get("effort") == PERSISTENT
+                and r.get("model") == ASTRA
+                and r.get("pool") == "codex"
+            ],
+            task["kind"],
+            task["size"],
+            task["tags"],
+        )
+        if long_task(task)
+        else {}
     )
     deadline = now + TTL
     for k, p in pools.items():
@@ -140,9 +217,15 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         )
     full = COST[task["size"]]
     urgent = task["priority"] == "urgent"
-    difficult = task["kind"] in ("architecture", "review") or bool(
-        {"system", "debug", "integration", "interaction", "performance"}
-        & set(task["tags"])
+    critical = "critical" in task["tags"]
+    difficult = (
+        critical
+        or "iterative" in task["tags"]
+        or task["kind"] in ("architecture", "review")
+        or bool(
+            {"system", "debug", "integration", "interaction", "performance"}
+            & set(task["tags"])
+        )
     )
     routes = []
     key_only = []
@@ -179,10 +262,19 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         fit = sum(evidence) / len(evidence)
         for k in slots:
 
-            def option(scope, cost, k=k, client=client, m=m, levels=levels, fit=fit):
+            def option(
+                scope,
+                cost,
+                sustained=False,
+                k=k,
+                client=client,
+                m=m,
+                levels=levels,
+                fit=fit,
+            ):
                 effort = (
                     "max"
-                    if difficult and urgent
+                    if difficult and (urgent or (critical and client == "codex"))
                     else "xhigh"
                     if difficult
                     else "medium"
@@ -194,12 +286,17 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                     key=LEVELS.index,
                     default=levels[0],
                 )
-                evidence = history.get(f"{m}/{effort}/{k}") if scope == "full" else None
-                delta = outcomes.adjustment(evidence, history)
+                if sustained:
+                    effort = PERSISTENT
+                group = long_history if sustained else history
+                evidence = group.get(f"{m}/{effort}/{k}") if scope == "full" else None
+                delta = outcomes.adjustment(evidence, group)
                 short_cost = outcomes.estimate(evidence, "short_pp", cost * 2)
                 cost = outcomes.estimate(evidence, "week_pp", cost)
                 b = budget(pools[k], client, cost, task["priority"], short_cost)
-                if b is None:
+                if b is None or (
+                    sustained and not can_sustain(pools[k], b["projected"])
+                ):
                     return None
                 if client == "omp":
                     proof = inv["od_routes"][k]
@@ -216,6 +313,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                         return None
                 score = (
                     fit
+                    + (6 if sustained else 0)
                     + delta
                     + max(-15, min(8, b["pace_margin"] * 0.24))
                     + (2 if task["current"] == client else 0)
@@ -242,6 +340,27 @@ def build(screen, inv, q, now, profile, text="", focus=None):
             )
             if whole:
                 routes.append(whole)
+            if (
+                m == ASTRA
+                and client == k == "codex"
+                and PERSISTENT in model["efforts"]
+                and model["pools"] == ["codex"]
+                and long_task(task)
+            ):
+                reserve = persistent_prior(rows, task["size"], full)
+                extended = option("full", reserve, sustained=True)
+                if extended:
+                    extended["budget_basis"] = (
+                        "task_history"
+                        if (long_history.get(f"{m}/{PERSISTENT}/{k}") or {}).get(
+                            "week_pp_n", 0
+                        )
+                        >= 3
+                        else "provisional_reserve"
+                    )
+                    routes.append(extended)
+                else:
+                    blocked[PERSISTENT] = "额度读数、保留量或消耗进度不满足长任务要求"
             if part:
                 key_only.append(part)
             if not (whole or part):
@@ -270,7 +389,8 @@ def build(screen, inv, q, now, profile, text="", focus=None):
         partners = [
             b
             for b in routes
-            if b["pool"] != a["pool"]
+            if b["effort"] != PERSISTENT
+            and b["pool"] != a["pool"]
             and task["kind"] == "build"
             and a["fit"] >= b["fit"]
         ]
@@ -281,6 +401,8 @@ def build(screen, inv, q, now, profile, text="", focus=None):
             )
         if not partners and not any(b["pool"] == a["pool"] for b in routes):
             add([a], a["local"] - 9)
+    if any(r["effort"] == PERSISTENT for r in routes):
+        history.update(long_history)
     state = {
         "task": task,
         "capabilities": {
@@ -329,7 +451,16 @@ def fingerprint(state, q):
             )
             for k, p in state["pools"].items()
         ],
-        [p["label"] for p in state["options"]],
+        [
+            (
+                p["label"],
+                [
+                    (part["week_estimate_pp"], part["short_estimate_pp"])
+                    for part in p["parts"]
+                ],
+            )
+            for p in state["options"]
+        ],
     ]
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
@@ -432,6 +563,19 @@ def compare(
         )
         for r in first["parts"]
     )
+    if first["parts"][0]["effort"] == PERSISTENT:
+        bounded = next(
+            (
+                p
+                for p in ranked
+                if len(p["parts"]) == 1
+                and p["parts"][0]["pool"] == "codex"
+                and p["parts"][0]["effort"] != PERSISTENT
+            ),
+            None,
+        )
+        if bounded:
+            out["bounded"] = bounded["id"]
     return out
 
 

@@ -129,7 +129,13 @@ def collect(old, sources, force=False, *, early=0, boundary=()):
 def parser():
     p = argparse.ArgumentParser(prog="agentos")
     sub = p.add_subparsers(dest="cmd", required=True)
-    outcomes.arguments(sub, identifier, hybrid.DEFAULTS, hybrid.FOCUS, hybrid.LEVELS)
+    outcomes.arguments(
+        sub,
+        identifier,
+        hybrid.DEFAULTS,
+        hybrid.FOCUS,
+        (*hybrid.LEVELS, hybrid.PERSISTENT),
+    )
     for cmd in ("quota", "recommend"):
         a = sub.add_parser(
             cmd, help="查看额度" if cmd == "quota" else "只给建议，不执行"
@@ -180,7 +186,9 @@ def parser():
             a.add_argument("--require", choices=CLIENTS, help="只考虑该客户端")
             a.add_argument("--local-only", action="store_true")
             a.add_argument(
-                "--focus", choices=hybrid.FOCUS, help="任务侧重点，原有建议不变"
+                "--focus",
+                choices=hybrid.FOCUS,
+                help="iterative 表示有验收标准的多轮任务，critical 表示单次关键判断。仅用于混合推荐",
             )
             mode = a.add_mutually_exclusive_group()
             mode.add_argument(
@@ -201,8 +209,14 @@ def task_row(task, inv, q, now, args=None, *, screening=False):
     opts = {}
     auto = classify(task.get("next", ""))
     kind = auto
+    if (
+        screening
+        and auto == "unknown"
+        and re.search(r"迁移|调优|迭代修正|migrat", task.get("next", ""), re.IGNORECASE)
+    ):
+        kind = "build"
     if args:
-        kind = args.type or auto
+        kind = args.type or kind
         opts = {
             "size": args.size,
             "priority": args.priority,
@@ -575,6 +589,7 @@ def calculate(args, root, conf):
                         ]
                         if pick
                         else [],
+                        "efforts": [r["effort"] for r in pick["parts"]] if pick else [],
                         "source": h["source"],
                         "preference": pick["preference"] if pick else None,
                         "alternate": next(
