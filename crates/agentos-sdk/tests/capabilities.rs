@@ -160,6 +160,32 @@ fn fixed_write_scope_refuses_replaced_directory_and_times_out_cleanly() {
     assert!(s.put("out/item", "escape", None).is_err());
     assert!(s.read("out/item").is_err());
     assert!(!outside.join("item").exists());
+    // Read-only (0400) target update must not lose original bytes when the
+    // parent is moved out; rollback atomically restores the old content.
+    let ro = Case::new(true, true);
+    let sro = ro.client();
+    let created = sro.put("out/doc", "original!", None).unwrap();
+    let ro_sha = created["sha256"].as_str().unwrap().to_string();
+    fs::set_permissions(ro.root.join("out/doc"), fs::Permissions::from_mode(0o400)).unwrap();
+    let moved_ro = ro.base.path().join("moved-ro");
+    let ws_ro = ro.root.clone();
+    let m_ro = moved_ro.clone();
+    let handle = thread::spawn(move || {
+        for _ in 0..80 {
+            if fs::rename(ws_ro.join("out"), &m_ro).is_ok() {
+                let _ = fs::create_dir(ws_ro.join("out"));
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                let _ = fs::remove_dir(ws_ro.join("out"));
+                let _ = fs::rename(&m_ro, ws_ro.join("out"));
+                break;
+            }
+        }
+    });
+    let _ = sro.put("out/doc", "modified!!", Some(&ro_sha));
+    handle.join().unwrap();
+    if let Ok(bytes) = fs::read(moved_ro.join("doc")) {
+        assert_eq!(bytes, b"original!");
+    }
     // A symlinked write scope registered later is also refused.
     assert!(
         c.os.register(

@@ -130,18 +130,67 @@ fn remove_tmp(dir: &File, tmp: &str) -> Result<()> {
         Err(_) => Err(Error("cleanup_failed")),
     }
 }
-fn restore(dir: &File, leaf: &str, old: &[u8], mode: u32) -> bool {
-    let Ok(fd) = openat(
+/// Atomically restore `leaf` to `old` without ever reopening the final path
+/// for write: works for 0400 read-only targets because directory write
+/// permission suffices to rename over them. Verifies that the current object
+/// is still the one we published (by `(dev, ino)`) before replacing it.
+fn restore(dir: &File, leaf: &str, old: Option<(&[u8], u32)>, published: [u64; 2]) -> Result<()> {
+    let current = openat(
         dir,
         leaf,
-        OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    ) else {
-        return false;
-    };
-    let mut f = File::from(fd);
-    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
-    f.write_all(old).is_ok() && f.sync_all().is_ok()
+    )
+    .ok()
+    .map(File::from)
+    .and_then(|f| f.metadata().ok().map(|m| identity(&m)));
+    if current != Some(published) {
+        return Err(Error("rollback_failed"));
+    }
+    match old {
+        Some((data, mode)) => {
+            let rb = format!(".agentos-rb-{}", id());
+            let fd = openat(
+                dir,
+                &rb,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|_| Error("rollback_failed"))?;
+            let mut f = File::from(fd);
+            let write = (|| -> Result<()> {
+                f.write_all(data)?;
+                f.set_permissions(fs::Permissions::from_mode(mode))?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if write.is_err() {
+                let _ = unlinkat(dir, &rb, AtFlags::empty());
+                return Err(Error("rollback_failed"));
+            }
+            if renameat(dir, &rb, dir, leaf).is_err() {
+                let _ = unlinkat(dir, &rb, AtFlags::empty());
+                return Err(Error("rollback_failed"));
+            }
+            dir.sync_all().map_err(|_| Error("rollback_failed"))
+        }
+        None => {
+            unlinkat(dir, leaf, AtFlags::empty()).map_err(|_| Error("rollback_failed"))?;
+            dir.sync_all().map_err(|_| Error("rollback_failed"))
+        }
+    }
+}
+/// Classify cleanup/rollback failures after a publish attempt. Pre-publish
+/// residue is `cleanup_failed`; any failure after the final name may have
+/// been committed (including double-link or failed rollback) is distinct.
+fn classify_failure(published: bool, cleanup_failed: bool, rollback_failed: bool) -> Error {
+    if rollback_failed || (published && cleanup_failed) {
+        Error("publish_cleanup_failed")
+    } else if cleanup_failed {
+        Error("cleanup_failed")
+    } else {
+        Error("workspace_changed")
+    }
 }
 fn read_at(dir: &File, leaf: &str) -> Result<(Vec<u8>, u32)> {
     let f = File::from(openat(
@@ -205,6 +254,7 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?);
+    let staged_id = identity(&file.metadata()?);
     let mut published = false;
     let outcome = (|| -> Result<()> {
         file.write_all(content.as_bytes())?;
@@ -239,33 +289,45 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
         }
         Ok(())
     })();
-    let cleanup = if previous.is_none() || !published {
+    let cleanup = if !published {
         remove_tmp(&dir, &tmp)
     } else {
         Ok(())
     };
     if let Err(e) = outcome {
-        // Roll back any escape or partial publish into the original directory.
+        let mut rollback_failed = false;
+        let mut cleanup_failed = cleanup.is_err();
         if published {
-            if let Some((data, mode)) = &old {
-                restore(&dir, leaf, data, *mode);
-            } else {
-                let _ = unlinkat(&dir, leaf, AtFlags::empty());
+            // Roll back any escape or partial publish without reopening the
+            // final path for write (0400 targets must still restore).
+            let old_ref = old.as_ref().map(|(d, m)| (d.as_slice(), *m));
+            if restore(&dir, leaf, old_ref, staged_id).is_err() {
+                rollback_failed = true;
             }
-            let _ = remove_tmp(&dir, &tmp);
+            if remove_tmp(&dir, &tmp).is_err() {
+                cleanup_failed = true;
+            }
         }
-        return Err(if e == Error("cleanup_failed") {
-            e
+        if rollback_failed {
+            return Err(Error("rollback_failed"));
+        }
+        return Err(if cleanup_failed {
+            classify_failure(published, true, false)
         } else {
-            cleanup.err().unwrap_or(e)
+            e
         });
     }
     cleanup?;
     if dir.sync_all().is_err() {
-        if let Some((data, mode)) = &old {
-            restore(&dir, leaf, data, *mode);
-        } else {
-            let _ = unlinkat(&dir, leaf, AtFlags::empty());
+        let old_ref = old.as_ref().map(|(d, m)| (d.as_slice(), *m));
+        // Roll back the committed write (0400-safe) and never drop errors.
+        let rollback = restore(&dir, leaf, old_ref, staged_id);
+        let cleanup = remove_tmp(&dir, &tmp);
+        if rollback.is_err() {
+            return Err(Error("rollback_failed"));
+        }
+        if cleanup.is_err() {
+            return Err(Error("publish_cleanup_failed"));
         }
         return Err(Error("filesystem_sync_failed"));
     }
@@ -369,4 +431,121 @@ pub fn differences(a: &Scan, b: &Scan) -> Value {
         }
     }
     json!({"changes":changes,"changed":changed,"skipped":a.skipped.max(b.skipped),"partial":a.partial||b.partial||changed>MAX_CHANGES})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn setup(read: bool) -> (tempfile::TempDir, Policy, std::path::PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("ws");
+        fs::create_dir_all(root.join("out")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let policy = Policy {
+            identity: identity(&root.metadata().unwrap()),
+            root: root.clone(),
+            agents: vec!["w".into()],
+            write: vec!["out".into()],
+            read,
+            enabled: true,
+        };
+        (base, policy, root)
+    }
+    #[test]
+    fn restore_0400_file_atomically_verifies_identity() {
+        let (_b, p, root) = setup(true);
+        fs::write(root.join("out/item"), "old-body!").unwrap();
+        fs::set_permissions(root.join("out/item"), fs::Permissions::from_mode(0o400)).unwrap();
+        let sha = digest("old-body!");
+        // Replace with new body (mode 0400).
+        let v = put(&p, "out/item", "new-content", Some(&sha)).unwrap();
+        assert_eq!(v["change"], "modified");
+        let Parent { dir, leaf, .. } = parent(&p, "out/item").unwrap();
+        let staged = openat(
+            &dir,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(|fd| identity(&File::from(fd).metadata().unwrap()))
+        .unwrap();
+        let old = ("old-body!".as_bytes(), 0o400);
+        restore(&dir, leaf, Some(old), staged).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("out/item")).unwrap(),
+            "old-body!"
+        );
+        assert_eq!(
+            root.join("out/item").metadata().unwrap().mode() & 0o777,
+            0o400
+        );
+        assert!(!fs::read_dir(root.join("out")).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".agentos-rb")
+        }));
+        // Identity mismatch must refuse rather than clobber a foreign file.
+        fs::set_permissions(root.join("out/item"), fs::Permissions::from_mode(0o600)).unwrap();
+        let wrong = [0u64, 0u64];
+        assert_eq!(
+            restore(&dir, leaf, Some(old), wrong).unwrap_err(),
+            Error("rollback_failed")
+        );
+    }
+    #[test]
+    fn cleanup_failure_classes_are_distinct() {
+        assert_eq!(
+            classify_failure(false, true, false),
+            Error("cleanup_failed")
+        );
+        assert_eq!(
+            classify_failure(true, true, false),
+            Error("publish_cleanup_failed")
+        );
+        assert_eq!(
+            classify_failure(true, false, true),
+            Error("publish_cleanup_failed")
+        );
+        assert_eq!(
+            classify_failure(true, false, false),
+            Error("workspace_changed")
+        );
+    }
+    #[test]
+    fn published_double_link_failure_is_distinct_from_prepublish_cleanup() {
+        let (_b, _p, root) = setup(true);
+        let dir = fs::File::open(root.join("out")).unwrap();
+        let tmp = ".agentos-dbl";
+        File::create(root.join("out").join(tmp)).unwrap();
+        // Simulate a published hard link left behind with nlink == 2.
+        fs::hard_link(root.join("out").join(tmp), root.join("out/final")).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(root.join("out"), fs::Permissions::from_mode(0o500)).unwrap();
+            // Both unlink attempts now fail, matching double-delete failure.
+            let tmp_failed = remove_tmp(&dir, tmp).is_err();
+            let final_failed = remove_tmp(&dir, "final").is_err();
+            assert!(tmp_failed && final_failed);
+            let class = classify_failure(true, true, false);
+            assert_eq!(class, Error("publish_cleanup_failed"));
+            assert_ne!(class, Error("cleanup_failed"));
+            fs::set_permissions(root.join("out"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(remove_tmp(&dir, tmp).is_ok());
+        assert!(remove_tmp(&dir, "final").is_ok());
+    }
+    #[test]
+    fn remove_tmp_reports_cleanup_failed_without_swallowing() {
+        let (_b, _p, root) = setup(true);
+        let d = fs::File::open(root.join("out")).unwrap();
+        let tmp = ".agentos-testtmp";
+        File::create(root.join("out").join(tmp)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(root.join("out"), fs::Permissions::from_mode(0o500)).unwrap();
+            assert_eq!(remove_tmp(&d, tmp), Err(Error("cleanup_failed")));
+            fs::set_permissions(root.join("out"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(remove_tmp(&d, tmp).is_ok());
+        assert!(remove_tmp(&d, tmp).is_ok());
+    }
 }

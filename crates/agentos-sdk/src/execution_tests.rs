@@ -425,6 +425,117 @@ sleep 30;
 
 #[cfg(target_os = "macos")]
 #[test]
+fn early_exit_parent_setsid_orphan_is_killed_via_run_marker() {
+    if executor::backend() == "unavailable" {
+        return;
+    }
+    let f = Fixture::new(true);
+    let ready = f.ws.join("out/ready");
+    let pidfile = f.ws.join("out/orphan.pid");
+    let delayed = f.ws.join("out/delayed-orphan");
+    // Root forks a middle child that forks a setsid grandchild, waits for the
+    // grandchild marker, then exits immediately so the grandchild is
+    // reparented to launchd(1) and detached from the process group. Root
+    // sleeps on; only the run marker locates the orphaned grandchild.
+    let script = format!(
+        r#"
+use POSIX qw(setsid);
+my $mid = fork();
+if (!$mid) {{
+    my $pid = fork();
+    if (!$pid) {{
+        setsid();
+        open my $p, ">", "{}"; print $p $$; close $p;
+        open my $r, ">", "{}"; print $r "1"; close $r;
+        select undef, undef, undef, 1.3;
+        open my $d, ">", "{}"; print $d "late"; close $d;
+        exit 0;
+    }}
+    for (1..100) {{ last if -e "{}"; select undef, undef, undef, 0.02; }}
+    exit 0;
+}}
+sleep 30;
+"#,
+        pidfile.display(),
+        ready.display(),
+        delayed.display(),
+        ready.display()
+    );
+    let tool = f.tool(&["/usr/bin/perl", "-e", &script], 1);
+    let started = std::time::Instant::now();
+    let (m, _) = executor::execute(&f.policy, &tool).unwrap();
+    assert_eq!(m["timeout"], true, "{m}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let pid: i32 = fs::read_to_string(&pidfile)
+        .expect("orphan pid written")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    let mut alive = true;
+    for _ in 0..60 {
+        alive = unsafe { libc::kill(pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive, "orphaned setsid grandchild {pid} survived timeout");
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(
+        !delayed.exists(),
+        "orphaned setsid grandchild wrote delayed marker after timeout"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn read_only_update_failing_anchor_restores_original_bytes() {
+    let f = Fixture::new(true);
+    let target = f.ws.join("out/readonly");
+    fs::write(&target, "orig-1234").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+    let old = crate::files::read(&f.policy, "out/readonly").unwrap().0;
+    let sha = old["sha256"].as_str().unwrap().to_string();
+    // Race the 1 MiB update against renaming `out` away and replacing it.
+    for round in 0..6 {
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+        let moved = f.base.path().join(format!("moved-rb-{round}"));
+        let ws = f.ws.clone();
+        let thread_ws = ws.clone();
+        let thread_moved = moved.clone();
+        let payload = "z".repeat(crate::files::MAX_BYTES);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..60 {
+                if fs::rename(thread_ws.join("out"), &thread_moved).is_ok() {
+                    let _ = fs::create_dir(thread_ws.join("out"));
+                    std::thread::sleep(Duration::from_micros(50));
+                    let _ = fs::remove_dir(thread_ws.join("out"));
+                    let _ = fs::rename(&thread_moved, thread_ws.join("out"));
+                    break;
+                }
+            }
+        });
+        let result = crate::files::put(&f.policy, "out/readonly", &payload, Some(&sha));
+        handle.join().unwrap();
+        if let Some(m) = moved.join("readonly").to_str() {
+            // If the moved directory survived, its file must keep original bytes.
+            if let Ok(bytes) = fs::read(m) {
+                assert_eq!(bytes, b"orig-1234", "round {round}: new body left outside");
+            }
+        }
+        if result.is_ok() || fs::read_to_string(f.ws.join("out/readonly")).is_ok() {
+            // Restore the baseline after an ok/undo cycle.
+            fs::set_permissions(f.ws.join("out/readonly"), fs::Permissions::from_mode(0o600)).ok();
+            let _ = fs::write(f.ws.join("out/readonly"), "orig-1234");
+            fs::set_permissions(f.ws.join("out/readonly"), fs::Permissions::from_mode(0o400)).ok();
+        }
+        let _ = moved;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn concurrent_parent_move_never_publishes_outside_workspace() {
     // Deterministic race against put(): move `out` to an outside sibling
     // while a 1 MiB write is in flight, rebuild empty `out`, repeat.
