@@ -141,6 +141,63 @@ fn traversal_symlinks_multiple_links_and_oversize_files_are_refused() {
     assert!(!c.base.path().join("new").exists());
 }
 #[test]
+fn fixed_write_scope_refuses_replaced_directory_and_times_out_cleanly() {
+    let c = Case::new(true, true);
+    let s = c.client();
+    let first = s.put("out/item", "one", None).unwrap();
+    assert_eq!(first["change"], "created");
+    let sha = first["sha256"].as_str().unwrap();
+    assert_eq!(
+        s.put("out/item", "two", Some(sha)).unwrap()["change"],
+        "modified"
+    );
+    assert_eq!(s.read("out/item").unwrap()["content"], "two");
+    // Replace the write scope directory with a symlink to an outside folder.
+    let outside = c.base.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::rename(c.root.join("out"), c.base.path().join("out-original")).unwrap();
+    symlink(&outside, c.root.join("out")).unwrap();
+    assert!(s.put("out/item", "escape", None).is_err());
+    assert!(s.read("out/item").is_err());
+    assert!(!outside.join("item").exists());
+    // A symlinked write scope registered later is also refused.
+    assert!(
+        c.os.register(
+            "bad",
+            &c.root,
+            vec!["otter".into()],
+            vec!["out".into()],
+            true,
+        )
+        .is_err()
+    );
+    // Fixed tool timeout is reported and returns promptly (process group cleared).
+    let backend = s.context().unwrap()["backend"].clone();
+    assert!(
+        matches!(
+            backend.as_str(),
+            Some("macos-sandbox-exec" | "linux-landlock" | "unavailable")
+        ),
+        "unexpected backend {backend}"
+    );
+    if backend != "unavailable" {
+        let c2 = Case::new(true, true);
+        c2.os
+            .permit(
+                "demo",
+                "nap",
+                vec!["/bin/sleep".into(), "5".into()],
+                vec![],
+                1,
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        let r = c2.client().run("nap").unwrap();
+        assert_eq!(r["status"], "timeout", "{r}");
+        assert!(start.elapsed().as_secs() < 4);
+    }
+}
+#[test]
 fn swapped_workspace_is_not_retrusted() {
     let c = Case::new(true, true);
     fs::rename(&c.root, c.base.path().join("old")).unwrap();

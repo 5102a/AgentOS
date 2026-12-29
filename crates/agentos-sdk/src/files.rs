@@ -49,9 +49,21 @@ pub fn directory(p: &Policy, rel: &str) -> Result<PathBuf> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(root_of(p)?)?;
     check(
-        d.canonicalize()? == d && d.is_dir() && d.metadata()?.dev() == p.identity[0],
-        "invalid_write_scope",
+        identity(&dir.metadata()?) == p.identity,
+        "workspace_changed",
     )?;
+    for piece in rel.split('/') {
+        let next = File::from(openat(
+            &dir,
+            piece,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        check(next.metadata()?.dev() == p.identity[0], "different_volume")?;
+        dir = next;
+    }
+    let d = root_of(p)?.join(rel);
+    check(d.canonicalize()? == d && d.is_dir(), "invalid_write_scope")?;
     Ok(d)
 }
 fn parent<'a>(p: &Policy, path: &'a str) -> Result<(File, &'a str)> {
@@ -76,7 +88,9 @@ fn parent<'a>(p: &Policy, path: &'a str) -> Result<(File, &'a str)> {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
-        check(dir.metadata()?.dev() == p.identity[0], "different_volume")?;
+        let st = next.metadata()?;
+        check(st.is_dir() && st.dev() == p.identity[0], "different_volume")?;
+        dir = next;
     }
     Ok((dir, leaf))
 }

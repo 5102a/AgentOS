@@ -47,6 +47,11 @@ pub(crate) fn macos_rules_for_test(policy: &Policy, spec: &Tool) -> Result<Strin
     macos::rules_text(policy, spec)
 }
 pub fn validate(p: &Policy, s: &Tool) -> Result<()> {
+    check(s.argv.len() <= 64, "invalid_tool")?;
+    check(
+        s.argv.iter().all(|a| a.len() <= 4096 && !a.contains('\0')),
+        "invalid_tool",
+    )?;
     let exe = Path::new(s.argv.first().ok_or(Error("invalid_tool"))?);
     let root = files::root_of(p)?;
     check(
@@ -208,6 +213,50 @@ impl Group {
         unsafe {
             libc::kill(-self.0, libc::SIGKILL);
         }
+    }
+    /// Wait until killed group and tracked descendants are gone (or bounded).
+    fn settle(&self, tree: &[i32]) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let pending =
+                tree.iter().any(|&p| Self::alive(p) && !Self::is_zombie(p)) || Self::alive(self.0);
+            if !pending || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn is_zombie(pid: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((_, rest)) = stat.rsplit_once(')')
+                && rest.trim_start().starts_with('Z')
+            {
+                return true;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+            // SAFETY: buffer is valid for the requested size.
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    std::mem::size_of::<libc::proc_bsdinfo>() as i32,
+                )
+            };
+            if n as usize == std::mem::size_of::<libc::proc_bsdinfo>() {
+                // SAFETY: proc_pidinfo initialized the struct on full length.
+                let info = unsafe { info.assume_init() };
+                return info.pbi_status == 5; // SZOMB
+            }
+        }
+        let _ = pid;
+        false
     }
 }
 impl Drop for Group {
