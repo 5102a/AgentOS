@@ -93,10 +93,26 @@ def verify(receipt, context, validator=None):
     ):
         return "cross_task"
 
+    # Every RFC 3339 instant must be a legal calendar value before any comparison;
+    # an illegal one is rejected as "schema" instead of crashing or ranking as a zero value.
+    instants = (
+        receipt["issued_at"],
+        receipt["expires_at"],
+        context.get("now"),
+        lease["acquired_at"],
+        receipt["revoked_at"],
+        lease["released_at"],
+    )
+    if context.get("now") is None or any(_parse_time(value) is None for value in instants if value is not None):
+        return "schema"
     issued_at = _parse_time(receipt["issued_at"])
     expires_at = _parse_time(receipt["expires_at"])
-    now = _parse_time(context["now"])
-    if expires_at <= issued_at or issued_at > now or correlation["sequence"] <= context["last_sequence"]:
+    now = _parse_time(context.get("now"))
+    sequence = correlation["sequence"]
+    last_sequence = context.get("last_sequence")
+    if expires_at <= issued_at or issued_at > now:
+        return "out_of_order"
+    if last_sequence is not None and sequence != last_sequence + 1:
         return "out_of_order"
     if receipt["receipt_id"] in context["seen_receipt_ids"]:
         return "replay"
@@ -106,12 +122,16 @@ def verify(receipt, context, validator=None):
         if not (context.get("accept_revocation") and lease["state"] == "revoked"):
             return "revoked"
 
-    sequence = correlation["sequence"]
     parent_id = correlation["parent_receipt_id"]
+    if parent_id == receipt["receipt_id"]:
+        return "broken_chain"
     if sequence == 1:
         if parent_id is not None or correlation["parent_digest"] is not None:
             return "broken_chain"
     else:
+        last_receipt_id = context.get("last_receipt_id")
+        if last_receipt_id is not None and parent_id != last_receipt_id:
+            return "broken_chain"
         known = context["parents"].get(parent_id)
         if known is None or known != correlation["parent_digest"]:
             return "broken_chain"

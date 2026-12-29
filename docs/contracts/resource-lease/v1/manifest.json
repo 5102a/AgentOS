@@ -4,16 +4,20 @@
   "algorithm": "sha256",
   "files": [
     {
-      "path": "docs/contracts/resource-lease/v1/README.md",
-      "sha256": "sha256:7d2de7677684686e7c2e72d9c0917f5bb86139e333a4e5b49ef477001c93d93d"
+      "path": "docs/contracts/common/correlation-v1.md",
+      "sha256": "sha256:78a0f5c2f1447c81c5dfd2e18fcc97e370619dc0c703102ec0206dd6ff4b0dbf"
     },
     {
-      "path": "docs/contracts/resource-lease/v1/resource-lease.v1.schema.json",
-      "sha256": "sha256:b9facd9ec9df8c1b8beeafe433fdc78455de58b126b5182a487c98d598e84494"
+      "path": "docs/contracts/common/correlation-v1.schema.json",
+      "sha256": "sha256:8763f0229c90264a6ee6c5ea78145c8653b3c225fc2b5faadf38cb636434dd65"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/README.md",
+      "sha256": "sha256:aa3f5281af2dfe206734b829592f1066bd5d52d1ee01fa31c5ed349060146544"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/index.json",
-      "sha256": "sha256:b49090ff21cd9cbd77208d8a7bd0ee1bbf8c3c72dbddfb1ec0cf6a71099a8839"
+      "sha256": "sha256:609bfa26f7ee6c79c299076d545af8e891f68c9c4dfa5143abf83e9eacb9ced0"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-broken-chain-digest.json",
@@ -30,6 +34,14 @@
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-broker-spoof-untrusted.json",
       "sha256": "sha256:41fd5eb4d0b21bbe1e2d11ba261f6b0be84e9b243b4b613ef6eb9054fde24b80"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-chain-fork.json",
+      "sha256": "sha256:d4da0840ce2e1bbf192980234051b5924e3a91f46c9e72c45cbb34fe703c81b3"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-chain-self-loop.json",
+      "sha256": "sha256:7ff30a34bd9e997752b9cb4295d431007aa72209dce6e0bb97279925727f7195"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-cross-project.json",
@@ -80,12 +92,36 @@
       "sha256": "sha256:ee6f991ec78265091dad576dc8b0f235dce9f8ba5e18f8518763aeca3566bd28"
     },
     {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-policy-missing-ref.json",
+      "sha256": "sha256:8386761d676a692554bfb1e66b301822bfbe853c7c269f57393420f25562f694"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-colon-path.json",
+      "sha256": "sha256:d4335405e1d8a263360bee6515173cd399446059c316de9c23287b53c18ae6f6"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-credential.json",
+      "sha256": "sha256:4a9f2f0a41f9c49596fe5c641b6a4e94dfff3ae93f8004b14b60dce4aaf1739e"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-file-url.json",
+      "sha256": "sha256:8e2d82b82d0fb4b1c65d121238fc55be6124ad6e3eb70a4f046833a323bd16fd"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-paren-path.json",
+      "sha256": "sha256:498781982e0e113b34efcb3d3caf80fb6a20f4aa36c3c7cdd48fca260d8121cb"
+    },
+    {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-path.json",
       "sha256": "sha256:e3d46f1e07e5ef1f43d2d602a9cf245f30fb31beecac513d6105d2acedefdb34"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-secret.json",
       "sha256": "sha256:4660c6cb5d77540a8592c967821468c2dd7d6d44b66a28bb22dbf7e0b3248a67"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-windows-drive.json",
+      "sha256": "sha256:86f1c4d551cce83ecf9de7b131393333ef7c3a35e4ed58ad7ea7e09570982301"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-replay.json",
@@ -104,12 +140,32 @@
       "sha256": "sha256:bbc8fd1067c5608c9e1a2fe7319f8c92bd5484ee783492bbadeeaa9b2702da10"
     },
     {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-sequence-gap.json",
+      "sha256": "sha256:b96488c9e94efc1510b70f34d798cf40d2627222425f795636dda6dd13d5bd86"
+    },
+    {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-stale-fencing-token.json",
       "sha256": "sha256:602e4467c724aa49f5ef351ad21b1e0124782f52a741e7dd0ab29c74224a8ef5"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-stale-lease-holder.json",
       "sha256": "sha256:d922cf894ba17e20b5de91fd8ae222a1a906fde3d70016b206f654f4274477a0"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-timestamp-illegal-released.json",
+      "sha256": "sha256:295127a1616af5706b71ce9c4e5f24745046ac027f232860f87931ce137df21c"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-timestamp-illegal-revoked.json",
+      "sha256": "sha256:fb63f23aa4df56793b0b19035751131f9101a52d7f666f8ff0a0e96f5e3db4dc"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-timestamp-illegal.json",
+      "sha256": "sha256:a9685f0fc0f31971f3718fb4d6a17126f8034b6e9a6bbeadec01e3d6f7669b17"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-timestamp-naive-now.json",
+      "sha256": "sha256:e4d93e092b92aa570dc41ff56927a00dbef6f479c02484f4623ad9274e999c43"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/negative-ttl-acquired-drift.json",
@@ -152,12 +208,8 @@
       "sha256": "sha256:ae41b716e9c29b00d30c0e3f4487671f8944c21e44317cc9a7d73a27e359d020"
     },
     {
-      "path": "docs/contracts/common/correlation-v1.schema.json",
-      "sha256": "sha256:66dbec32909bc194da58bab4e1198541e40d6ca8bdb2c51a8a9683bdb30e7a5a"
-    },
-    {
-      "path": "docs/contracts/common/correlation-v1.md",
-      "sha256": "sha256:1c7167bd43e0538d7cbb88a7abeae3f0139ba9e87931493613a6a4a9dfdaf95a"
+      "path": "docs/contracts/resource-lease/v1/resource-lease.v1.schema.json",
+      "sha256": "sha256:b9facd9ec9df8c1b8beeafe433fdc78455de58b126b5182a487c98d598e84494"
     }
   ]
 }

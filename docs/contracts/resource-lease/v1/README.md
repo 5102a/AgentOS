@@ -12,7 +12,7 @@
 | `manifest.json` | 本包核心文件与全部样本的 SHA-256 摘要，离线可复算（回滚锚点） |
 | `fixtures/index.json` | 样本索引：核验上下文 + 每例的预期结果码 |
 | `fixtures/positive-*.json` | 合法正例（有效租约、幂等释放回执、合规撤销回执） |
-| `fixtures/negative-*.json` | 对抗反例（串接、错序、代次倒退、重放、幂等冲突、过期、撤销、未知版本、断链、冒充 broker、越权声称 SDK 权限、未知字段、泄露、TTL 越界、双占、摘要不符） |
+| `fixtures/negative-*.json` | 对抗反例（串接、错序与跳号、分叉挂旧父、自环、非法日历时间戳、代次倒退、重放、幂等冲突、过期、撤销、未知版本、断链、冒充 broker、`policy` 层缺 `policy_ref`、越权声称 SDK 权限、未知字段、路径/凭据泄露、TTL 越界、双占、摘要不符） |
 
 ## 顶层字段
 
@@ -48,6 +48,9 @@ E 的 `status` 只有 `active` / `revoked` 两值，租约生命周期状态放�
 
 ### 接收方必须实现的时间与代次规则（语义级）
 
+- **时间合法性**：`issued_at`、`expires_at`、`revoked_at`（非 null 时）、`lease.acquired_at`、`lease.released_at`（非 null 时）与接收方核验时刻必须是**合法日历** RFC 3339 时刻（真实月/日/时/分/秒且带时区）。任一非法（如 `2027-13-45T99:99:99Z`、`2027-02-30T11:00:00Z` 或缺时区）→ `schema`，**fail-closed：不崩溃、不当作零值或过期处理**，且不进入任何时间比较。
+- **关联链**：上下文提供 `last_sequence` 时必须 `sequence == last_sequence + 1`（回退**与跳号**均 `out_of_order`）；`parent_receipt_id == receipt_id`（自环）、上下文提供 `last_receipt_id` 时 `parent_receipt_id != last_receipt_id`（分叉挂旧父）均 `broken_chain`。
+- `provenance.tier = policy` 时 `policy_ref` 必须非 null（公共 Schema `if/then` 强制），否则 `schema`。
 - `acquired_at == issued_at`，且 `expires_at - issued_at == ttl_seconds`；否则 `ttl_mismatch`。（`expires_at <= issued_at` 仍先按 E 判 `out_of_order`。）
 - **代次防双占**：上下文按 `resource_id` 记录已见最大 `fencing_token` / `generation`，按 `lease_id` 记录已见最大 `fencing_token`。回执值必须**严格大于**这些锚点，否则 `stale_generation`——陈旧持有者无法靠复用旧代次继续占用。
 - **并发双占**：`state=active` 且 `scope.exclusive=true` 时，若与上下文中另一张同 `resource_id`、不同 `lease_id` 的 `active` 租约时间窗口重叠，判 `double_occupancy`。
@@ -65,14 +68,14 @@ E 的 `status` 只有 `active` / `revoked` 两值，租约生命周期状态放�
 | `unknown_version` | `schema_version` / `contract` 不在支持集合（如 `resource-lease/v2`） |
 | `sdk_permission_claim` | `lease.grants_sdk_permission` 声称为 `true`（越权声称替代 SDK 权限） |
 | `unknown_field` | 出现未声明字段（封闭对象被破坏） |
-| `privacy_leak` | 命中防泄露模式（绝对路径、密钥类词、凭据前缀） |
-| `schema` | 其他 Draft 2020-12 结构或跨字段门禁失败（含非受管 `resource_type`、`ttl_seconds` 越界、`sequence>=2` 缺父引用） |
+| `privacy_leak` | 命中公共 `safe_text` 防泄露模式：绝对路径（含 `file:///Users/…`、`path:/Users/…`、`(/Users/…)`、Windows 盘符 `C:\` / `C:/`）、密钥类词、凭据模式（`sk-`、`ghp_`、`xoxb-`、`AKIA…`、`passwd=`） |
+| `schema` | 其他 Draft 2020-12 结构或跨字段门禁失败（含非受管 `resource_type`、`ttl_seconds` 越界、`sequence>=2` 缺父引用、`tier=policy` 缺 `policy_ref`）；`issued_at` / `expires_at` / `revoked_at` / `acquired_at` / `released_at` / 接收方 `now` 不是合法日历 RFC 3339 时刻（含缺时区）时也归此码，**fail-closed，不崩溃** |
 | `cross_task` | `project_id` / `run_id` / `task_id` 与本轮可信上下文不一致 |
-| `out_of_order` | 序号回退、`expires_at <= issued_at` 或 `issued_at` 晚于核验时刻 |
+| `out_of_order` | 上下文提供 `last_sequence` 时 `sequence != last_sequence + 1`（回退或跳号）、`expires_at <= issued_at`、`issued_at` 晚于核验时刻 |
 | `replay` | `receipt_id` 已消费过 |
 | `expired` | 核验时刻 `>= expires_at`，或 `state=expired` 且未放行生命周期回执 |
 | `revoked` | `status=revoked` 或 `revoked_at` 非 null（且未放行撤销回执） |
-| `broken_chain` | 缺父引用、父摘要不符或父回执未知 |
+| `broken_chain` | 自环（`parent_receipt_id == receipt_id`）、缺父引用、父摘要不符、父回执未知，或上下文提供 `last_receipt_id` 时挂载了旧父回执（分叉） |
 | `broker_spoof` | 非 `broker` 层携带 broker 身份，或 `broker` 层身份/摘要不在可信锚点 |
 | `ttl_mismatch` | `acquired_at != issued_at` 或窗口长度不等于 `ttl_seconds` |
 | `lease_not_active` | 消费者要求持有凭证，但 `state != active` |
@@ -97,7 +100,7 @@ E 的 `status` 只有 `active` / `revoked` 两值，租约生命周期状态放�
 
 1. 复算 `manifest.json` 全部摘要，不一致即停用本包。
 2. 用 Draft 2020-12 校验器加载 `resource-lease.v1.schema.json`（外部 `$ref` 指向 `../../common/correlation-v1.schema.json` 的 `$id`），跑 `fixtures/index.json` 全部样本：正例全过，反例按 `expect` 拒收。
-3. 接入方按上表顺序实现语义核验，并提供本轮可信上下文：E 的六项（`project_id` / `run_id` / `task_id`、核验时刻、已消费 `receipt_id`、父回执摘要表、可信 broker 锚点）加本包四项（`resource_anchors`、`lease_anchors`、`idempotency`、`active_leases`），以及按需的 `require_active` / `accept_revocation` / `accept_expiry`。
+3. 接入方按上表顺序实现语义核验，并提供本轮可信上下文：E 的六项（`project_id` / `run_id` / `task_id`、核验时刻、`last_sequence`、已消费 `receipt_id`、父回执摘要表、可信 broker 锚点，以及按需的 `last_receipt_id`）加本包四项（`resource_anchors`、`lease_anchors`、`idempotency`、`active_leases`），以及按需的 `require_active` / `accept_revocation` / `accept_expiry`。
 4. 只展示租约与关联键；**不得把租约当作 SDK 授权或写操作凭证**，不得据 `state=active` 推断任何外部调用已获准。
 5. 保留拒收码与 `receipt_id` 以便复核；不得把原始回执正文外发给无关项目。
 

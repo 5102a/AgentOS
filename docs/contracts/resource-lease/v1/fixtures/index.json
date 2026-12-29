@@ -45,7 +45,11 @@
     },
     {
       "file": "positive-released.json",
-      "expect": "accept"
+      "expect": "accept",
+      "context": {
+        "last_sequence": 1,
+        "last_receipt_id": "rcpt-lease-parent-0001"
+      }
     },
     {
       "file": "positive-revoked.json",
@@ -76,6 +80,16 @@
     {
       "file": "negative-out-of-order-window.json",
       "expect": "out_of_order"
+    },
+    {
+      "file": "negative-sequence-gap.json",
+      "expect": "out_of_order",
+      "context": {
+        "last_sequence": 1,
+        "parents": {
+          "rcpt-lease-parent-0001": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      }
     },
     {
       "file": "negative-stale-fencing-token.json",
@@ -138,11 +152,39 @@
     },
     {
       "file": "negative-broken-chain-digest.json",
-      "expect": "broken_chain"
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
     },
     {
       "file": "negative-broken-chain-unknown-parent.json",
-      "expect": "broken_chain"
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
+    },
+    {
+      "file": "negative-chain-fork.json",
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 2,
+        "last_receipt_id": "rcpt-lease-parent-0002",
+        "parents": {
+          "rcpt-lease-parent-0001": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "rcpt-lease-parent-0002": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      }
+    },
+    {
+      "file": "negative-chain-self-loop.json",
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1,
+        "parents": {
+          "rcpt-lease-neg-self-loop": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      }
     },
     {
       "file": "negative-schema-missing-parent.json",
@@ -161,6 +203,10 @@
       "expect": "sdk_permission_claim"
     },
     {
+      "file": "negative-policy-missing-ref.json",
+      "expect": "schema"
+    },
+    {
       "file": "negative-unknown-field.json",
       "expect": "unknown_field"
     },
@@ -171,6 +217,52 @@
     {
       "file": "negative-privacy-secret.json",
       "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-file-url.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-colon-path.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-paren-path.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-windows-drive.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-credential.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-timestamp-illegal.json",
+      "expect": "schema",
+      "schema_valid": true
+    },
+    {
+      "file": "negative-timestamp-illegal-released.json",
+      "expect": "schema",
+      "schema_valid": true
+    },
+    {
+      "file": "negative-timestamp-illegal-revoked.json",
+      "expect": "schema",
+      "schema_valid": true,
+      "context": {
+        "accept_revocation": true
+      }
+    },
+    {
+      "file": "negative-timestamp-naive-now.json",
+      "expect": "schema",
+      "schema_valid": true,
+      "context": {
+        "now": "2027-01-15T12:00:00"
+      }
     },
     {
       "file": "negative-unknown-resource-type.json",
