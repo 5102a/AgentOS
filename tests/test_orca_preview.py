@@ -119,6 +119,78 @@ class PreviewTests(unittest.TestCase):
                 case["route"][flag] = True
                 self.check(case)
 
+    def test_trusted_scope_is_closed(self):
+        # L1: the coordinator scope is a closed object; unknown fields are overreach
+        # even when the preview would never read them (wallet, credits, proofs).
+        for extra in (
+            {"useG1Credits": True},
+            {"wallet_enabled": True},
+            {"funding": "wallet"},
+            {"paid_fallback": True},
+            {"dispatch": True},
+            {"attestation_expires_at": 900},
+            {"proof": "manual"},
+            {"author_vendor": "google"},
+            {"scope_override": "project"},
+        ):
+            with self.subTest(extra=extra):
+                case = example()
+                case["expected_scope"].update(extra)
+                out = self.check(case)
+                self.assertIn("scope_overreach", out["hard_blockers"])
+                self.assertIsNone(out["candidate"])
+        for lone, value in (("author", "codex"), ("author_model", ASTRA)):
+            case = example()
+            case["expected_scope"][lone] = value
+            self.assertIn("author_or_vendor", self.check(case)["hard_blockers"])
+        case = example()
+        case["expected_scope"].update(author="codex", author_model=ASTRA)
+        self.check(case, True)
+
+    def test_l1_l2_counterexamples_stay_read_only(self):
+        # L2: expired proofs, wallet/funding ambiguity, inexact or unauthorized model
+        # IDs, exhausted concurrency and manual snapshots never yield a candidate.
+        mutations = (
+            (lambda c: c.update(now=1120), "invalid_window"),
+            (lambda c: c.update(now=999), "invalid_window"),
+            (lambda c: c["expected_scope"].update(wallet_enabled=True), "scope_overreach"),
+            (lambda c: c["route"]["selection"].update(funding="wallet"), "policy"),
+            (lambda c: c["route"]["selection"]["planning"].update(useG1Credits=True), "policy"),
+            (lambda c: c.update(verified_catalog=[]), "unverified_pair"),
+            (
+                lambda c: fields(c)[1]["blocked"].update({ASTRA: "并发已耗尽"}),
+                "quota_or_policy",
+            ),
+            (lambda c: fields(c)[4].update(capacity="exhausted"), "quota_or_policy"),
+            (lambda c: fields(c)[3].update(band="exhausted"), "quota_or_policy"),
+            (lambda c: c["route"].update(origin="manual-snapshot"), "history"),
+            (
+                lambda c: c["route"]["execution_blockers"].append("本地快照不可用，仅提供订阅目录建议"),
+                "本地快照不可用，仅提供订阅目录建议",
+            ),
+        )
+        for mutate, code in mutations:
+            with self.subTest(code=code):
+                case = example()
+                mutate(case)
+                out = self.check(case)
+                self.assertIn(code, out["hard_blockers"])
+                self.assertIsNone(out["candidate"])
+                self.assertIs(out["execution_allowed"], False)
+                self.assertIs(out["dispatch"], False)
+        for client, model in (
+            ("omp", "deepseek-v4.1-flash"),
+            ("omp", "deepseek-v4.1-flash-1214"),
+            ("omp", "kimi-k3.2-flash-eco"),
+            ("omp", "kimi-k3.2-flash-eco-1214"),
+            ("agy", "kimi-k3.2-flash-eco"),
+            ("codex", "gpt-6.3-astra-1214"),
+        ):
+            with self.subTest(client=client, model=model):
+                out = self.check(example(client, model))
+                self.assertIn("unsupported_binding", out["hard_blockers"])
+                self.assertIsNone(out["candidate"])
+
     def test_all_hard_and_unknown_blockers(self):
         for b in (
             *HARD,
