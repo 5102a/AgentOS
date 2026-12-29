@@ -1,4 +1,5 @@
 //! Host inventory is passive by default. The agent view projects only scoped capabilities.
+pub mod lease;
 mod network;
 mod storage;
 use crate::{
