@@ -15,6 +15,13 @@ from pathlib import Path
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parent
 LEVELS = ("medium", "high", "xhigh", "max")
+# Gateway prefixes an OMP event may carry. Only these are stripped, and the
+# remainder must still equal a catalog key exactly. Never match by substring.
+PREFIXES = ("astergate-local/", "anthropic-compat/")
+# OpenDesign's 90-day unlimited text pool. Its effort catalog is declared here
+# because a routing profile may ship these models with an empty effort list.
+UNLIMITED = ("deepseek-v4.1-flash-1214", "glm-5.4", "minimax-m4")
+EFFORT_CATALOG = dict.fromkeys(UNLIMITED, LEVELS)
 CHECKS = {
     "验收通过": "pass",
     "验收未通过": "fail",
@@ -23,6 +30,31 @@ CHECKS = {
     "验收退回": "rework",
     "撤销验收": "pending",
 }
+
+
+def bare_model(value):
+    """Strip known gateway prefixes only. An unknown prefix stays and fails."""
+    if not isinstance(value, str):
+        return ""
+    for _ in range(len(PREFIXES)):
+        for prefix in PREFIXES:
+            if value.startswith(prefix):
+                value = value[len(prefix) :]
+                break
+        else:
+            break
+    return value
+
+
+def allowed_efforts(spec, model):
+    """Legal efforts of a bound model. Fail-closed unless the model is one of
+    the OpenDesign unlimited three and the profile declares no effort at all."""
+    efforts = spec.get("efforts")
+    if isinstance(efforts, (list, tuple)) and efforts:
+        return tuple(efforts)
+    if spec.get("client") == "omp" and model in EFFORT_CATALOG:
+        return EFFORT_CATALOG[model]
+    return ()
 
 
 def digest(v):
@@ -208,7 +240,7 @@ def normalize(client, data, catalog):
         if data.get("event") != "message_end":
             return None
         session = data.get("session")
-        model = data.get("model", "").removeprefix("astergate-local/")
+        model = bare_model(data.get("model", ""))
         effort = data.get("effort")
         dirs = [data.get("cwd")]
         tokens = count(data.get("usage"))
@@ -486,7 +518,7 @@ def bind(r, entries, metadata, profile):
     if (
         any(e.get("unsupported") for e in good)
         or len(efforts) != 1
-        or not efforts.issubset(spec["efforts"])
+        or not efforts.issubset(allowed_efforts(spec, model))
         and not (
             all(
                 observed_mode(r["actor"], model, e.get("effort"))

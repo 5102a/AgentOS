@@ -3,7 +3,37 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from receipts import UNLIMITED, bare_model
 from sources import TTL, status
+
+# Five personal tool projects bound to OpenDesign's 90-day unlimited text pool.
+PROJECTS = (
+    "AgentOS",
+    "personal-skills",
+    "aether-desk",
+    "AgentAutomationPlatform",
+    "spatial-workbench",
+)
+POOL = "unlimited"
+EFFORTS = ("medium", "high", "xhigh", "max")
+ROLES = ("primary", "alternate", "retry", "fallback")
+SEAT_FIELDS = frozenset(
+    {
+        "model",
+        "binding",
+        "pool",
+        "slot",
+        "role",
+        "effort",
+        "max_attempts",
+        "fallback_on",
+    }
+)
+CHANNEL_FIELDS = frozenset({"max_attempts", "fallback_on", "retry", "modelFallback"})
+RETRY_FIELDS = frozenset({"enabled", "maxRetries"})
+# Recommendation, admission, execution, return and acceptance stay separate
+# states. Nothing here advances past admission and nothing is ever dispatched.
+STAGES = ("recommended", "admitted", "executing", "returned", "accepted")
 
 
 @dataclass(frozen=True)
@@ -65,6 +95,78 @@ def decision(q, model, now, proof=None):
     ):
         return "未独立确认仅使用会员赠送额度"
     return None
+
+
+def scoped(project):
+    """Only these five projects carry the OpenDesign tightening."""
+    return project in PROJECTS
+
+
+def zero_fallback(channel):
+    """The local AsterGate channel must not retry, fall back or switch models."""
+    if not isinstance(channel, dict) or set(channel) != CHANNEL_FIELDS:
+        return "本地通道字段越权或缺失"
+    if type(channel["max_attempts"]) is not int or channel["max_attempts"] != 1:
+        return "本地通道不允许重试"
+    if not isinstance(channel["fallback_on"], list) or channel["fallback_on"]:
+        return "本地通道不允许回退"
+    retry = channel["retry"]
+    if not isinstance(retry, dict) or set(retry) != RETRY_FIELDS:
+        return "重试配置字段越权或缺失"
+    if (
+        retry["enabled"] is not False
+        or type(retry["maxRetries"]) is not int
+        or retry["maxRetries"] != 0
+    ):
+        return "本地通道不允许重试"
+    if channel["modelFallback"] is not False:
+        return "本地通道不允许模型回退"
+    return None
+
+
+def admit(project, seat, q, now, proof=None, channel=None):
+    """Fail-closed admission of one seat. A denial has no substitute, no
+    downgrade and no paid fallback. Other projects are left untouched."""
+    if not scoped(project):
+        return None
+    if not isinstance(seat, dict) or set(seat) != SEAT_FIELDS:
+        return "席位字段越权或缺失"
+    model = seat["model"]
+    if model not in UNLIMITED:
+        return "模型不在 OpenDesign 无限三模型白名单"
+    if not isinstance(seat["binding"], str) or bare_model(seat["binding"]) != model:
+        return "客户端绑定与白名单型号不精确一致"
+    if seat["pool"] != POOL:
+        return "非无限池或付费池"
+    if seat["slot"] != "omp":
+        return "go02–go05 不得拼池或充当备用"
+    if seat["role"] not in ROLES:
+        return "席位角色未知"
+    if seat["effort"] not in EFFORTS:
+        return "强度不在合法目录"
+    if type(seat["max_attempts"]) is not int or seat["max_attempts"] != 1:
+        return "不允许重试"
+    if not isinstance(seat["fallback_on"], list) or seat["fallback_on"]:
+        return "不允许回退"
+    if channel is not None:
+        denied = zero_fallback(channel)
+        if denied:
+            return denied
+    if not isinstance(q, dict) or q.get("model") not in UNLIMITED:
+        return "预查模型不在无限三模型白名单"
+    return decision(q, seat["binding"], now, proof)
+
+
+def admission(project, seat, q, now, proof=None, channel=None):
+    """Observation only. Reports the admission state and never a dispatch."""
+    reason = admit(project, seat, q, now, proof, channel)
+    return {
+        "project": project,
+        "scoped": scoped(project),
+        "stage": "admitted" if reason is None else "denied",
+        "reason": reason,
+        "dispatch": False,
+    }
 
 
 def describe(q, inv, now, audit=None):

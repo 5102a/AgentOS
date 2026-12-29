@@ -265,6 +265,10 @@ def overlaps(rows):
 
 
 def update(r, args, profile):
+    if args.model:
+        # A gateway-prefixed ID names the same model only when the remainder
+        # equals a catalog key exactly. Never match a shorter or longer name.
+        args.model = receipts.bare_model(args.model)
     if (
         args.effort
         and not args.model
@@ -298,7 +302,8 @@ def update(r, args, profile):
             and not (args.model or args.effort or args.pool)
         )
         if r.get("pool") not in spec["pools"] or (
-            r.get("effort") not in spec["efforts"] and not observed_only
+            r.get("effort") not in receipts.allowed_efforts(spec, r["model"])
+            and not observed_only
         ):
             raise ValueError("请核实实际额度池和思考强度")
     if (
