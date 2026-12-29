@@ -14,6 +14,38 @@ import vela_routes
 from fleet import GO, LABEL, SLOTS, select
 from sources import TTL, number, status
 
+# Frozen deterministic rule version. Bump only with an intentional rule change.
+RULE_VERSION = "quota-advisor-rules/1"
+# One-key kill switch. When enabled, every historical adjustment and estimate
+# is dropped and only the frozen deterministic base rules apply.
+_KILL_SWITCH = {"enabled": False}
+
+
+def set_kill_switch(enabled, cache=None):
+    """Enable or clear the one-key deterministic rollback switch."""
+    _KILL_SWITCH["enabled"] = bool(enabled)
+    if cache is not None:
+        reset_rule_cache(cache)
+    return _KILL_SWITCH["enabled"]
+
+
+def kill_switch_active():
+    return bool(_KILL_SWITCH["enabled"])
+
+
+def deterministic_only_enabled(flag=None):
+    """True when explicit deterministic mode or the kill switch is active."""
+    return kill_switch_active() if flag is None else bool(flag) or kill_switch_active()
+
+
+def reset_rule_cache(cache):
+    """Drop cached scores because rule version or deterministic state changed."""
+    dropped = len(cache) if isinstance(cache, dict) else 0
+    if isinstance(cache, dict):
+        cache.clear()
+    return dropped
+
+
 POOLS = ("codex", "agy", *SLOTS)
 LEVELS = ("medium", "high", "xhigh", "max")
 ASTRA = "gpt-6.3-astra"
@@ -217,6 +249,44 @@ def local_points(fit, margin, delta=0, *, sustained=False, continuity=False):
     )
 
 
+def rule_components(fit, margin, delta=0, *, sustained=False, continuity=False, deterministic=False):
+    """Explicitly separate frozen base points from historical adjustment."""
+    base = round(
+        fit
+        + (6 if sustained else 0)
+        + max(-15, min(8, margin * 0.24))
+        + (2 if continuity else 0),
+        2,
+    )
+    history_delta = 0 if deterministic else round(delta, 2)
+    return {"base_points": base, "history_delta": history_delta}
+
+
+def deterministic_state(deterministic):
+    """Single authoritative deterministic/kill-switch state for every caller."""
+    return deterministic_only_enabled(deterministic)
+
+
+def stable_option_key(p, scores=None):
+    """Strict deterministic tie-breaker independent of dict or input order."""
+    parts = p.get("parts", [])
+    return (
+        ORDER[p["band"]],
+        -(scores[p["id"]] if scores and p.get("id") in scores else p["local"]),
+        tuple(
+            (
+                r.get("model", ""),
+                r.get("client", ""),
+                r.get("pool", ""),
+                r.get("effort", ""),
+                r.get("scope", ""),
+            )
+            for r in parts
+        ),
+        p.get("id", ""),
+    )
+
+
 PRIMARY_POOLS = {"codex", "agy"}
 POLICY_LABEL = {
     "gift": "高难专项优势明显，须确认只扣 Ultra 赠额",
@@ -359,14 +429,23 @@ def gift_guard(plans, scores, *, online=False):
 
 def priority_order(options, scores):
     # Compare original scores within each eligible resource band.
-    return sorted(
-        options,
-        key=lambda p: (ORDER[p["band"]], -(scores[p["id"]] if scores else p["local"])),
-    )
+    return sorted(options, key=lambda p: stable_option_key(p, scores))
 
 
 def add_vela(
-    inv, q, now, task, caps, pools, history, routes, blocked, full, deadline, only
+    inv,
+    q,
+    now,
+    task,
+    caps,
+    pools,
+    history,
+    routes,
+    blocked,
+    full,
+    deadline,
+    only,
+    deterministic=False,
 ):
     """Select a fresh account per model before handing plans to either scorer."""
     lock = task.get("exact", {})
@@ -417,7 +496,7 @@ def add_vela(
         _, slot, info, pool, b, cost = min(available)
         taken.add(slot)
         evidence = history.get(f"{m}/high/{slot}")
-        delta = outcomes.adjustment(evidence, history)
+        delta = 0 if deterministic else outcomes.adjustment(evidence, history)
         deadline = min(deadline, info["until"])
         pools[slot] = pool
         blocked.pop(m, None)
@@ -438,20 +517,34 @@ def add_vela(
                 "recommendation_only": True,
                 "fit": round(fit, 1),
                 "experience_delta": delta,
+                "rule_base_points": rule_components(
+                    fit,
+                    b["pace_margin"],
+                    delta,
+                    deterministic=deterministic,
+                )["base_points"],
                 "week_estimate_pp": round(cost, 3),
                 "short_estimate_pp": vela_routes.short_estimate(probe, cost),
-                "local": round(local_points(fit, b["pace_margin"], delta), 2),
+                "local": round(
+                    local_points(
+                        fit,
+                        b["pace_margin"],
+                        0 if deterministic else delta,
+                    ),
+                    2,
+                ),
                 **b,
             }
         )
     return deadline
 
 
-def build(screen, inv, q, now, profile, text="", focus=None):
+def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None):
     if screen["kind"] not in DEFAULTS or any(
         b != "通用估算，未检查具体项目" for b in screen["blockers"]
     ):
         return None
+    det = deterministic_state(deterministic)
     lock = policy.exact(
         text,
         screen.get("exact", {}).get("model"),
@@ -597,9 +690,13 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                     effort = lock["effort"]
                 group = long_history if sustained else history
                 evidence = group.get(f"{m}/{effort}/{k}") if scope == "full" else None
-                delta = outcomes.adjustment(evidence, group)
-                short_cost = outcomes.estimate(evidence, "short_pp", cost * 2)
-                cost = outcomes.estimate(evidence, "week_pp", cost)
+                delta = 0 if det else outcomes.adjustment(evidence, group)
+                short_cost = (
+                    cost * 2
+                    if det
+                    else outcomes.estimate(evidence, "short_pp", cost * 2)
+                )
+                cost = cost if det else outcomes.estimate(evidence, "week_pp", cost)
                 flexible = bool(
                     screen.get("assessment") and k in PRIMARY_POOLS and not sustained
                 )
@@ -655,7 +752,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                 score = local_points(
                     fit,
                     b["pace_margin"],
-                    delta,
+                    0 if det else delta,
                     sustained=sustained,
                     continuity=task["current"] == client,
                 )
@@ -667,6 +764,14 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                     "scope": scope,
                     "fit": round(fit, 1),
                     "experience_delta": delta,
+                    "rule_base_points": rule_components(
+                        fit,
+                        b["pace_margin"],
+                        delta,
+                        sustained=sustained,
+                        continuity=task["current"] == client,
+                        deterministic=det,
+                    )["base_points"],
                     "week_estimate_pp": cost,
                     "short_estimate_pp": short_cost if "short" in pools[k] else None,
                     "local": round(score, 2),
@@ -689,7 +794,11 @@ def build(screen, inv, q, now, profile, text="", focus=None):
                 and long_task(task)
                 and lock.get("effort", PERSISTENT) == PERSISTENT
             ):
-                reserve = persistent_prior(rows, task["size"], full, task["tags"])
+                reserve = (
+                    full
+                    if det
+                    else persistent_prior(rows, task["size"], full, task["tags"])
+                )
                 extended = option("full", reserve, sustained=True)
                 if extended:
                     extended["budget_basis"] = (
@@ -723,6 +832,7 @@ def build(screen, inv, q, now, profile, text="", focus=None):
             full,
             deadline,
             screen.get("vela_slot"),
+            deterministic=det,
         )
         data = inv.get("gift_advice")
         gift = ultra_gift.candidate(
@@ -791,6 +901,9 @@ def build(screen, inv, q, now, profile, text="", focus=None):
     if any(r["effort"] == PERSISTENT for r in routes):
         history.update(long_history)
     state = {
+        "rule_version": RULE_VERSION,
+        "deterministic": det,
+        "kill_switch": kill_switch_active(),
         "task": task,
         "capabilities": {
             m: {
@@ -833,6 +946,8 @@ def build(screen, inv, q, now, profile, text="", focus=None):
 def fingerprint(state, q):
     # The binding, eligibility and all windows are rechecked on every cache hit.
     key = [
+        state.get("rule_version", RULE_VERSION),
+        bool(state.get("deterministic")),
         "vela-planning-v2"
         if any(r["client"] == "vela" for p in state["options"] for r in p["parts"])
         else "strong-first-v1",
@@ -934,8 +1049,9 @@ def compare(
     focus=None,
     allow=False,
     force=False,
+    deterministic=None,
 ):
-    snapshot = build(screen, inv, q, now, profile, text, focus)
+    snapshot = build(screen, inv, q, now, profile, text, focus, deterministic)
     if not snapshot:
         return {
             "source": "不参与评分",
@@ -956,6 +1072,9 @@ def compare(
         "wait": scores.get("wait"),
         "until": deadline,
         "snapshot": state,
+        "rule_version": state["rule_version"],
+        "deterministic": state["deterministic"],
+        "kill_switch": state["kill_switch"],
     }
     if deadline <= int(time.time()):
         return {"source": "数据到期", "reason": "等待刷新", "plans": []}

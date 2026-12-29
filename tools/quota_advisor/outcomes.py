@@ -12,6 +12,8 @@ from sources import TTL, number, private, stamp, status
 POOLS = ("codex", "agy", *SLOTS)
 FIELDS = ("week", "short")
 FINAL = ("pass", "fail")
+# Frozen history-calibration rule version, separate from deterministic base rules.
+HISTORY_RULE_VERSION = "outcomes-history/1"
 
 
 def arguments(sub, identifier, kinds, focus, levels):
@@ -427,8 +429,8 @@ def stats(rows, kind, size, tags):
     return out
 
 
-def adjustment(stat, history):
-    if not stat or stat["n"] < 3:
+def adjustment(stat, history, *, deterministic=False):
+    if deterministic or not stat or stat["n"] < 3:
         return 0
     n = stat["n"]
     weight = n / (n + 8)
@@ -443,8 +445,8 @@ def adjustment(stat, history):
     return round(max(-10, min(8, delta * weight)), 2)
 
 
-def estimate(stat, field, prior):
-    if not stat or stat[field + "_n"] < 3:
+def estimate(stat, field, prior, *, deterministic=False):
+    if deterministic or not stat or stat[field + "_n"] < 3:
         return prior
     n = stat[field + "_n"]
     return round(max(prior * 0.5, (prior * 5 + n * stat[field]) / (5 + n)), 3)

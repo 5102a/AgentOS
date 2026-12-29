@@ -59,6 +59,7 @@ PART_FIELDS = [
     "week_estimate_pp",
     "short_estimate_pp",
     "experience_delta",
+    "rule_base_points",
     "capacity",
 ]
 ACTUAL_FIELDS = [
@@ -173,6 +174,10 @@ def record(result, task, args, q, at, elapsed, origin):
         "tags": features.get("tags", []),
         "axes": features.get("axes", []),
         "blocked": {} if trial else s.get("blocked", snapshot.get("blocked", {})),
+        **compact(
+            snapshot,
+            ("rule_version", "deterministic", "kill_switch"),
+        ),
         "quota": {
             k: compact(v, ("state", "week", "short", "reset", "short_reset", "at"))
             for k, v in q.items()
