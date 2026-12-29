@@ -230,6 +230,33 @@ class AdversarialTests(unittest.TestCase):
         del context["now"]
         self.assertEqual(V.verify(self.base, context, self.validator), "schema")
 
+    def test_strict_timestamp_format_and_overflow(self):
+        bad = (
+            "2027-01-15 12:00:00+00:00",
+            "2027-01-15t12:00:00Z",
+            "0001-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-00:01",
+            "0001-01-01T00:00:00+23:59",
+            "9999-12-31T23:59:59-23:59",
+        )
+        for value in bad:
+            with self.subTest(value=value):
+                self.assertIsNone(V._parse_time(value))
+                self.assertEqual(V.verify(self.receipt(issued_at=value), self.context(), self.validator), "schema")
+                self.assertEqual(V.verify(self.receipt(expires_at=value), self.context(), self.validator), "schema")
+                self.assertEqual(V.verify(self.receipt(status="revoked", revoked_at=value), self.context(accept_revocation=True), self.validator), "schema")
+                self.assertEqual(V.verify(self.receipt(lease={"acquired_at": value}), self.context(), self.validator), "schema")
+                self.assertEqual(V.verify(self.receipt(lease={"state": "released", "released_at": value}), self.context(), self.validator), "schema")
+                self.assertEqual(V.verify(self.base, self.context(now=value), self.validator), "schema")
+
+    def test_illegal_last_sequence(self):
+        for value in (False, True, 1.0, "0", -1, [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(V.verify(self.base, self.context(last_sequence=value), self.validator), "schema")
+        self.assertEqual(V.verify(self.base, self.context(last_sequence=None), self.validator), "accept")
+        self.assertEqual(V.verify(self.base, self.context(last_sequence=0), self.validator), "accept")
+        self.assertEqual(V.verify(self.receipt(correlation={"sequence": 2, "parent_receipt_id": "rcpt-lease-parent-0001", "parent_digest": "sha256:" + "2" * 64}), self.context(last_sequence=1), self.validator), "accept")
+
     def test_path_and_credential_bypasses(self):
         texts = (
             "file:///Users/example/workspace/lease.log",

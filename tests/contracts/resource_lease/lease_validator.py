@@ -110,6 +110,8 @@ def verify(receipt, context, validator=None):
     now = _parse_time(context.get("now"))
     sequence = correlation["sequence"]
     last_sequence = context.get("last_sequence")
+    if last_sequence is not None and (not isinstance(last_sequence, int) or isinstance(last_sequence, bool) or last_sequence < 0):
+        return "schema"
     if expires_at <= issued_at or issued_at > now:
         return "out_of_order"
     if last_sequence is not None and sequence != last_sequence + 1:

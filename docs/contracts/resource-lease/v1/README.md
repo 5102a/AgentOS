@@ -48,8 +48,8 @@ E 的 `status` 只有 `active` / `revoked` 两值，租约生命周期状态放�
 
 ### 接收方必须实现的时间与代次规则（语义级）
 
-- **时间合法性**：`issued_at`、`expires_at`、`revoked_at`（非 null 时）、`lease.acquired_at`、`lease.released_at`（非 null 时）与接收方核验时刻必须是**合法日历** RFC 3339 时刻（真实月/日/时/分/秒且带时区）。任一非法（如 `2027-13-45T99:99:99Z`、`2027-02-30T11:00:00Z` 或缺时区）→ `schema`，**fail-closed：不崩溃、不当作零值或过期处理**，且不进入任何时间比较。
-- **关联链**：上下文提供 `last_sequence` 时必须 `sequence == last_sequence + 1`（回退**与跳号**均 `out_of_order`）；`parent_receipt_id == receipt_id`（自环）、上下文提供 `last_receipt_id` 时 `parent_receipt_id != last_receipt_id`（分叉挂旧父）均 `broken_chain`。
+- **时间合法性**：`issued_at`、`expires_at`、`revoked_at`（非 null 时）、`lease.acquired_at`、`lease.released_at`（非 null 时）与接收方核验时刻必须是**合法日历** RFC 3339 时刻：格式严格（大写 `T`、无空格、显式 `Z` 或 `±HH:MM` 时区），且真实月/日/时/分/秒并在 `datetime` 可表示范围内。任一非法（如 `2027-13-45T99:99:99Z`、`2027-02-30T11:00:00Z`、`2027-01-15 12:00:00+00:00`、缺时区，或 `0001-01-01T00:00:00+00:01` 这类时区偏移越界极值）→ `schema`，**fail-closed：不崩溃、不当作零值或过期处理**，且不进入任何时间比较。
+- **关联链**：上下文提供 `last_sequence` 时它必须是 `>= 0` 的整数（`bool`、浮点、字符串、负数一律 `schema`），且必须 `sequence == last_sequence + 1`（回退**与跳号**均 `out_of_order`）；`parent_receipt_id == receipt_id`（自环）、上下文提供 `last_receipt_id` 时 `parent_receipt_id != last_receipt_id`（分叉挂旧父）均 `broken_chain`。
 - `provenance.tier = policy` 时 `policy_ref` 必须非 null（公共 Schema `if/then` 强制），否则 `schema`。
 - `acquired_at == issued_at`，且 `expires_at - issued_at == ttl_seconds`；否则 `ttl_mismatch`。（`expires_at <= issued_at` 仍先按 E 判 `out_of_order`。）
 - **代次防双占**：上下文按 `resource_id` 记录已见最大 `fencing_token` / `generation`，按 `lease_id` 记录已见最大 `fencing_token`。回执值必须**严格大于**这些锚点，否则 `stale_generation`——陈旧持有者无法靠复用旧代次继续占用。
