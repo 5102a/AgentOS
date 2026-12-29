@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from statistics import median
 
+import hybrid
 import outcomes
 import planning
 import policy
@@ -117,6 +118,33 @@ def parse_label(label):
     return parts
 
 
+def rule_markers(snapshot, selection_result, hybrid_result):
+    """Always record rule version and deterministic/kill-switch state."""
+    sources = (snapshot, selection_result, hybrid_result)
+    found = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("rule_version", "deterministic", "kill_switch"):
+            if key not in found and source.get(key) is not None:
+                found[key] = source[key]
+    active = hybrid.kill_switch_active()
+    kill = found.get("kill_switch")
+    kill = kill if isinstance(kill, bool) else active
+    kill = kill or active
+    det = found.get("deterministic")
+    det = det if isinstance(det, bool) else kill
+    det = det or kill
+    version = found.get("rule_version")
+    if not isinstance(version, str) or not version:
+        version = hybrid.RULE_VERSION
+    return {
+        "rule_version": version,
+        "deterministic": det,
+        "kill_switch": kill,
+    }
+
+
 def record(result, task, args, q, at, elapsed, origin):
     h = result.get("hybrid", {})
     s = result.get("selection", {})
@@ -174,10 +202,7 @@ def record(result, task, args, q, at, elapsed, origin):
         "tags": features.get("tags", []),
         "axes": features.get("axes", []),
         "blocked": {} if trial else s.get("blocked", snapshot.get("blocked", {})),
-        **compact(
-            snapshot,
-            ("rule_version", "deterministic", "kill_switch"),
-        ),
+        **rule_markers(snapshot, s, h),
         "quota": {
             k: compact(v, ("state", "week", "short", "reset", "short_reset", "at"))
             for k, v in q.items()

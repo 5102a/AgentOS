@@ -260,13 +260,36 @@ def options(state, request):
     return list(teams.values())
 
 
+def _tie_key(p):
+    return (
+        tuple(
+            (
+                r.get("model", ""),
+                r.get("client", ""),
+                r.get("pool", ""),
+                r.get("effort", ""),
+                r.get("scope", ""),
+                r.get("account", ""),
+            )
+            for r in p.get("parts", [])
+        ),
+        p.get("label", ""),
+        p.get("id", ""),
+    )
+
+
 def rank(plans, request, scores):
     def key(p):
         parts = p["parts"]
         fit = sum(r["fit"] for r in parts) / len(parts)
         room = min(r["pace_margin"] for r in parts)
         metric = {"fit": fit, "conserve": room}.get(request["strategy"], p["local"])
-        return hybrid.ORDER[p["band"]], -scores.get(p.get("id"), metric), -p["local"]
+        return (
+            hybrid.ORDER[p["band"]],
+            -scores.get(p.get("id"), metric),
+            -p["local"],
+            _tie_key(p),
+        )
 
     ranked = sorted(plans, key=key)
     # Resolve bounded disagreements for a single Go specialist. Never promote

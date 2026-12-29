@@ -24,9 +24,10 @@ RFC3339 = re.compile(
     r"(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
 )
 UNSAFE_PATTERNS = (
-    re.compile(r"(?:^|[^A-Za-z0-9._~-])/(Users|users|home|private|var|tmp|opt|etc|Volumes|volumes)/"),
+    re.compile(r"(?:^|[^A-Za-z0-9._~-])/(Users|users|home|private|var|tmp|opt|etc|srv|Volumes|volumes)/"),
     re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"),
     re.compile(r"~/"),
+    re.compile(r"file://", re.IGNORECASE),
     re.compile(
         r"[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]"
         r"|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]"
@@ -65,9 +66,30 @@ def safe_text(value):
     return value
 
 
+def _checked_text(value, name, *, optional=False):
+    """Fail-closed safe_text validation: leaks or bad types raise ValueError."""
+    if value is None and optional:
+        return None
+    if not isinstance(value, str) or not 1 <= len(value) <= 200:
+        raise ValueError("invalid " + name)
+    if any(p.search(value) for p in UNSAFE_PATTERNS):
+        raise ValueError("privacy leak in " + name)
+    return value
+
+
+def _strict_bool(value, name):
+    if not isinstance(value, bool):
+        raise ValueError("invalid " + name)
+    return value
+
+
 def policy_ref(rule_version):
     """Normalize a rule version into a contract identifier."""
-    normalized = re.sub(r"[^a-z0-9._-]+", "-", str(rule_version).lower()).strip("-")
+    if rule_version is None:
+        rule_version = hybrid.RULE_VERSION
+    if not isinstance(rule_version, str):
+        raise ValueError("invalid rule_version")
+    normalized = re.sub(r"[^a-z0-9._-]+", "-", rule_version.lower()).strip("-")
     normalized = normalized[:64]
     if len(normalized) < 2 or not IDENTIFIER.fullmatch(normalized):
         normalized = "quota-advisor-rules-v1"
@@ -98,6 +120,8 @@ def _valid_time(value):
 def _identifier(value, name):
     if not isinstance(value, str) or not 2 <= len(value) <= 64 or not IDENTIFIER.fullmatch(value):
         raise ValueError("invalid " + name)
+    if any(p.search(value) for p in UNSAFE_PATTERNS):
+        raise ValueError("privacy leak in " + name)
     return value
 
 
@@ -146,21 +170,35 @@ def build(
         _identifier(parent_receipt_id, "parent_receipt_id")
         if not isinstance(parent_digest, str) or not SHA256.fullmatch(parent_digest):
             raise ValueError("invalid parent_digest")
-    version = rule_version or hybrid.RULE_VERSION
+    deterministic = _strict_bool(deterministic, "deterministic")
+    kill_switch = _strict_bool(kill_switch, "kill_switch")
+    if isinstance(rule_version, bool) or (
+        rule_version is not None and not isinstance(rule_version, str)
+    ):
+        raise ValueError("invalid rule_version")
+    _checked_text(rule_version, "rule_version", optional=True)
+    version = hybrid.RULE_VERSION if rule_version is None else rule_version
+    if not version:
+        raise ValueError("invalid rule_version")
     ref = policy_ref(version)
+    if not isinstance(execution_blockers, (list, tuple)):
+        raise ValueError("invalid execution_blockers")
     blockers = []
     for item in (DEFAULT_BLOCKER, *execution_blockers):
-        clean = safe_text(item)
-        if clean is not None and clean not in blockers:
+        clean = _checked_text(item, "execution_blockers")
+        if clean not in blockers:
             blockers.append(clean)
     for marker in (
         f"rule_version={ref}",
         f"kill_switch={'on' if kill_switch else 'off'}",
         f"deterministic_only={'true' if deterministic or kill_switch else 'false'}",
     ):
-        clean = safe_text(marker)
-        if clean is not None and clean not in blockers:
+        clean = _checked_text(marker, "execution_blockers")
+        if clean not in blockers:
             blockers.append(clean)
+    if refusal_code is not None and refusal_code not in REFUSAL_CODES:
+        raise ValueError("invalid refusal_code")
+    detail = _checked_text(refusal_detail, "refusal_detail", optional=True)
     refusals = []
     if admission_status in ("rejected", "wait"):
         code = refusal_code
@@ -168,14 +206,8 @@ def build(
             code = "admission_shortfall" if admission_status == "rejected" and shortfall else (
                 "wait" if admission_status == "wait" else "policy"
             )
-        if code not in REFUSAL_CODES:
-            raise ValueError("invalid refusal_code")
-        detail = safe_text(refusal_detail) if refusal_detail is not None else None
         refusals.append({"code": code, "detail": detail})
     elif refusal_code is not None:
-        if refusal_code not in REFUSAL_CODES:
-            raise ValueError("invalid refusal_code")
-        detail = safe_text(refusal_detail) if refusal_detail is not None else None
         refusals.append({"code": refusal_code, "detail": detail})
     receipt = {
         "schema_version": SCHEMA_VERSION,
@@ -222,27 +254,81 @@ def build(
     return receipt
 
 
+def _int_shortfall(value, default):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if isinstance(value, float) and (not value == value or value in (float("inf"), float("-inf"))):
+        return default
+    return max(0, min(8, int(value)))
+
+
+def _route_markers(result):
+    """Resolve rule_version/deterministic/kill_switch from route state or live state."""
+    active = hybrid.kill_switch_active()
+    kill = result.get("kill_switch")
+    kill = _strict_bool(kill, "kill_switch") if kill is not None else active
+    kill = kill or active
+    det = result.get("deterministic")
+    det = _strict_bool(det, "deterministic") if det is not None else kill
+    det = det or kill
+    version = result.get("rule_version")
+    if version is None:
+        version = hybrid.RULE_VERSION
+    if isinstance(version, bool) or not isinstance(version, str):
+        raise ValueError("invalid rule_version")
+    _checked_text(version, "rule_version")
+    return version, det, kill
+
+
 def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, expires_at, **kw):
     """Map a hybrid.compare/selection result onto a closed decision receipt."""
-    if isinstance(result, dict) and "selection" in result:
-        result = result["selection"]
-    plans = (result or {}).get("plans") or (result or {}).get("candidates") or []
-    selected = (result or {}).get("selected")
-    admitted = bool(plans) and (selected is None or bool(selected))
-    status = (result or {}).get("status")
-    if admitted and status != "wait":
-        admission = "admitted"
-        recommendation = "recommended" if (result or {}).get("first") or selected else "conditional"
+    source = result if isinstance(result, dict) else {}
+    nested = source.get("selection")
+    if isinstance(nested, dict):
+        merged = {**source, **nested}
+        for key in ("rule_version", "deterministic", "kill_switch"):
+            if merged.get(key) is None and source.get(key) is not None:
+                merged[key] = source[key]
+        result = merged
+    else:
+        result = source
+    plans = result.get("plans") or result.get("candidates") or []
+    selected = result.get("selected")
+    status = result.get("status")
+    first = result.get("first")
+    declared = result.get("shortfall")
+    if status == "wait":
+        admission = "wait"
+    elif status in ("partial", "incompatible", "rejected"):
+        admission = "rejected"
+    elif status in (None, "ok"):
+        if selected is not None:
+            admitted = bool(selected)
+        else:
+            admitted = bool(first)
+        admission = "admitted" if admitted and plans else "rejected"
+    else:
+        admission = "rejected"
+    if admission == "admitted" and _int_shortfall(declared, 0):
+        admission = "rejected"
+    if admission == "admitted":
+        recommendation = "recommended" if first or selected else "conditional"
         basis = "screened" if recommendation == "recommended" else "conditional"
         code, detail, shortfall = None, None, 0
     else:
-        admission = "wait" if status == "wait" else "rejected"
         recommendation = "hold"
         basis = "none"
-        shortfall = int((result or {}).get("shortfall") or (0 if plans else 1))
-        shortfall = max(0, min(8, shortfall))
+        missing = _int_shortfall(declared, 0)
+        if not missing:
+            missing = 1
+        shortfall = missing
         code = "wait" if admission == "wait" else "admission_shortfall"
-        detail = safe_text((result or {}).get("reason"))
+        detail = result.get("reason")
+        detail = detail if isinstance(detail, str) else None
+    version, deterministic, kill = _route_markers(result)
+    kw.pop("rule_version", None)
+    kw.pop("deterministic", None)
+    kw.pop("kill_switch", None)
     return build(
         project_id=project_id,
         run_id=run_id,
@@ -256,9 +342,9 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
         shortfall=shortfall,
         refusal_code=code,
         refusal_detail=detail,
-        rule_version=(result or {}).get("rule_version") or hybrid.RULE_VERSION,
-        deterministic=bool((result or {}).get("deterministic")),
-        kill_switch=bool((result or {}).get("kill_switch")),
+        rule_version=version,
+        deterministic=deterministic,
+        kill_switch=kill,
         **kw,
     )
 

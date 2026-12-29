@@ -374,6 +374,17 @@ def same_focus(r, tags):
     return not focus or focus in tags
 
 
+def _sample_order(r):
+    """Stable secondary keys keep equal-end history rows order-independent."""
+    return (
+        r["end"],
+        str(r.get("id", "")),
+        str(r.get("task_id", "")),
+        str(r.get("task", "")),
+        json.dumps(r, sort_keys=True, ensure_ascii=False, default=str),
+    )
+
+
 def stats(rows, kind, size, tags):
     groups = {}
     for r in rows:
@@ -387,7 +398,7 @@ def stats(rows, kind, size, tags):
         groups.setdefault((r["model"], r["effort"], r["pool"]), []).append(r)
     out = {}
     for (model, effort, pool), samples in groups.items():
-        recent = sorted(samples, key=lambda v: v["end"])[-30:]
+        recent = sorted(samples, key=_sample_order)[-30:]
         good = [r for r in recent if r["result"] == "pass"]
         # External repairs count for acceptance but not solo delivery estimates.
         solo = [r for r in good if not r.get("external_reworks")]

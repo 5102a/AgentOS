@@ -4,16 +4,21 @@ import copy
 import hashlib
 import json
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decision_receipt as dr
 import hybrid
 import outcomes
 import policy
+import route_log
+import selection
 
 SAFE = [
     re.compile(r"(?:^|[^A-Za-z0-9._~-])/(Users|users|home|private|var|tmp|opt|etc|Volumes|volumes)/"),
@@ -314,6 +319,571 @@ class Baseline(unittest.TestCase):
         self.assertFalse(denied["decision"]["execution_allowed"])
         self.assertIn(denied["decision"]["admission"]["status"], ("rejected", "wait"))
         self.assertTrue(denied["decision"]["refusal_reasons"])
+
+
+class Adversarial(unittest.TestCase):
+    """Adversarial regression probes for B1-B3 (synthetic inputs only)."""
+
+    def setUp(self):
+        hybrid.set_kill_switch(False)
+        self.addCleanup(hybrid.set_kill_switch, False)
+        self.now = 1_800_000_000
+        self.inv = {
+            "clients": {
+                "codex": {"matches": True, "model": hybrid.ASTRA},
+                "agy": {"matches": True, "model": "gemini-4-neon-high"},
+            }
+        }
+        self.q = {
+            "codex": {
+                "week": 90,
+                "ttl": 120,
+                "at": self.now,
+                "reset": self.now + 9000,
+                "short": 90,
+                "short_reset": self.now + 6000,
+            },
+            "agy": {
+                "week": 90,
+                "ttl": 120,
+                "at": self.now,
+                "reset": self.now + 9000,
+                "short": 90,
+                "short_reset": self.now + 6000,
+            },
+        }
+        self.profile = {
+            "review_at": self.now + 10000,
+            "models": {
+                hybrid.ASTRA: {
+                    "client": "codex",
+                    "bindings": [hybrid.ASTRA],
+                    "pools": ["codex"],
+                    "scores": dict.fromkeys(hybrid.AXES, 80),
+                    "efforts": list(hybrid.LEVELS),
+                },
+                "gemini-4-neon": {
+                    "client": "agy",
+                    "bindings": ["gemini-4-neon-high"],
+                    "pools": ["agy"],
+                    "scores": dict.fromkeys(hybrid.AXES, 78),
+                    "efforts": ["medium", "high", "xhigh"],
+                },
+            },
+        }
+        self.screen = policy.suggest("build", self.inv, self.q, self.now, screening=True)
+
+    def history_rows(self, n=6, effort="high"):
+        row = {
+            "kind": "build",
+            "size": "medium",
+            "model": hybrid.ASTRA,
+            "pool": "codex",
+            "effort": effort,
+            "result": "pass",
+            "reworks": 0,
+            "end": 100,
+            "active_seconds": 900,
+            "week_pp": 8,
+            "short_pp": 14,
+        }
+        return [{**row, "task": str(i)} for i in range(n)]
+
+    def compare(self, profile=None, cache=None, **kw):
+        return hybrid.compare(
+            self.screen,
+            self.inv,
+            self.q,
+            self.now,
+            self.profile if profile is None else profile,
+            {} if cache is None else cache,
+            Path("."),
+            text=kw.pop("text", "实现常规功能"),
+            **kw,
+        )
+
+    def receipt(self, result, **kw):
+        return dr.from_route(
+            result,
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+            **kw,
+        )
+
+    def test_b1_dirty_cache_ignored_under_deterministic_and_kill_switch(self):
+        pure = self.compare(
+            profile={**self.profile, "outcomes": []}, deterministic=True
+        )
+        pure_parts = [p["parts"] for p in pure["plans"]]
+        self.assertTrue(pure_parts)
+        for flag in ("deterministic", "kill"):
+            for round_ in range(3):
+                if flag == "kill":
+                    hybrid.set_kill_switch(True)
+                state, deadline = hybrid.build(
+                    self.screen,
+                    self.inv,
+                    self.q,
+                    self.now,
+                    {**self.profile, "outcomes": self.history_rows()},
+                    "实现常规功能",
+                    deterministic=True if flag == "deterministic" else None,
+                )
+                key = hybrid.fingerprint(state, self.q)
+                dirty = {
+                    key: {
+                        "at": self.now,
+                        "scores": {
+                            **{p["id"]: 1 for p in state["options"]},
+                            "wait": 98,
+                        },
+                    }
+                }
+                if len(state["options"]) == 2:
+                    dirty[key]["scores"] = {"p1": 1, "p2": 1, "wait": 98}
+                cache = dict(dirty)
+                calls = []
+                with patch.object(
+                    hybrid.decision,
+                    "request",
+                    side_effect=lambda *a, **k: calls.append(1) or {},
+                ):
+                    source, scores = hybrid.score(
+                        state,
+                        deadline,
+                        cache,
+                        self.now,
+                        Path("."),
+                        True,
+                        True,
+                        self.q,
+                    )
+                self.assertEqual(calls, [])
+                self.assertEqual(scores, {})
+                self.assertNotIn("缓存", source)
+                self.assertEqual(cache, dirty)
+                result = self.compare(
+                    profile={**self.profile, "outcomes": self.history_rows()},
+                    cache=cache,
+                    **(
+                        {"deterministic": True}
+                        if flag == "deterministic"
+                        else {"deterministic": None}
+                    ),
+                )
+                self.assertEqual([p["parts"] for p in result["plans"]], pure_parts)
+                for part in result["plans"][0]["parts"]:
+                    self.assertEqual(part["experience_delta"], 0)
+                    self.assertEqual(part["local"], part["rule_base_points"])
+            hybrid.set_kill_switch(False)
+
+    def test_b1_bad_cache_entries_are_ignored(self):
+        state, deadline = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+        )
+        key = hybrid.fingerprint(state, self.q)
+        for bad in (
+            "not-a-dict",
+            {"at": self.now, "scores": None},
+            {"at": self.now, "scores": {"p1": "x", "wait": 1}},
+            {"at": self.now, "scores": {"p1": float("nan"), "p2": 1, "wait": 1}},
+            {"at": self.now, "scores": {"p1": 1, "p2": 1, "wait": 1}},
+            {"at": "bad", "scores": {"p1": 60, "p2": 35, "wait": 5}},
+        ):
+            cache = {key: bad}
+            with patch.object(
+                hybrid.decision, "request", side_effect=AssertionError
+            ):
+                source, scores = hybrid.score(
+                    state, deadline, cache, self.now, Path("."), False, False, self.q
+                )
+            self.assertNotIn("缓存", source)
+            self.assertEqual(scores, {})
+
+    def test_b1_epoch_invalidates_stale_write_and_concurrent_clear(self):
+        state, deadline = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+        )
+        cache = {}
+        started = []
+        result = {}
+
+        def scorer(root, snap, until):
+            started.append(hybrid.cache_epoch())
+            hybrid.set_kill_switch(True, cache)
+            return {p["id"]: 10 for p in snap["options"]}
+
+        with patch.object(hybrid.decision, "request", side_effect=scorer):
+            source, scores = hybrid.score(
+                state, deadline, cache, self.now, Path("."), True, True, self.q
+            )
+        self.assertEqual(scores, {})
+        self.assertEqual(cache, {})
+        self.assertNotIn("缓存", source)
+
+        # A concurrent cache clear between lookup and post-score use must not raise.
+        cache2 = {}
+        state2, deadline2 = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+        )
+        key = hybrid.fingerprint(state2, self.q)
+        cache2[key] = {
+            "at": self.now,
+            "scores": {"p1": 60, "p2": 35, "wait": 5},
+        }
+
+        def clear_and_return(root, snap, until):
+            cache2.clear()
+            return {"p1": 60, "p2": 35, "wait": 5}
+
+        with patch.object(hybrid.decision, "request", side_effect=clear_and_return):
+            res = self.compare(cache=cache2, allow=True, force=True)
+        self.assertTrue(res["plans"])
+
+    def test_b1_task_isolation_in_fingerprint(self):
+        screen_a = {**self.screen, "project": "proj-a", "task": "task-a"}
+        screen_b = {**self.screen, "project": "proj-a", "task": "task-b"}
+        a, _ = hybrid.build(screen_a, self.inv, self.q, self.now, self.profile)
+        b, _ = hybrid.build(screen_b, self.inv, self.q, self.now, self.profile)
+        self.assertNotEqual(
+            hybrid.fingerprint(a, self.q), hybrid.fingerprint(b, self.q)
+        )
+
+    def test_b2_persistent_floor_short_window_and_rule_baseline(self):
+        self.q["codex"]["short"] = 24
+        self.q["codex"]["short_reset"] = self.now + 8000
+        self.profile["models"][hybrid.ASTRA]["efforts"] = [*hybrid.LEVELS, "persistent"]
+        for det in (None, True):
+            state, _ = hybrid.build(
+                self.screen,
+                self.inv,
+                self.q,
+                self.now,
+                self.profile,
+                "",
+                focus="iterative",
+                deterministic=det,
+            )
+            efforts = [
+                p["parts"][0]["effort"]
+                for p in (state["options"] if state else [])
+            ]
+            self.assertNotIn("persistent", efforts)
+        self.q["codex"]["short"] = 28
+        for det in (None, True):
+            state, _ = hybrid.build(
+                self.screen,
+                self.inv,
+                self.q,
+                self.now,
+                self.profile,
+                "",
+                focus="iterative",
+                deterministic=det,
+            )
+            target = next(
+                p["parts"][0]
+                for p in state["options"]
+                if p["parts"][0]["effort"] == "persistent"
+            )
+            self.assertEqual(target["budget_basis"], "rule_baseline" if det else "provisional_reserve")
+            self.assertEqual(target["week_estimate_pp"], 6.0)
+
+    def test_b2_short_window_rule_base_points_and_no_rounding_drift(self):
+        self.q["codex"]["short"] = 40
+        self.q["agy"]["short"] = 40
+        self.profile["outcomes"] = self.history_rows()
+        normal = self.compare()
+        pure = self.compare(deterministic=True)
+        normal_part = normal["plans"][0]["parts"][0]
+        pure_part = pure["plans"][0]["parts"][0]
+        self.assertEqual(normal_part["rule_base_points"], pure_part["rule_base_points"])
+        self.assertAlmostEqual(
+            normal_part["local"],
+            round(normal_part["rule_base_points"] + normal_part["experience_delta"], 2),
+            places=2,
+        )
+        self.assertAlmostEqual(
+            pure_part["local"],
+            round(pure_part["rule_base_points"] + pure_part["experience_delta"], 2),
+            places=2,
+        )
+
+    def test_b2_ultra_gift_carries_rule_base_points(self):
+        self.assertIn("rule_base_points", self._gift_part())
+
+    def _gift_part(self):
+        import test_ultra_gift
+
+        env = test_ultra_gift.Gift()
+        env.setUp()
+        self.addCleanup(env.doCleanups)
+        result = env.choose(focus="maintenance")
+        return result["selected"][0]["parts"][0]
+
+    def test_b2_mods_order_independent_and_non_finite_rejected(self):
+        self.profile["models"][hybrid.ASTRA]["scores"] = dict.fromkeys(hybrid.AXES, 80)
+        self.profile["models"]["gemini-4-neon"]["scores"] = dict.fromkeys(
+            hybrid.AXES, 80
+        )
+        forward = self.compare()
+        reversed_models = dict(reversed(list(self.profile["models"].items())))
+        backward = self.compare(profile={**self.profile, "models": reversed_models})
+        self.assertEqual(forward.get("first"), backward.get("first"))
+        self.assertEqual(
+            hybrid.fingerprint(forward["snapshot"], self.q),
+            hybrid.fingerprint(backward["snapshot"], self.q),
+        )
+        request = {"mode": "one", "count": 1, "strategy": "strong"}
+        rec_a = selection.recommend(
+            self.screen,
+            self.inv,
+            self.q,
+            self.now,
+            self.profile,
+            {},
+            Path("."),
+            text="实现常规功能",
+            focus=None,
+            request=request,
+            online=False,
+        )
+        rec_b = selection.recommend(
+            self.screen,
+            self.inv,
+            self.q,
+            self.now,
+            {**self.profile, "models": reversed_models},
+            {},
+            Path("."),
+            text="实现常规功能",
+            focus=None,
+            request=request,
+            online=False,
+        )
+        self.assertEqual(
+            [p["label"] for p in rec_a["candidates"]],
+            [p["label"] for p in rec_b["candidates"]],
+        )
+        self.assertEqual(
+            [p["label"] for p in rec_a["selected"]],
+            [p["label"] for p in rec_b["selected"]],
+        )
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            self.profile["models"][hybrid.ASTRA]["scores"]["delivery"] = bad
+            state, _ = hybrid.build(
+                self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+            )
+            self.assertFalse(
+                any(
+                    p["parts"][0]["model"] == hybrid.ASTRA
+                    for p in (state["options"] if state else [])
+                )
+            )
+
+    def test_b2_equal_end_history_order_independent(self):
+        rows = []
+        for i in range(31):
+            rows.append(
+                {
+                    "kind": "build",
+                    "size": "medium",
+                    "model": hybrid.ASTRA,
+                    "pool": "codex",
+                    "effort": "high",
+                    "result": "pass" if i % 3 else "fail",
+                    "reworks": i % 4,
+                    "end": 100,
+                    "active_seconds": 900 + i,
+                    "week_pp": 6 + (i % 5),
+                    "short_pp": 10 + (i % 5),
+                    "task": f"t{i:02d}",
+                }
+            )
+        forward = outcomes.stats(rows, "build", "medium", [])
+        backward = outcomes.stats(list(reversed(rows)), "build", "medium", [])
+        self.assertEqual(forward, backward)
+        a = outcomes.adjustment(forward[f"{hybrid.ASTRA}/high/codex"], forward)
+        b = outcomes.adjustment(backward[f"{hybrid.ASTRA}/high/codex"], backward)
+        self.assertEqual(a, b)
+
+    def test_b3_selection_semantics_and_markers(self):
+        plans = self.compare()["plans"]
+        partial = {
+            "selection": {
+                "status": "partial",
+                "shortfall": 1,
+                "selected": plans[:2],
+                "candidates": plans,
+                "mode": "top",
+                "count": 3,
+            }
+        }
+        receipt = self.receipt(partial)
+        self.assertEqual(dr.errors(receipt), [])
+        self.assertEqual(receipt["decision"]["admission"]["status"], "rejected")
+        self.assertEqual(receipt["decision"]["admission"]["shortfall"], 1)
+        wait = {"selection": {"status": "wait", "shortfall": 1, "candidates": []}}
+        receipt = self.receipt(wait)
+        self.assertEqual(dr.errors(receipt), [])
+        self.assertEqual(receipt["decision"]["admission"]["status"], "wait")
+        missing_first = {
+            "selection": {"status": "ok", "shortfall": 0, "candidates": plans}
+        }
+        receipt = self.receipt(missing_first)
+        self.assertEqual(dr.errors(receipt), [])
+        self.assertEqual(receipt["decision"]["admission"]["status"], "rejected")
+        self.assertGreaterEqual(receipt["decision"]["admission"]["shortfall"], 1)
+        hybrid.set_kill_switch(True)
+        receipt = self.receipt({"selection": {"status": "wait", "candidates": []}})
+        self.assertEqual(dr.errors(receipt), [])
+        blockers = " ".join(receipt["decision"]["execution_blockers"])
+        self.assertIn("kill_switch=on", blockers)
+        self.assertIn("deterministic_only=true", blockers)
+        self.assertIn(f"rule_version={dr.policy_ref(hybrid.RULE_VERSION)}", blockers)
+        row = route_log.record(
+            {"kind": "build", "selection": {"status": "wait", "candidates": []}},
+            {},
+            None,
+            self.q,
+            self.now,
+            1,
+            "request",
+        )
+        self.assertEqual(row["rule_version"], hybrid.RULE_VERSION)
+        self.assertTrue(row["kill_switch"])
+        self.assertTrue(row["deterministic"])
+
+    def test_b3_build_rejects_leaks_and_bad_types(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        for field in ("project_id", "run_id", "task_id", "dispatch_id"):
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    dr.build(**{**base, field: "/Users/synthetic-operator/notes.md"})
+        for bad in (
+            {"issuer": "sk-abcdefgh1234"},
+            {"rule_version": "xoxb-1234567890-abcdefghij"},
+            {"rule_version": "file:///Users/synthetic-operator/notes.md"},
+            {"rule_version": float("nan")},
+            {"refusal_detail": "/srv/demo/a"},
+            {"execution_blockers": ["AKIA1234567890ABCDEF"]},
+            {"execution_blockers": ["passwd=hunter2"]},
+            {"kill_switch": "false"},
+            {"deterministic": "false"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    dr.build(**base, **bad)
+
+    def test_b3_receipts_pass_main_validator_and_jsonschema(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        receipts = [
+            dr.build(**base),
+            dr.build(
+                **base,
+                admission_status="rejected",
+                shortfall=2,
+                refusal_code="admission_shortfall",
+                refusal_detail="缺口 2 席，未获准入",
+            ),
+            dr.build(
+                **base,
+                admission_status="wait",
+                shortfall=1,
+                refusal_code="wait",
+                refusal_detail="等待刷新",
+                kill_switch=True,
+            ),
+        ]
+        script = r'''
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import validator
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
+root = pathlib.Path(sys.argv[2])
+v = validator.receipt_validator()
+common = json.loads((root / "docs/contracts/common/correlation-v1.schema.json").read_text())
+schema = json.loads((root / "docs/contracts/decision-receipt/v1/decision-receipt.v1.schema.json").read_text())
+registry = Registry().with_resource(common["$id"], Resource.from_contents(common)).with_resource(
+    schema["$id"], Resource.from_contents(schema)
+)
+draft = Draft202012Validator(schema, registry=registry)
+out = []
+for raw in json.loads(sys.stdin.read()):
+    main_errors = v.errors(raw)
+    schema_errors = [str(err.message) for err in draft.iter_errors(raw)]
+    verify = validator.verify(raw, {
+        "project_id": raw["correlation"]["project_id"],
+        "run_id": raw["correlation"]["run_id"],
+        "task_id": raw["correlation"]["task_id"],
+        "now": "2027-01-15T12:00:00Z",
+        "seen_receipt_ids": [],
+        "parents": {},
+        "trusted_brokers": {},
+    })
+    out.append({"main": main_errors, "draft": schema_errors, "verify": verify})
+print(json.dumps(out))
+'''
+        import subprocess
+
+        repo = Path(__file__).resolve().parents[2]
+        files = (
+            "tests/contracts/decision_receipt/validator.py",
+            "docs/contracts/common/correlation-v1.schema.json",
+            "docs/contracts/decision-receipt/v1/decision-receipt.v1.schema.json",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            check_root = Path(tmp)
+            for rel in files:
+                blob = subprocess.run(
+                    ["git", "-C", str(repo), "show", "main:" + rel],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                target = check_root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(blob.stdout)
+            proc = subprocess.run(
+                [
+                    "/tmp/aos-schema-venv/bin/python",
+                    "-c",
+                    script,
+                    str(check_root / "tests/contracts/decision_receipt"),
+                    str(check_root),
+                ],
+                input=json.dumps(receipts),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = json.loads(proc.stdout)
+        for receipt, result in zip(receipts, results):
+            self.assertEqual(dr.errors(receipt), [])
+            self.assertEqual(result["main"], [])
+            self.assertEqual(result["draft"], [])
+            self.assertEqual(result["verify"], "accept")
+            self.assertFalse(receipt["decision"]["execution_allowed"])
 
 
 if __name__ == "__main__":
