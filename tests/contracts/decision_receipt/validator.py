@@ -173,17 +173,26 @@ def receipt_validator():
     return Validator(load_json(RECEIPT_SCHEMA), {common["$id"]: common})
 
 
+RFC3339 = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+)
+
+
 def _parse_time(text):
-    """Return an aware UTC datetime, or None when the value is not a legal RFC 3339 instant."""
-    if not isinstance(text, str):
+    """Return an aware UTC datetime, or None when the value is not a legal RFC 3339 instant.
+
+    Strict on format (upper-case T, no spaces, explicit Z or +-HH:MM) and fail-closed on
+    calendar or range errors, including OverflowError from extreme offsets.
+    """
+    if not isinstance(text, str) or RFC3339.match(text) is None:
         return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def canonical_digest(receipt):
@@ -256,6 +265,9 @@ def verify(receipt, context, validator=None):
 
     sequence = correlation["sequence"]
     last_sequence = context.get("last_sequence")
+    if last_sequence is not None:
+        if not isinstance(last_sequence, int) or isinstance(last_sequence, bool) or last_sequence < 0:
+            return "schema"
     if expires_at <= issued_at or issued_at > now:
         return "out_of_order"
     if last_sequence is not None and sequence != last_sequence + 1:
