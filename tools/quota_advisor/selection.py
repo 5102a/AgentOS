@@ -5,6 +5,8 @@ import time
 
 import hybrid
 import jury
+import plan_only
+import project_route
 import proposals
 
 STRATEGIES = {
@@ -374,9 +376,26 @@ def recommend(
     report["until"] = deadline
     state["options"] = rank(options(state, request), request, {})[:12]
     plans = state["options"]
+    project = screen.get("project")
+    # Development seats of the five OpenDesign projects pass plan_only's closed
+    # admission. A denied seat is dropped, never substituted, filled or paid
+    # for. Independent review seats keep their own cross-vendor rules.
+    if plan_only.scoped(project) and screen.get("kind") != "review":
+        plans, seats = project_route.admit_plans(project, plans, inv, q, now)
+        state["options"] = plans
+        report["admission"] = {
+            "project": project,
+            "scoped": True,
+            "seats": seats,
+            "denied": [row for row in seats if row["stage"] != "admitted"],
+            "execution_allowed": False,
+        }
     if not plans:
+        denied = report.get("admission", {}).get("denied") or []
         return stop(
-            state["blocked"].get(
+            "准入未通过 · " + denied[0]["reason"]
+            if denied
+            else state["blocked"].get(
                 state["task"].get("exact", {}).get("model"),
                 "没有符合模型、人数、能力和额度限制的完整方案",
             )

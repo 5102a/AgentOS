@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 import outcomes
+import plan_only
 import policy
 import route_log
 
@@ -70,6 +71,76 @@ def local_fit(screen, inv, task):
         ),
         "planning_only": True,
     }
+
+
+def seat_spec(part, inv, role="primary"):
+    """Express one planned seat in plan_only's closed seat vocabulary.
+
+    Environment facts come from the plan and the verified inventory: the model,
+    its exact client binding, the OpenDesign slot and the effort. The remaining
+    fields are what this planner itself proposes and never exceeds: one attempt,
+    no fallback, no retry and no paid pool. A plan that declares its own values
+    wins, so a retrying or falling back seat reaches admission and is denied
+    there instead of being rewritten into a compliant one here.
+    """
+    client = part.get("client")
+    return {
+        "model": part.get("model"),
+        "binding": (inv.get("clients", {}).get(client) or {}).get("model"),
+        "pool": part.get("od_pool", plan_only.POOL),
+        "slot": part.get("pool"),
+        "role": part.get("od_role", role),
+        "effort": part.get("effort"),
+        "max_attempts": part.get("max_attempts", 1),
+        "fallback_on": part.get("fallback_on", []),
+    }
+
+
+def admit_seat(project, part, inv, q, now, role="primary"):
+    """Fail-closed admission of one planned seat. Observation only: it reports
+    the admission state and never a dispatch, a substitute or a paid lane."""
+    slot = part.get("pool")
+    client = part.get("client")
+    report = plan_only.admission(
+        project,
+        seat_spec(part, inv, role),
+        (q or {}).get(slot),
+        now,
+        (inv.get("od_routes") or {}).get(slot),
+        (inv.get("clients", {}).get(client) or {}).get("channel"),
+    )
+    return {
+        **report,
+        "model": part.get("model"),
+        "client": client,
+        "slot": slot,
+        "effort": part.get("effort"),
+    }
+
+
+def admit_plans(project, plans, inv, q, now):
+    """Split plans into admitted and denied. A plan holding any denied seat is
+    rejected whole: no model switch, no seat fill and no paid fallback. Every
+    other project is returned untouched."""
+    if not plan_only.scoped(project):
+        return list(plans), []
+    kept, seats = [], []
+    for plan in plans:
+        rows = [
+            admit_seat(
+                project,
+                part,
+                inv,
+                q,
+                now,
+                "primary" if index == 0 else "alternate",
+            )
+            for index, part in enumerate(plan["parts"])
+        ]
+        seats.extend(rows)
+        if all(row["stage"] == "admitted" for row in rows):
+            kept.append(plan)
+    return kept, seats
 
 
 def classify_size(text):

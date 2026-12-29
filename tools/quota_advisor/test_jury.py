@@ -14,6 +14,98 @@ import policy
 import test_project_route
 import test_routing_v2
 
+# One of the OpenDesign unlimited three, bound exactly as the gateway binds it.
+OPEN_DESIGN = "astergate-local/minimax-m4"
+
+
+class Recusal(unittest.TestCase):
+    """An OpenDesign author is recused by vendor; same vendor never adds a vote."""
+
+    def setUp(self):
+        self.env = Jury()
+        self.addCleanup(self.env.doCleanups)
+        self.env.setUp()
+        self.e = self.env.e
+
+    def test_author_vendor_table(self):
+        for author, vendor in (
+            ("deepseek-v4.1-flash-1214", "deepseek"),
+            ("glm-5.4", "zhipu"),
+            ("minimax-m4", "minimax"),
+            ("astergate-local/anthropic-compat/minimax-m4", "minimax"),
+            ("deepseek", "deepseek"),
+            ("codex", "openai"),
+            ("agy", "google"),
+        ):
+            with self.subTest(author=author):
+                self.assertEqual(jury.author_vendor(author), vendor)
+        inv = {"clients": {"omp": {"model": OPEN_DESIGN}}}
+        self.assertEqual(jury.author_vendor("omp", inv), "minimax")
+        for author in (None, "", "unknown-author", "deepseek-v4.1-flash", 7):
+            with self.subTest(unresolved=author):
+                self.assertIsNone(jury.author_vendor(author, inv))
+        self.assertIsNone(jury.author_vendor("omp", {"clients": {}}))
+        self.assertEqual(
+            jury.excluded({"author": "glm-5.4", "exclude": ["google"]}),
+            {"zhipu", "google"},
+        )
+
+    def test_opendesign_author_is_recused(self):
+        with patch.dict(self.e.inv["clients"]["omp"], {"model": OPEN_DESIGN}):
+            s = self.env.ask("--reserve-final", author="omp")
+        p = s["panel"]
+        self.assertEqual(p["author_vendor"], "minimax")
+        self.assertIn("minimax", p["excluded_vendors"])
+        parts = s["selected"][0]["parts"]
+        self.assertTrue(parts)
+        # Codex and Antigravity stay usable; the author's own vendor never does.
+        self.assertTrue({r["vendor"] for r in parts} <= {"openai", "google"})
+        self.assertNotIn("minimax", {r["vendor"] for r in parts})
+        self.assertIn("回避", s["blocked"]["minimax-m4"])
+        for r in parts:
+            if r["stage"] == "final":
+                self.assertNotIn(
+                    r["vendor"], {x["vendor"] for x in parts if x["stage"] == "initial"}
+                )
+
+    def test_unverified_author_vendor_blocks_the_panel(self):
+        # This fixture binds omp to a model outside the verified whitelist.
+        self.assertNotEqual(self.e.inv["clients"]["omp"]["model"], OPEN_DESIGN)
+        s = self.env.ask(author="omp")
+        self.assertFalse(s["selected"])
+        self.assertIn("无法核实", s["reason"])
+        self.assertEqual(s["shortfall"], 5)
+        self.assertIsNone(s["panel"]["author_vendor"])
+
+    def test_same_vendor_models_share_one_vote(self):
+        s = self.env.ask("--evidence", "mixed", "--reserve-final")
+        p = s["panel"]
+        parts = [r for r in s["selected"][0]["parts"] if r["stage"] == "initial"]
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(len({r["vendor"] for r in parts}), 1)
+        self.assertEqual(p["initial_vendor_count"], 1)
+        self.assertEqual(len({r["vote_group"] for r in parts}), 1)
+        self.assertEqual(sum(r["counts_as_new_vendor"] for r in parts), 1)
+        for r in parts:
+            if r["same_vendor_exception"]:
+                self.assertFalse(r["counts_as_new_vendor"])
+                self.assertIn("不增票", r["role"])
+        self.assertEqual(p["vendor_shortfall"], p["initial_target"] - 1)
+        self.assertTrue(all(not pair["new_vote"] for pair in p["cross_review"]))
+
+    def test_missing_independent_seat_keeps_the_gap(self):
+        with patch.dict(self.e.inv["clients"]["omp"], {"model": OPEN_DESIGN}):
+            s = self.env.ask("-n", "5", "--vendor-policy", "strict", author="omp")
+        p = s["panel"]
+        self.assertEqual(s["status"], "partial")
+        self.assertGreater(s["shortfall"], 0)
+        self.assertEqual(p["initial_shortfall"], s["shortfall"])
+        self.assertTrue(p["initial_gap_reason"])
+        self.assertNotIn(
+            "minimax", {r["vendor"] for r in s["selected"][0]["parts"]}
+        )
+        self.assertFalse(p["release_allowed"])
+
 
 class Jury(unittest.TestCase):
     def setUp(self):

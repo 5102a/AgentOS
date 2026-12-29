@@ -10,6 +10,7 @@ import hybrid
 import policy
 import project_route
 import ultra_gift
+from receipts import bare_model
 
 # Stable IDs are verified after alias parsing. Never derive the vendor from
 # a subscription, client, organization name supplied in a task or quota pool.
@@ -31,6 +32,31 @@ CHECKS = [
     "隔离会话，固定输入版本与标尺，隐藏作者和其他初评，按原厂去重",
 ]
 THIRD = "claude-opus-5.5"
+VENDOR_NAMES = frozenset(VENDORS.values())
+
+
+def author_vendor(author, inv=None):
+    """Vendor of the development author, from verified identifiers only.
+
+    A channel name resolves through its own vendor or its verified binding; a
+    model ID or a vendor name must already be in the attribution table. Never
+    infer it from a pool, a subscription or an organization name. Anything else
+    stays unresolved so the caller refuses to allocate seats instead of
+    guessing a recusal.
+    """
+    if not isinstance(author, str) or not author:
+        return None
+    if author == "codex":
+        return "openai"
+    if author == "agy":
+        return "google"
+    if author == "omp":
+        binding = ((inv or {}).get("clients", {}).get("omp") or {}).get("model")
+        return VENDORS.get(bare_model(binding))
+    name = bare_model(author)
+    if name in VENDORS:
+        return VENDORS[name]
+    return name if name in VENDOR_NAMES else None
 
 
 def arguments(p):
@@ -92,10 +118,17 @@ def spec(args):
     }
 
 
-def excluded(req):
+def excluded(req, inv=None):
+    """Vendors the panel must avoid. An author whose vendor cannot be verified
+    contributes nothing here; callers must refuse to allocate instead."""
     vendors = set(req["exclude"])
-    if req["author"] in ("codex", "agy"):
-        vendors.add("openai" if req["author"] == "codex" else "google")
+    vendor = (
+        req["author_vendor"]
+        if "author_vendor" in req
+        else author_vendor(req.get("author"), inv)
+    )
+    if vendor:
+        vendors.add(vendor)
     return vendors
 
 
@@ -117,7 +150,7 @@ def evidence_kind(text, focus):
     return "method"
 
 
-def empty(req, reason):
+def empty(req, reason, inv=None):
     n = req["count"]
     return {
         **req,
@@ -133,7 +166,8 @@ def empty(req, reason):
             "initial_target": n,
             "author_client": req["author"],
             "author_excluded": bool(req["author"]),
-            "excluded_vendors": sorted(excluded(req)),
+            "author_vendor": req.get("author_vendor"),
+            "excluded_vendors": sorted(excluded(req, inv)),
             "one_per_vendor": True,
             "vendor_policy": req["vendor_policy"],
             "initial_vendor_count": 0,
@@ -808,6 +842,11 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
         "kind": screen["kind"],
         "evidence": request["evidence"] or evidence_kind(text, focus),
     }
+    # An author whose vendor cannot be verified cannot be recused from. Refuse
+    # the whole panel instead of allocating seats that may share its vendor.
+    req["author_vendor"] = author_vendor(req.get("author"), inv)
+    if req.get("author") and not req["author_vendor"]:
+        return empty(req, "原作者厂商无法核实，不能确认跨厂回避", inv)
     if re.search(
         r"一厂一席|(?:同一?|每家)(?:模型)?(?:原厂|厂商|厂)(?:只|仅|最多|限)(?:能|允许)?(?:占|选)?一席|禁止同厂补位",
         text,
@@ -816,7 +855,9 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
     reason = " · ".join(screen["blockers"]) or "没有合格评审"
     if screen["kind"] not in ("review", "architecture", "research"):
         return empty(
-            req, reason if screen["blockers"] else "请使用评审、调研或方案设计类型"
+            req,
+            reason if screen["blockers"] else "请使用评审、调研或方案设计类型",
+            inv,
         )
     # A hyphenated identifier in an explicit design brief may contain 'review'.
     # Keep the original input for every safety check and every actual review.
@@ -828,16 +869,16 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
     if (infer(text) == "review" or policy.classify(intent) == "review") and screen[
         "kind"
     ] != "review":
-        return empty(req, "评审任务不得改为其他类型补位")
+        return empty(req, "评审任务不得改为其他类型补位", inv)
     if not profile or inv.get("error"):
-        return empty(req, "模型或项目登记不可用")
+        return empty(req, "模型或项目登记不可用", inv)
     proof = image_efforts(root, now)
     # Only native, previously screened subscriptions. Explicitly discard
     # advisory Vela and promotional-credit channels, including on exact pins.
     screen = {**screen, "vela_allowed": False, "assessment": req["evidence"]}
     initial = hybrid.build(screen, inv, q, now, profile, text, focus)
     if not initial:
-        return empty(req, reason)
+        return empty(req, reason, inv)
     state, deadline = initial
     if req["evidence"] != "method" and not state["task"].get("exact", {}).get("effort"):
         for m, row in proof.items():
@@ -861,8 +902,8 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
     if req["evidence"] != "method":
         deadline = min([deadline] + [row["until"] for row in proof.values()])
     if time.time() >= deadline:
-        return empty(req, "额度或证据已过期")
-    result = empty(req, reason)
+        return empty(req, "额度或证据已过期", inv)
+    result = empty(req, reason, inv)
     result.update(
         until=deadline, features={k: state["task"][k] for k in ("tags", "axes")}
     )
@@ -886,7 +927,7 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
         "不沿用历史授权或借用 5.6 能力分",
     ]
     if req["evidence"] != "method" and proof != image_efforts(root, now):
-        return empty(req, "读图证据变化，请重新查询")
+        return empty(req, "读图证据变化，请重新查询", inv)
     return chosen
 
 

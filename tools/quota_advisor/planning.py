@@ -4,6 +4,7 @@ import re
 
 import hybrid
 import jury
+import plan_only
 import policy
 import project_route
 
@@ -169,7 +170,7 @@ def advice(
     pin = lock.get("model") or args.model
     effort = lock.get("effort") or args.effort
     avoid = jury.excluded(
-        {"author": args.author, "exclude": request.get("exclude", [])}
+        {"author": args.author, "exclude": request.get("exclude", [])}, inv
     )
     strict = (
         request.get("vendor_policy") == "strict"
@@ -197,13 +198,51 @@ def advice(
         seeds = packet_result["seats"]
     else:
         seeds = [r for plan in chosen["selected"] for r in plan["parts"]]
+    project = task.get("project") or args.project
+    # Development seats of the five OpenDesign projects are admitted through
+    # plan_only's closed set. Independent review seats and isolated packets keep
+    # their own cross-vendor rules and are never gated by the dev whitelist.
+    dev = (
+        plan_only.scoped(project)
+        and not panel
+        and packet_result is None
+        and kind != "review"
+    )
+    if dev:
+        admitted, seats = [], []
+        for r in seeds:
+            row = project_route.admit_seat(project, r, inv, q, now)
+            seats.append(row)
+            if row["stage"] == "admitted":
+                admitted.append(r)
+        seeds = admitted
+        # Selection already dropped denied seats. Keep its observations visible
+        # here instead of presenting an empty list as if nothing was refused.
+        upstream = chosen.get("admission") or {}
+        if not seats and upstream.get("seats"):
+            seats = upstream["seats"]
+        p["stage"] = "recommended"
+        p["admission"] = {
+            "project": project,
+            "scoped": True,
+            "seats": seats,
+            "denied": [row for row in seats if row["stage"] != "admitted"],
+            "execution_allowed": False,
+        }
+        if p["admission"]["denied"]:
+            p["conditions"].append("准入未通过的席位已拒绝，不换模、不补位、不付费回退")
     if pin and pin not in policy.ALIASES:
         p["conditions"].append("指定型号不在已核实目录，替代项必须另行确认")
+    author = args.author or (task.get("agent") if kind == "review" else None)
     if kind == "review" and not args.author:
-        if task.get("agent") in ("codex", "agy"):
-            avoid.update(jury.excluded({"author": task["agent"], "exclude": []}))
+        if author:
+            avoid.update(jury.excluded({"author": author, "exclude": []}, inv))
             p["excluded_vendors"] = sorted(avoid)
         p["conditions"].append("原作者未核实，先确认并排除同厂，不可按此分配")
+    if author and jury.author_vendor(author, inv) is None:
+        # Recusal cannot be verified, so no seat may be allocated at all.
+        seeds = []
+        p["conditions"].append("原作者厂商无法核实，不能确认跨厂回避，不分配席位")
     if screen["kind"] in policy.SPECIAL:
         p["conditions"].append(
             "仅作分析建议，保留原操作限制 · " + policy.SPECIAL[screen["kind"]]
@@ -224,7 +263,7 @@ def advice(
         allowed = set()
     rows = p["ranked"]
     for r in seeds:
-        if (
+        if not dev and (
             r["model"] not in DIRECTORY
             or jury.VENDORS[r["model"]] in avoid
             or r["client"] != DIRECTORY[r["model"]][0]
@@ -252,8 +291,13 @@ def advice(
             }
             | {
                 "vendor": jury.VENDORS[r["model"]],
-                "basis": "packet" if packet_result is not None else "screened",
+                "basis": "admitted"
+                if dev
+                else "packet"
+                if packet_result is not None
+                else "screened",
             }
+            | ({"stage": "recommended"} if dev else {})
         )
     proof = jury.image_efforts(root, now) if evidence != "method" else {}
     axes = list(
@@ -369,6 +413,9 @@ def advice(
         )
         options.append(((bool(visual), client in allowed, bool(b), score), row))
     options.sort(key=lambda pair: pair[0], reverse=True)
+    if dev:
+        # No substitute model, no seat fill and no paid lane for these projects.
+        options = []
     final_vendor = next(
         (jury.VENDORS[r["model"]] for r in seeds if r.get("stage") == "final"), None
     )
@@ -444,6 +491,7 @@ def lines(p):
             "alternative": "仅替代，需确认",
             "packet": "隔离材料建议",
             "screened": "原筛选建议",
+            "admitted": "准入通过建议",
         }[r["basis"]]
         out.append(
             " · ".join(

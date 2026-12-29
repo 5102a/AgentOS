@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,7 +10,235 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hybrid
 import main
+import plan_only
+import planning
+import project_route
+import receipts
+import selection
 import test_jury
+
+# The five personal tool projects and one project outside the tightening.
+SCOPED = "AgentOS"
+OTHER = "agent-video-studio-public"
+BINDING = "astergate-local/"
+WEEK = 604800
+
+
+class DevGate(unittest.TestCase):
+    """Development seats of the five projects pass plan_only's closed admission."""
+
+    def setUp(self):
+        self.now = int(time.time())
+
+    def row(self, model, **over):
+        base = {
+            "source": "vela",
+            "model": model,
+            "generated": self.now,
+            "funding": "coding_plan",
+            "covered": True,
+            "eligible": True,
+            "check": "available",
+            "task_check": "ready",
+            "wallet_enabled": False,
+            "guard_version": 1,
+            "scope": "synthetic-scope",
+            "at": self.now,
+            "ttl": 120,
+            "week": 90,
+            "reset": self.now + 7200,
+            "tier": "ultra_200",
+            "windows": [{"seconds": WEEK, "remaining": 900, "limit": 1000}],
+        }
+        base.update(over)
+        return base
+
+    def proof(self, model, **over):
+        fields = {
+            "scope": "synthetic-scope",
+            "model": BINDING + model,
+            "checked": self.now,
+            "expires": self.now + 60,
+            "routes": 3,
+            "matched": 3,
+            "api_wallet_denied": True,
+            "funding": "coding_plan",
+        }
+        fields.update(over)
+        return plan_only.Protection(**fields)
+
+    def part(self, model="minimax-m4", **over):
+        base = {
+            "model": model,
+            "client": "omp",
+            "pool": "omp",
+            "effort": "high",
+            "scope": "full",
+            "fit": 80,
+        }
+        base.update(over)
+        return base
+
+    def inv(self, model="minimax-m4", **over):
+        base = {
+            "clients": {"omp": {"model": BINDING + model, "matches": True}},
+            "od_routes": {"omp": self.proof(model)},
+        }
+        base.update(over)
+        return base
+
+    def check(self, model="minimax-m4", row=None, part=None, inv=None, project=SCOPED):
+        return project_route.admit_seat(
+            project,
+            part or self.part(model),
+            inv or self.inv(model),
+            {"omp": row or self.row(model)},
+            self.now,
+        )
+
+    def test_three_models_admitted(self):
+        for model in receipts.UNLIMITED:
+            with self.subTest(model=model):
+                report = self.check(model)
+                self.assertEqual(report["stage"], "admitted")
+                self.assertIsNone(report["reason"])
+                self.assertFalse(report["dispatch"])
+                self.assertTrue(report["scoped"])
+                self.assertEqual((report["slot"], report["model"]), ("omp", model))
+
+    def test_denied_seats_have_no_substitute(self):
+        cases = {
+            "kimi": {"model": "kimi-k3.2-flash-eco"},
+            "missing suffix": {"model": "deepseek-v4.1-flash"},
+            "wallet ambiguous": {"row": {"wallet_enabled": None}},
+            "wallet enabled": {"row": {"wallet_enabled": True}},
+            "funding ambiguous": {"row": {"funding": "gateway"}},
+            "retry": {"part": {"max_attempts": 2}},
+            "fallback": {"part": {"fallback_on": ["rate_limit"]}},
+            "go slot": {"part": {"pool": "go02"}},
+            "paid pool": {"part": {"od_pool": "paid"}},
+            "no protection proof": {"inv": {"od_routes": {}}},
+            "expired proof": {"proof": {"expires": self.now}},
+            "stale proof": {"proof": {"checked": self.now - 200}},
+            "unmatched routes": {"proof": {"matched": 2}},
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                model = case.get("model", "minimax-m4")
+                inv = self.inv(model)
+                inv.update(case.get("inv", {}))
+                if "proof" in case:
+                    inv["od_routes"] = {"omp": self.proof(model, **case["proof"])}
+                report = self.check(
+                    model,
+                    row=self.row(model, **case.get("row", {})),
+                    part=self.part(model, **case.get("part", {})),
+                    inv=inv,
+                )
+                self.assertEqual(report["stage"], "denied")
+                self.assertIsInstance(report["reason"], str)
+                self.assertFalse(report["dispatch"])
+                self.assertNotIn("alternate", report)
+                self.assertNotIn("recommendation", report)
+    def plan(self, project=SCOPED, model="minimax-m4"):
+        """One synthetic OpenDesign route, planned and advised end to end."""
+        now = self.now
+        inv = {
+            "clients": {"omp": {"model": BINDING + model, "matches": True}},
+            "spaces": {
+                project: {
+                    "enabled": True,
+                    "agents": ["omp"],
+                    "read": True,
+                    "root": "~/example",
+                }
+            },
+            "roles": {
+                project: {
+                    "builder": {"agents": ["omp"], "native": True, "worktrees": []}
+                }
+            },
+            "od_routes": {"omp": self.proof(model)},
+        }
+        q = {"omp": self.row(model)}
+        profile = {
+            "review_at": now + 99999,
+            "models": {
+                model: {
+                    "client": "omp",
+                    "bindings": [BINDING + model],
+                    "pools": ["omp"],
+                    "scores": dict.fromkeys(hybrid.AXES, 80),
+                    "efforts": list(hybrid.LEVELS),
+                }
+            },
+        }
+        args = main.parser().parse_args(
+            ["route", project, "--type", "build", "--select", "one", "--cached"]
+        )
+        task = {"project": project, "next": "实现功能"}
+        screen = project_route.local_fit(
+            main.task_row(task, inv, q, now, args, screening=True), inv, task
+        )
+        request = selection.spec(args)
+        chosen = selection.recommend(
+            screen,
+            inv,
+            q,
+            now,
+            profile,
+            {},
+            Path("."),
+            text=task["next"],
+            focus=None,
+            request=request,
+            online=False,
+        )
+        return chosen, planning.advice(
+            args, request, screen, chosen, task, inv, q, now, profile, Path(".")
+        )
+
+    def test_admitted_seat_is_the_only_recommendation(self):
+        chosen, advice = self.plan()
+        self.assertEqual(chosen["status"], "ok")
+        self.assertEqual(
+            [p["parts"][0]["model"] for p in chosen["selected"]], ["minimax-m4"]
+        )
+        self.assertFalse(chosen["admission"]["denied"])
+        self.assertFalse(chosen["admission"]["execution_allowed"])
+        self.assertEqual([r["model"] for r in advice["ranked"]], ["minimax-m4"])
+        self.assertEqual(advice["ranked"][0]["basis"], "admitted")
+        self.assertEqual(advice["ranked"][0]["stage"], "recommended")
+        self.assertFalse(advice["alternatives"])
+        self.assertFalse(advice["execution_allowed"])
+        self.assertFalse(advice["automatic_substitution"])
+
+    def test_denied_project_keeps_the_gap(self):
+        chosen, advice = self.plan(model="kimi-k3.2-flash")
+        self.assertEqual(chosen["status"], "wait")
+        self.assertFalse(chosen["selected"])
+        self.assertEqual(chosen["shortfall"], 1)
+        self.assertIn("准入未通过", chosen["reason"])
+        self.assertIn("白名单", chosen["reason"])
+        denied = chosen["admission"]["denied"]
+        self.assertEqual([r["model"] for r in denied], ["kimi-k3.2-flash"])
+        self.assertFalse(advice["ranked"])
+        self.assertFalse(advice["alternatives"])
+        self.assertEqual(advice["shortfall"], 1)
+        self.assertEqual(advice["stage"], "recommended")
+        self.assertFalse(advice["execution_allowed"])
+        self.assertIn("不换模、不补位、不付费回退", "".join(advice["conditions"]))
+
+    def test_other_projects_are_untouched(self):
+        chosen, advice = self.plan(project=OTHER, model="kimi-k3.2-flash")
+        self.assertNotIn("admission", chosen)
+        self.assertEqual(
+            [p["parts"][0]["model"] for p in chosen["selected"]], ["kimi-k3.2-flash"]
+        )
+        self.assertNotIn("admission", advice)
+        self.assertNotIn("stage", advice)
+        self.assertTrue(advice["ranked"])
+        self.assertTrue(all(r["basis"] != "admitted" for r in advice["ranked"]))
 
 
 class Advice(unittest.TestCase):
