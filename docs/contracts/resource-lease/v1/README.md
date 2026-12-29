@@ -53,6 +53,7 @@ E 的 `status` 只有 `active` / `revoked` 两值，租约生命周期状态放�
 - `provenance.tier = policy` 时 `policy_ref` 必须非 null（公共 Schema `if/then` 强制），否则 `schema`。
 - `acquired_at == issued_at`，且 `expires_at - issued_at == ttl_seconds`；否则 `ttl_mismatch`。（`expires_at <= issued_at` 仍先按 E 判 `out_of_order`。）
 - **代次防双占**：上下文按 `resource_id` 记录已见最大 `fencing_token` / `generation`，按 `lease_id` 记录已见最大 `fencing_token`。回执值必须**严格大于**这些锚点，否则 `stale_generation`——陈旧持有者无法靠复用旧代次继续占用。
+- **上下文形状 fail-closed**：`active_leases` 条目的 `acquired_at` / `expires_at` 不是合法 RFC 3339 时刻，或 `resource_anchors` / `lease_anchors` 的 `fencing_token` / `generation` 不是整数（`bool`、浮点、字符串、null 均算）→ `schema`，不得跳过对应检查后放行。
 - **并发双占**：`state=active` 且 `scope.exclusive=true` 时，若与上下文中另一张同 `resource_id`、不同 `lease_id` 的 `active` 租约时间窗口重叠，判 `double_occupancy`。
 - **幂等释放**：同一 `idempotency_key` + 同一授予参数指纹 = 幂等重复，接收方按 `accept` 处理并不得二次扣减/二次占用；同一键 + 不同参数 = `idempotency_conflict`。
 - **过期**：`lease.state = expired` 或核验时刻 `>= expires_at` ⇒ `expired`（生命周期回执须由上下文显式 `accept_expiry` 放行）。
@@ -69,7 +70,7 @@ E 的 `status` 只有 `active` / `revoked` 两值，租约生命周期状态放�
 | `sdk_permission_claim` | `lease.grants_sdk_permission` 声称为 `true`（越权声称替代 SDK 权限） |
 | `unknown_field` | 出现未声明字段（封闭对象被破坏） |
 | `privacy_leak` | 命中公共 `safe_text` 防泄露模式：绝对路径（含 `file:///Users/…`、`path:/Users/…`、`(/Users/…)`、Windows 盘符 `C:\` / `C:/`）、密钥类词、凭据模式（`sk-`、`ghp_`、`xoxb-`、`AKIA…`、`passwd=`） |
-| `schema` | 其他 Draft 2020-12 结构或跨字段门禁失败（含非受管 `resource_type`、`ttl_seconds` 越界、`sequence>=2` 缺父引用、`tier=policy` 缺 `policy_ref`）；`issued_at` / `expires_at` / `revoked_at` / `acquired_at` / `released_at` / 接收方 `now` 不是合法日历 RFC 3339 时刻（含缺时区）时也归此码，**fail-closed，不崩溃** |
+| `schema` | 其他 Draft 2020-12 结构或跨字段门禁失败（含非受管 `resource_type`、`ttl_seconds` 越界、`sequence>=2` 缺父引用、`tier=policy` 缺 `policy_ref`、`lease.grants_sdk_permission` 不是布尔 `false`（`0`、`0.0`、`null`、字符串、缺字段））；`issued_at` / `expires_at` / `revoked_at` / `acquired_at` / `released_at` / 接收方 `now` 不是合法日历 RFC 3339 时刻（含缺时区），或上下文形状非法（见上）时也归此码，**fail-closed，不崩溃** |
 | `cross_task` | `project_id` / `run_id` / `task_id` 与本轮可信上下文不一致 |
 | `out_of_order` | 上下文提供 `last_sequence` 时 `sequence != last_sequence + 1`（回退或跳号）、`expires_at <= issued_at`、`issued_at` 晚于核验时刻 |
 | `replay` | `receipt_id` 已消费过 |

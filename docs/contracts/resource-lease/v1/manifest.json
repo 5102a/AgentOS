@@ -13,7 +13,7 @@
     },
     {
       "path": "docs/contracts/resource-lease/v1/README.md",
-      "sha256": "sha256:9f736a6f41848f85bc29c22b7fd293057dcb0c0be0eb0a9dc64aa4d688c70361"
+      "sha256": "sha256:15ca4ae3b9e99d51da02c7814dd1e44a977f5dff5a63bab0da4e221eba68a265"
     },
     {
       "path": "docs/contracts/resource-lease/v1/fixtures/index.json",
@@ -209,7 +209,7 @@
     },
     {
       "path": "docs/contracts/resource-lease/v1/resource-lease.v1.schema.json",
-      "sha256": "sha256:b9facd9ec9df8c1b8beeafe433fdc78455de58b126b5182a487c98d598e84494"
+      "sha256": "sha256:6a0eec0156acb1e422007fcd183b0942f8f70f81308eccf13167ea84b0ffff12"
     }
   ]
 }

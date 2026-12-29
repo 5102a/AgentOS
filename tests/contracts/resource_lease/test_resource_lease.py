@@ -68,7 +68,7 @@ class SchemaTests(unittest.TestCase):
 
     def test_permission_isolation_is_a_constant(self):
         lease_def = V.load_json(V.LEASE_SCHEMA)["$defs"]["lease"]
-        self.assertEqual(lease_def["properties"]["grants_sdk_permission"], {"const": False})
+        self.assertEqual(lease_def["properties"]["grants_sdk_permission"], {"type": "boolean", "const": False})
         self.assertIn("grants_sdk_permission", lease_def["required"])
 
     def test_managed_resources_only(self):
@@ -276,6 +276,46 @@ class AdversarialTests(unittest.TestCase):
                 self.assertTrue(V.privacy_violations(receipt))
                 if Draft202012Validator is not None:
                     self.assertFalse(jsonschema_validator().is_valid(receipt))
+
+    def test_grants_sdk_permission_is_boolean_false_only(self):
+        # 0 == 0.0 == False in Python; only the boolean false is accepted.
+        for value in (0, 0.0, None, "false", [], {}, 1):
+            with self.subTest(value=value):
+                receipt = self.receipt(lease={"grants_sdk_permission": value})
+                self.assertEqual(V.verify(receipt, self.context(), self.validator), "schema")
+                self.assertTrue(self.validator.errors(receipt))
+                if Draft202012Validator is not None:
+                    self.assertFalse(jsonschema_validator().is_valid(receipt))
+        receipt = self.receipt()
+        del receipt["lease"]["grants_sdk_permission"]
+        receipt["digest"] = V.canonical_digest(receipt)
+        self.assertEqual(V.verify(receipt, self.context(), self.validator), "schema")
+        self.assertEqual(V.verify(self.receipt(lease={"grants_sdk_permission": True}), self.context(), self.validator), "sdk_permission_claim")
+        self.assertEqual(V.verify(self.receipt(), self.context(), self.validator), "accept")
+
+    def test_context_shape_fails_closed(self):
+        other = self.context()["active_leases"][0]
+        for key in ("acquired_at", "expires_at"):
+            for value in ("2027-13-45T99:99:99Z", "2027-01-15 11:30:00Z", None, 12, "2027-01-15T11:30:00"):
+                with self.subTest(key=key, value=value):
+                    context = self.context(active_leases=[dict(other, **{key: value})])
+                    self.assertEqual(V.verify(self.base, context, self.validator), "schema")
+        for context in (self.context(active_leases=["x"]), self.context(active_leases=[{"resource_id": "slot-build-02"}])):
+            self.assertEqual(V.verify(self.base, context, self.validator), "schema")
+        anchored = self.receipt(lease={"scope": dict(self.base["lease"]["scope"], resource_id="slot-build-01")})
+        anchors = self.context()["resource_anchors"]["slot-build-01"]
+        for key in ("fencing_token", "generation"):
+            for value in (True, False, 4.0, "4", None):
+                with self.subTest(anchor=key, value=value):
+                    context = self.context(resource_anchors={"slot-build-01": dict(anchors, **{key: value})})
+                    self.assertEqual(V.verify(anchored, context, self.validator), "schema")
+        for value in (True, 7.0, "7"):
+            with self.subTest(lease_anchor=value):
+                self.assertEqual(V.verify(self.base, self.context(lease_anchors={"lease-synthetic-0001": value}), self.validator), "schema")
+        # The same anchors with plain integers neither reject a newer lease nor let an older one through.
+        self.assertEqual(V.verify(anchored, self.context(), self.validator), "accept")
+        self.assertEqual(V.verify(self.receipt(lease={"scope": anchored["lease"]["scope"], "fencing_token": 4}), self.context(), self.validator), "stale_generation")
+        self.assertEqual(V.verify(self.base, self.context(lease_anchors={"lease-synthetic-0001": 5}), self.validator), "stale_generation")
 
     def test_policy_tier_requires_ref(self):
         receipt = self.receipt(provenance={"tier": "policy", "broker_id": None, "broker_digest": None})

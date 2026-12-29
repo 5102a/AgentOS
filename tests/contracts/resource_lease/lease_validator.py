@@ -60,11 +60,14 @@ def lease_fingerprint(lease):
 
 
 def _overlaps(acquired, expires, other):
+    """Caller has already verified that `other` carries legal instants."""
     other_acquired = _parse_time(other["acquired_at"])
     other_expires = _parse_time(other["expires_at"])
-    if None in (acquired, expires, other_acquired, other_expires):
-        return False
     return other_acquired < expires and acquired < other_expires
+
+
+def _is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def verify(receipt, context, validator=None):
@@ -79,6 +82,9 @@ def verify(receipt, context, validator=None):
     lease = receipt.get("lease")
     if isinstance(lease, dict) and lease.get("grants_sdk_permission") is True:
         return "sdk_permission_claim"
+    # 0 == 0.0 == False in Python, so `const: false` alone would let those through.
+    if isinstance(lease, dict) and lease.get("grants_sdk_permission") is not False:
+        return "schema"
 
     validator = validator or lease_validator()
     structural = classify(validator.errors(receipt), receipt)
@@ -105,6 +111,11 @@ def verify(receipt, context, validator=None):
     )
     if context.get("now") is None or any(_parse_time(value) is None for value in instants if value is not None):
         return "schema"
+    # Occupancy windows the receiver cannot parse must not silently disable the double-occupancy check.
+    active_leases = context.get("active_leases", ())
+    for other in active_leases:
+        if not isinstance(other, dict) or _parse_time(other.get("acquired_at")) is None or _parse_time(other.get("expires_at")) is None:
+            return "schema"
     issued_at = _parse_time(receipt["issued_at"])
     expires_at = _parse_time(receipt["expires_at"])
     now = _parse_time(context.get("now"))
@@ -158,18 +169,23 @@ def verify(receipt, context, validator=None):
     scope = lease["scope"]
     anchor = context.get("resource_anchors", {}).get(scope["resource_id"])
     if anchor is not None:
+        if not isinstance(anchor, dict) or not all(_is_count(anchor.get(key)) for key in ("fencing_token", "generation")):
+            return "schema"
         if lease["fencing_token"] <= anchor["fencing_token"] or lease["generation"] <= anchor["generation"]:
             return "stale_generation"
     held = context.get("lease_anchors", {}).get(lease["lease_id"])
-    if held is not None and lease["fencing_token"] <= held:
-        return "stale_generation"
+    if held is not None:
+        if not _is_count(held):
+            return "schema"
+        if lease["fencing_token"] <= held:
+            return "stale_generation"
 
     recorded = context.get("idempotency", {}).get(lease["idempotency_key"])
     if recorded is not None and recorded != lease_fingerprint(lease):
         return "idempotency_conflict"
 
     if lease["state"] == "active" and scope["exclusive"]:
-        for other in context.get("active_leases", ()):
+        for other in active_leases:
             if other.get("state", "active") != "active":
                 continue
             if other["resource_id"] != scope["resource_id"] or other["lease_id"] == lease["lease_id"]:

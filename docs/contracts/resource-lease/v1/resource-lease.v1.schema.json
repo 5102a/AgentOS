@@ -137,7 +137,7 @@
         "state": {"enum": ["active", "released", "expired", "revoked"]},
         "released_at": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/rfc3339"}]},
         "decision_receipt_id": {"$ref": "#/$defs/identifier"},
-        "grants_sdk_permission": {"const": false},
+        "grants_sdk_permission": {"type": "boolean", "const": false},
         "reason": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/safe_text"}]}
       }
     }
