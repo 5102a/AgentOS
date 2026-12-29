@@ -21,6 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 const MAX_OUTPUT: usize = 65536;
+// Keep aligned with the broker's tool-permit contract (128 args, 8192 bytes
+// each) so every permitted tool remains validatable.
+const MAX_ARGS: usize = 128;
+const MAX_ARG_BYTES: usize = 8192;
 
 pub fn backend() -> &'static str {
     #[cfg(target_os = "macos")]
@@ -47,9 +51,11 @@ pub(crate) fn macos_rules_for_test(policy: &Policy, spec: &Tool) -> Result<Strin
     macos::rules_text(policy, spec)
 }
 pub fn validate(p: &Policy, s: &Tool) -> Result<()> {
-    check(s.argv.len() <= 64, "invalid_tool")?;
+    check(s.argv.len() <= MAX_ARGS, "invalid_tool")?;
     check(
-        s.argv.iter().all(|a| a.len() <= 4096 && !a.contains('\0')),
+        s.argv
+            .iter()
+            .all(|a| a.len() <= MAX_ARG_BYTES && !a.contains('\0')),
         "invalid_tool",
     )?;
     let exe = Path::new(s.argv.first().ok_or(Error("invalid_tool"))?);
@@ -118,157 +124,229 @@ fn nonblock(f: &impl AsFd) -> Result<()> {
     fcntl_setfl(f, fcntl_getfl(f)? | OFlags::NONBLOCK)?;
     Ok(())
 }
-/// Descendant pids below `root`, best effort, used to catch children that
-/// left the process group via setsid. On macOS via libproc; on Linux by
-/// scanning /proc/<pid>/stat parent links. Empty when unavailable.
-fn descendants(root: i32) -> Vec<i32> {
-    let mut found = Vec::new();
-    let mut queue = vec![root];
-    while let Some(pid) = queue.pop() {
-        for child in children_of(pid) {
-            if child != root && !found.contains(&child) {
-                found.push(child);
-                queue.push(child);
-            }
-        }
-        if found.len() >= 1024 {
-            break;
-        }
-    }
-    found
+/// Identity of a live process: pid plus start timestamp, so a reused pid is
+/// never mistaken for a tracked descendant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Proc {
+    pid: i32,
+    start: (u64, u64),
+}
+#[derive(Clone, Copy)]
+struct ProcInfo {
+    start: (u64, u64),
+    zombie: bool,
 }
 #[cfg(target_os = "macos")]
-fn children_of(pid: i32) -> Vec<i32> {
-    let mut buf = [0i32; 256];
-    // SAFETY: buffer is writable and length is given in bytes.
+fn proc_info(pid: i32) -> Option<ProcInfo> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: buffer is valid for the requested size.
     let n = unsafe {
-        libc::proc_listchildpids(
+        libc::proc_pidinfo(
             pid,
-            buf.as_mut_ptr().cast(),
-            (buf.len() * size_of::<i32>()) as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as i32,
         )
     };
-    if n <= 0 {
-        return Vec::new();
+    if n as usize != std::mem::size_of::<libc::proc_bsdinfo>() {
+        return None;
     }
-    let count = (n as usize / size_of::<i32>()).min(buf.len());
-    buf[..count].iter().copied().filter(|&p| p > 0).collect()
+    // SAFETY: proc_pidinfo initialized the struct on full length.
+    let info = unsafe { info.assume_init() };
+    Some(ProcInfo {
+        start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        zombie: info.pbi_status == 5, // SZOMB
+    })
 }
 #[cfg(target_os = "linux")]
-fn children_of(pid: i32) -> Vec<i32> {
+fn linux_stat(pid: i32) -> Option<(i32, u64, bool)> {
+    if pid <= 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the parenthesised comm: state ppid pgrp session ... starttime
+    // is field 22 overall, index 19 after the comm. comm may contain spaces or
+    // parentheses, so split at the last ')'.
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ppid = fields.get(1)?.parse::<i32>().ok()?;
+    let start = fields.get(19)?.parse::<u64>().ok()?;
+    Some((ppid, start, fields.first() == Some(&"Z")))
+}
+#[cfg(target_os = "linux")]
+fn proc_info(pid: i32) -> Option<ProcInfo> {
+    let (_, start, zombie) = linux_stat(pid)?;
+    Some(ProcInfo {
+        start: (start, 0),
+        zombie,
+    })
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_info(_pid: i32) -> Option<ProcInfo> {
+    None
+}
+#[cfg(target_os = "macos")]
+fn children_of(pid: i32) -> Result<Vec<i32>> {
+    // libproc returns the *number of pids*, not a byte count. Query the exact
+    // count first, then size the buffer with slack and grow on truncation.
+    // SAFETY: null buffer with zero size is a count-only query.
+    let count = unsafe { libc::proc_listchildpids(pid, std::ptr::null_mut(), 0) };
+    if count < 0 {
+        return Err(Error("process_scan_failed"));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cap = (count as usize).max(16) + 16;
+    for _ in 0..4 {
+        let mut buf = vec![0i32; cap];
+        // SAFETY: buffer is writable and length is given in bytes.
+        let n = unsafe {
+            libc::proc_listchildpids(
+                pid,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * size_of::<i32>()) as i32,
+            )
+        };
+        if n < 0 {
+            return Err(Error("process_scan_failed"));
+        }
+        let n = n as usize;
+        if n > buf.len() {
+            cap = n + 16;
+            continue;
+        }
+        return Ok(buf[..n].iter().copied().filter(|&p| p > 0).collect());
+    }
+    Err(Error("process_scan_failed"))
+}
+#[cfg(target_os = "linux")]
+fn children_of(pid: i32) -> Result<Vec<i32>> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return out;
+        return Ok(out);
     };
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{name}/stat")) else {
+        let Ok(child) = name.parse::<i32>() else {
             continue;
         };
-        // Fields after the parenthesised comm: state ppid ...; comm may contain
-        // spaces or parentheses, so split at the last ')'.
-        let Some((_, rest)) = stat.rsplit_once(')') else {
+        if child == pid {
             continue;
-        };
-        let mut fields = rest.split_whitespace();
-        let _state = fields.next();
-        let Some(ppid) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
-            continue;
-        };
-        if ppid == pid
-            && let Ok(child) = name.parse::<i32>()
-            && child != pid
-        {
+        }
+        if linux_stat(child).is_some_and(|(ppid, _, _)| ppid == pid) {
             out.push(child);
         }
     }
-    out
+    Ok(out)
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn children_of(_pid: i32) -> Vec<i32> {
-    Vec::new()
+fn children_of(_pid: i32) -> Result<Vec<i32>> {
+    Ok(Vec::new())
 }
-struct Group(i32);
+struct Group {
+    root: i32,
+    tracked: Vec<Proc>,
+}
 impl Group {
-    fn alive(pid: i32) -> bool {
-        // SAFETY: signal 0 only probes for existence/permission.
-        pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    fn new(root: i32) -> Self {
+        Self {
+            root,
+            tracked: Vec::new(),
+        }
     }
-    fn stop(&self) {
-        if self.0 <= 0 {
+    fn group_alive(&self) -> bool {
+        // SAFETY: signal 0 only probes for existence/permission.
+        self.root > 0 && unsafe { libc::kill(-self.root, 0) } == 0
+    }
+    fn live(&self, proc: Proc) -> bool {
+        proc_info(proc.pid).is_some_and(|info| info.start == proc.start && !info.zombie)
+    }
+    /// Breadth-first snapshot of all descendants below `root`, recording
+    /// pid + start time. Must run while the process tree is still attached
+    /// (before reaping root) to catch setsid escapees before reparenting.
+    fn track(&mut self) {
+        if self.root <= 0 {
             return;
         }
-        // Snapshot descendants before signalling so setsid escapees are caught
-        // while their parent link still exists.
-        let tree = descendants(self.0);
-        for pid in &tree {
-            // SAFETY: best-effort kill of a verified descendant pid.
-            unsafe {
-                libc::kill(*pid, libc::SIGKILL);
+        let mut queue = vec![self.root];
+        let mut seen = 0usize;
+        while let Some(pid) = queue.pop() {
+            let Ok(children) = children_of(pid) else {
+                continue;
+            };
+            for child in children {
+                if child == self.root || child <= 1 || seen >= 1024 {
+                    continue;
+                }
+                seen += 1;
+                let Some(info) = proc_info(child) else {
+                    continue;
+                };
+                if info.zombie {
+                    continue;
+                }
+                let proc = Proc {
+                    pid: child,
+                    start: info.start,
+                };
+                if !self.tracked.contains(&proc) {
+                    self.tracked.push(proc);
+                }
+                queue.push(child);
             }
-        }
-        // SAFETY: group id is the positive pid of our own new process group.
-        unsafe {
-            libc::kill(-self.0, libc::SIGKILL);
         }
     }
-    /// Wait until killed group and tracked descendants are gone (or bounded).
-    fn settle(&self, tree: &[i32]) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let pending =
-                tree.iter().any(|&p| Self::alive(p) && !Self::is_zombie(p)) || Self::alive(self.0);
-            if !pending || Instant::now() >= deadline {
-                break;
+    /// SIGKILL every tracked descendant (identity-checked against pid reuse)
+    /// and the process group itself.
+    fn kill_all(&self) {
+        for proc in &self.tracked {
+            if self.live(*proc) {
+                // SAFETY: verified live process with matching start time.
+                unsafe {
+                    libc::kill(proc.pid, libc::SIGKILL);
+                }
             }
+        }
+        if self.root > 0 {
+            // SAFETY: group id is the positive pid of our own new group.
+            unsafe {
+                libc::kill(-self.root, libc::SIGKILL);
+            }
+        }
+    }
+    /// Wait until no tracked descendant or group member is alive. Returns an
+    /// explicit error if the deadline passes with survivors.
+    fn settle(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let pending = self.tracked.iter().any(|&p| self.live(p)) || self.group_alive();
+            if !pending {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error("process_cleanup_failed"));
+            }
+            self.kill_all();
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-    fn is_zombie(pid: i32) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                && let Some((_, rest)) = stat.rsplit_once(')')
-                && rest.trim_start().starts_with('Z')
-            {
-                return true;
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-            // SAFETY: buffer is valid for the requested size.
-            let n = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    std::mem::size_of::<libc::proc_bsdinfo>() as i32,
-                )
-            };
-            if n as usize == std::mem::size_of::<libc::proc_bsdinfo>() {
-                // SAFETY: proc_pidinfo initialized the struct on full length.
-                let info = unsafe { info.assume_init() };
-                return info.pbi_status == 5; // SZOMB
-            }
-        }
-        let _ = pid;
-        false
     }
 }
 impl Drop for Group {
     fn drop(&mut self) {
-        if self.0 > 0 {
-            let tree = descendants(self.0);
-            self.stop();
+        if self.root > 0 {
+            self.kill_all();
             // SAFETY: only reap the child we spawned on exceptional exits.
             unsafe {
-                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+                libc::waitpid(self.root, std::ptr::null_mut(), 0);
             }
-            self.settle(&tree);
+            let _ = self.settle();
         }
     }
 }
@@ -293,7 +371,7 @@ pub fn execute(policy: &Policy, spec: &Tool) -> Result<(Value, Value)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut group = Group(child.id() as i32);
+    let mut group = Group::new(child.id() as i32);
     let mut out = child.stdout.take().ok_or(Error("pipe_error"))?;
     let mut err = child.stderr.take().ok_or(Error("pipe_error"))?;
     nonblock(&out)?;
@@ -305,9 +383,13 @@ pub fn execute(policy: &Policy, spec: &Tool) -> Result<(Value, Value)> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     loop {
         let progress = stdout.drain(&mut out)? | stderr.drain(&mut err)?;
+        // Snapshot descendants while the tree is still attached; once root is
+        // reaped, setsid descendants are reparented to launchd/init and lost.
+        group.track();
         // SAFETY: a single reader reaps this specific child and initializes rusage on success.
-        let pid = unsafe { libc::wait4(group.0, &mut status, libc::WNOHANG, usage.as_mut_ptr()) };
-        if pid == group.0 {
+        let pid =
+            unsafe { libc::wait4(group.root, &mut status, libc::WNOHANG, usage.as_mut_ptr()) };
+        if pid == group.root {
             break;
         }
         if pid < 0 {
@@ -319,18 +401,20 @@ pub fn execute(policy: &Policy, spec: &Tool) -> Result<(Value, Value)> {
         }
         if start.elapsed() >= Duration::from_secs(spec.timeout) {
             timeout = true;
-            group.stop();
+            // Snapshot once more, then kill the group and every tracked
+            // descendant before reaping the direct child.
+            group.track();
+            group.kill_all();
         }
         if !progress {
             std::thread::sleep(Duration::from_millis(2))
         }
     }
-    // The direct child is reaped above; kill anything else left in the group
-    // (background descendants) and wait for them to actually disappear.
-    let tree = descendants(group.0);
-    group.stop();
-    group.settle(&tree);
-    group.0 = 0;
+    // The direct child is reaped above; kill every tracked descendant and
+    // group member, and fail explicitly if any survivor cannot be reaped.
+    group.kill_all();
+    group.settle()?;
+    group.root = 0;
     let end = Instant::now();
     while end.elapsed() < Duration::from_millis(100)
         && (stdout.drain(&mut out)? | stderr.drain(&mut err)?)

@@ -5,7 +5,12 @@ use crate::{
     fingerprint,
     store::{Policy, Tool},
 };
-use std::{fs, os::unix::fs::symlink, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::PathBuf,
+    time::Duration,
+};
 
 struct Fixture {
     base: tempfile::TempDir,
@@ -260,11 +265,32 @@ fn tool_binary_and_argument_bounds_are_validated() {
     let mut nul_arg = good.clone();
     nul_arg.argv.push("bad\0arg".into());
     assert!(executor::validate(&f.policy, &nul_arg).is_err());
+    if executor::backend() != "unavailable" {
+        // Aligned with broker.rs: 128 args and 8192 bytes per argument.
+        for count in [65usize, 128] {
+            let mut many = good.clone();
+            many.argv.extend((0..count - 1).map(|i| format!("a{i}")));
+            assert_eq!(many.argv.len(), count);
+            executor::validate(&f.policy, &many).unwrap();
+        }
+        for size in [4097usize, 8192] {
+            let mut sized = good.clone();
+            sized.argv.push("x".repeat(size));
+            executor::validate(&f.policy, &sized).unwrap();
+        }
+        let mut over_size = good.clone();
+        over_size.argv.push("x".repeat(8193));
+        assert!(executor::validate(&f.policy, &over_size).is_err());
+        let mut over_count = good.clone();
+        over_count.argv.extend((0..128).map(|i| format!("a{i}")));
+        assert_eq!(over_count.argv.len(), 129);
+        assert!(executor::validate(&f.policy, &over_count).is_err());
+    }
     let mut huge_arg = good.clone();
-    huge_arg.argv.push("x".repeat(4097));
+    huge_arg.argv.push("x".repeat(8193));
     assert!(executor::validate(&f.policy, &huge_arg).is_err());
     let mut many_args = good.clone();
-    many_args.argv.extend((0..64).map(|i| format!("a{i}")));
+    many_args.argv.extend((0..128).map(|i| format!("a{i}")));
     assert!(executor::validate(&f.policy, &many_args).is_err());
     let mut zero_timeout = good.clone();
     zero_timeout.timeout = 0;
@@ -327,4 +353,129 @@ fn timeout_kills_entire_process_group_and_descendants() {
         0,
         "descendant {pid} survived timeout"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn timeout_kills_setsid_grandchild_and_blocks_delayed_write() {
+    if executor::backend() == "unavailable" {
+        return;
+    }
+    let f = Fixture::new(true);
+    let grandchild = f.ws.join("out/grand.pid");
+    let delayed = f.ws.join("out/delayed");
+    // Three generations: perl parent -> forked child calling setsid() into a
+    // new process group -> delayed marker write after 1.5s.
+    let script = r#"
+use POSIX qw(setsid);
+my $pid = fork();
+if (!$pid) {
+    setsid();
+    open my $f, ">", "out/grand.pid"; print $f $$; close $f;
+    select undef, undef, undef, 1.5;
+    open my $g, ">", "out/delayed"; print $g "late"; close $g;
+    exit 0;
+}
+sleep 30;
+"#;
+    let tool = f.tool(&["/usr/bin/perl", "-e", script], 1);
+    let started = std::time::Instant::now();
+    let (m, _) = executor::execute(&f.policy, &tool).unwrap();
+    assert_eq!(m["timeout"], true);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let pid: i32 = fs::read_to_string(&grandchild)
+        .expect("grandchild pid written")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    // The setsid grandchild must be gone; no delayed marker may appear.
+    // The grandchild may briefly remain a zombie until its parent is reaped;
+    // treat only a live (non-zombie) process as a survivor.
+    let mut alive = false;
+    for _ in 0..50 {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        // SAFETY: buffer is valid for the requested size.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<libc::proc_bsdinfo>() as i32,
+            )
+        };
+        if n as usize == std::mem::size_of::<libc::proc_bsdinfo>() {
+            // SAFETY: proc_pidinfo initialized the struct on full length.
+            let info = unsafe { info.assume_init() };
+            alive = info.pbi_status != 5; // SZOMB
+        }
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive, "setsid grandchild {pid} survived timeout");
+    std::thread::sleep(Duration::from_millis(1800));
+    assert!(
+        !delayed.exists(),
+        "setsid grandchild wrote delayed marker after timeout"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn concurrent_parent_move_never_publishes_outside_workspace() {
+    // Deterministic race against put(): move `out` to an outside sibling
+    // while a 1 MiB write is in flight, rebuild empty `out`, repeat.
+    for round in 0..8 {
+        let f = Fixture::new(true);
+        let payload = "x".repeat(crate::files::MAX_BYTES);
+        let ws = f.ws.clone();
+        let moved = f.base.path().join(format!("moved-{round}"));
+        let thread_ws = ws.clone();
+        let thread_moved = moved.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let _ = fs::rename(thread_ws.join("out"), &thread_moved);
+                let _ = fs::create_dir(thread_ws.join("out"));
+                let _ = fs::rename(&thread_moved, thread_ws.join("out"));
+                let _ = fs::remove_dir(thread_ws.join("out"));
+            }
+        });
+        let result = files::put(&f.policy, "out/item", &payload, None);
+        handle.join().unwrap();
+        if result.is_ok() {
+            // Success must mean the item is visible in the trusted workspace.
+            assert!(ws.join("out/item").exists());
+        }
+        // Regardless of the race outcome, nothing may be published outside.
+        assert!(
+            !f.base.path().join(format!("moved-{round}/item")).exists(),
+            "escaped publish in round {round}"
+        );
+        if ws.join("out").exists() {
+            assert!(
+                f.tmp_files().is_empty(),
+                "leftover temp file in round {round}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_cleanup_and_directory_permissions_report_errors() {
+    let f = Fixture::new(true);
+    let dir = f.ws.join("out/nested");
+    fs::create_dir_all(&dir).unwrap();
+    // Read-only parent directory: staging must fail and leave no leftovers.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = files::put(&f.policy, "out/nested/item", "data", None);
+    // Running as root bypasses permissions; skip the assertion in that case.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(result.is_err());
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(f.tmp_files().is_empty());
+    assert!(!dir.join("item").exists() || result.is_ok());
 }

@@ -180,6 +180,35 @@ fn fixed_write_scope_refuses_replaced_directory_and_times_out_cleanly() {
         ),
         "unexpected backend {backend}"
     );
+    // Concurrent move of the write scope to an outside sibling while put()
+    // is in flight: a success must be visible inside the workspace, and no
+    // item may ever land in the moved directory.
+    for round in 0..6 {
+        let c3 = Case::new(true, true);
+        let s3 = c3.client();
+        let payload = "y".repeat(agentos_sdk::MAX_BYTES);
+        let root = c3.root.clone();
+        let moved = c3.base.path().join(format!("moved-{round}"));
+        let worker_root = root.clone();
+        let worker_moved = moved.clone();
+        let handle = thread::spawn(move || {
+            for _ in 0..150 {
+                let _ = fs::rename(worker_root.join("out"), &worker_moved);
+                let _ = fs::create_dir(worker_root.join("out"));
+                let _ = fs::rename(&worker_moved, worker_root.join("out"));
+                let _ = fs::remove_dir(worker_root.join("out"));
+            }
+        });
+        let result = s3.put("out/item", &payload, None);
+        handle.join().unwrap();
+        if result.is_ok() {
+            assert!(c3.root.join("out/item").exists());
+        }
+        assert!(
+            !moved.join("item").exists(),
+            "escaped write into moved directory in round {round}"
+        );
+    }
     if backend != "unavailable" {
         let c2 = Case::new(true, true);
         c2.os
