@@ -1,0 +1,45 @@
+{
+  "schema_version": "agentos.correlation/v1",
+  "contract": "action-receipt/v1",
+  "receipt_id": "rcpt-negative-weak-escalation-fixed-put",
+  "correlation": {
+    "project_id": "proj-synthetic-alpha",
+    "run_id": "run-synthetic-0001",
+    "task_id": "task-synthetic-0001",
+    "dispatch_id": "dispatch-synthetic-0001",
+    "sequence": 1,
+    "parent_receipt_id": null,
+    "parent_digest": null
+  },
+  "issued_at": "2027-01-15T11:00:00Z",
+  "expires_at": "2027-01-15T13:00:00Z",
+  "status": "active",
+  "revoked_at": null,
+  "provenance": {
+    "tier": "observed",
+    "issuer": "issuer-synthetic-0001",
+    "policy_ref": null,
+    "broker_id": null,
+    "broker_digest": null
+  },
+  "action": {
+    "action_id": "act-negative-weak-escalation-fixed-put",
+    "action_kind": "fixed_put",
+    "evidence_tier": "observed",
+    "decision_receipt_id": "rcpt-decision-0001",
+    "lease_receipt_id": "rcpt-lease-0001",
+    "fencing_token": 9,
+    "outcome": "succeeded",
+    "resolved_at": "2027-01-15T11:05:00Z",
+    "strong_audit": false,
+    "enforcement_confirmed": false,
+    "artifact_digests": [
+      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "path_patterns": [
+      "artifacts/fixed-put/*.json"
+    ],
+    "reason": null
+  },
+  "digest": "sha256:75d5101e92d546a234ab42e5797d47729ecb9a4d755a23deb6e7838da5bb8489"
+}

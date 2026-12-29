@@ -1,0 +1,50 @@
+{
+  "schema_version": "agentos.correlation/v1",
+  "contract": "decision-receipt/v1",
+  "receipt_id": "rcpt-negative-privacy-path",
+  "correlation": {
+    "project_id": "proj-synthetic-alpha",
+    "run_id": "run-synthetic-0001",
+    "task_id": "task-synthetic-0001",
+    "dispatch_id": "dispatch-synthetic-0001",
+    "sequence": 1,
+    "parent_receipt_id": null,
+    "parent_digest": null
+  },
+  "issued_at": "2027-01-15T11:00:00Z",
+  "expires_at": "2027-01-15T13:00:00Z",
+  "status": "active",
+  "revoked_at": null,
+  "provenance": {
+    "tier": "broker",
+    "issuer": "issuer-synthetic-0001",
+    "policy_ref": null,
+    "broker_id": "broker-synthetic-0001",
+    "broker_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "digest": "sha256:d6468bba5105eeb22c730e110d3bcffa322a1b27e67ab0306e16cd8f1080ca86",
+  "decision": {
+    "recommendation": {
+      "status": "recommended",
+      "basis": "screened"
+    },
+    "admission": {
+      "status": "admitted",
+      "shortfall": 0
+    },
+    "execution_allowed": true,
+    "execution_blockers": [
+      "读取 /Users/synthetic-operator/notes.md 失败"
+    ],
+    "binding": {
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "xhigh",
+      "pool": "codex",
+      "vendor": "openai",
+      "no_extra_charge": true,
+      "wallet": false
+    },
+    "refusal_reasons": []
+  }
+}

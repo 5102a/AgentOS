@@ -1,0 +1,48 @@
+{
+  "schema_version": "agentos.correlation/v1",
+  "contract": "decision-receipt/v1",
+  "receipt_id": "rcpt-negative-chain-self-loop",
+  "correlation": {
+    "project_id": "proj-synthetic-alpha",
+    "run_id": "run-synthetic-0001",
+    "task_id": "task-synthetic-0001",
+    "dispatch_id": "dispatch-synthetic-0001",
+    "sequence": 2,
+    "parent_receipt_id": "rcpt-negative-chain-self-loop",
+    "parent_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "issued_at": "2027-01-15T11:00:00Z",
+  "expires_at": "2027-01-15T13:00:00Z",
+  "status": "active",
+  "revoked_at": null,
+  "provenance": {
+    "tier": "broker",
+    "issuer": "issuer-synthetic-0001",
+    "policy_ref": null,
+    "broker_id": "broker-synthetic-0001",
+    "broker_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "digest": "sha256:2844390d9b7d4e89f25b35b6cd1015fec5dbb2ba2b3b5f19a1d1f7282fbd6135",
+  "decision": {
+    "recommendation": {
+      "status": "recommended",
+      "basis": "screened"
+    },
+    "admission": {
+      "status": "admitted",
+      "shortfall": 0
+    },
+    "execution_allowed": true,
+    "execution_blockers": [],
+    "binding": {
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "effort": "xhigh",
+      "pool": "codex",
+      "vendor": "openai",
+      "no_extra_charge": true,
+      "wallet": false
+    },
+    "refusal_reasons": []
+  }
+}

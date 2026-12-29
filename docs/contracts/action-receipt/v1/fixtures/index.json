@@ -1,0 +1,172 @@
+{
+  "schema": "agentos.contract.fixtures/v1",
+  "contract": "action-receipt/v1",
+  "context": {
+    "project_id": "proj-synthetic-alpha",
+    "run_id": "run-synthetic-0001",
+    "task_id": "task-synthetic-0001",
+    "now": "2027-01-15T12:00:00Z",
+    "last_sequence": 0,
+    "seen_receipt_ids": [
+      "rcpt-action-seen-0001"
+    ],
+    "seen_action_ids": [
+      "act-synthetic-seen-0001"
+    ],
+    "parents": {
+      "rcpt-action-parent-0001": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "trusted_brokers": {
+      "broker-synthetic-0001": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "decision_receipts": {
+      "rcpt-decision-0001": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "lease_receipts": {
+      "rcpt-lease-0001": 8
+    }
+  },
+  "cases": [
+    {
+      "file": "positive-broker-fixed-put.json",
+      "expect": "accept"
+    },
+    {
+      "file": "positive-broker-denied.json",
+      "expect": "accept"
+    },
+    {
+      "file": "positive-observed-pending.json",
+      "expect": "accept"
+    },
+    {
+      "file": "positive-reported-deny-requested.json",
+      "expect": "accept"
+    },
+    {
+      "file": "negative-cross-task.json",
+      "expect": "cross_task"
+    },
+    {
+      "file": "negative-cross-run.json",
+      "expect": "cross_task"
+    },
+    {
+      "file": "negative-cross-project.json",
+      "expect": "cross_task"
+    },
+    {
+      "file": "negative-out-of-order-sequence.json",
+      "expect": "out_of_order",
+      "context": {
+        "last_sequence": 1
+      }
+    },
+    {
+      "file": "negative-out-of-order-window.json",
+      "expect": "out_of_order"
+    },
+    {
+      "file": "negative-replay.json",
+      "expect": "replay"
+    },
+    {
+      "file": "negative-replay-action.json",
+      "expect": "replay"
+    },
+    {
+      "file": "negative-expired.json",
+      "expect": "expired"
+    },
+    {
+      "file": "negative-revoked.json",
+      "expect": "revoked"
+    },
+    {
+      "file": "negative-unknown-version.json",
+      "expect": "unknown_version"
+    },
+    {
+      "file": "negative-unknown-version-contract.json",
+      "expect": "unknown_version"
+    },
+    {
+      "file": "negative-broken-chain-digest.json",
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
+    },
+    {
+      "file": "negative-broken-chain-unknown-parent.json",
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
+    },
+    {
+      "file": "negative-schema-missing-decision.json",
+      "expect": "schema"
+    },
+    {
+      "file": "negative-broken-chain-decision-unknown.json",
+      "expect": "broken_chain"
+    },
+    {
+      "file": "negative-broker-spoof-untrusted.json",
+      "expect": "broker_spoof"
+    },
+    {
+      "file": "negative-broker-spoof-missing-anchor.json",
+      "expect": "broker_spoof"
+    },
+    {
+      "file": "negative-broker-spoof-reported.json",
+      "expect": "broker_spoof"
+    },
+    {
+      "file": "negative-weak-escalation-strong-audit.json",
+      "expect": "weak_evidence_escalation"
+    },
+    {
+      "file": "negative-weak-escalation-fixed-put.json",
+      "expect": "weak_evidence_escalation"
+    },
+    {
+      "file": "negative-deny-requested-spoof.json",
+      "expect": "deny_requested_spoof"
+    },
+    {
+      "file": "negative-deny-requested-enforced.json",
+      "expect": "deny_requested_spoof"
+    },
+    {
+      "file": "negative-schema-unclosed-outcome.json",
+      "expect": "schema"
+    },
+    {
+      "file": "negative-schema-tier-mismatch.json",
+      "expect": "schema"
+    },
+    {
+      "file": "negative-stale-fencing.json",
+      "expect": "stale_fencing_token"
+    },
+    {
+      "file": "negative-unknown-field.json",
+      "expect": "unknown_field"
+    },
+    {
+      "file": "negative-privacy-path.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-secret.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-digest-mismatch.json",
+      "expect": "digest_mismatch"
+    }
+  ]
+}
