@@ -1,0 +1,45 @@
+{
+  "schema_version": "agentos.correlation/v1",
+  "contract": "resource-lease/v1",
+  "receipt_id": "rcpt-lease-released-0001",
+  "correlation": {
+    "project_id": "proj-synthetic-alpha",
+    "run_id": "run-synthetic-0001",
+    "task_id": "task-synthetic-0001",
+    "dispatch_id": "dispatch-synthetic-0001",
+    "sequence": 2,
+    "parent_receipt_id": "rcpt-lease-parent-0001",
+    "parent_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "issued_at": "2027-01-15T11:00:00Z",
+  "expires_at": "2027-01-15T13:00:00Z",
+  "status": "active",
+  "revoked_at": null,
+  "provenance": {
+    "tier": "broker",
+    "issuer": "issuer-synthetic-0001",
+    "policy_ref": null,
+    "broker_id": "broker-synthetic-0001",
+    "broker_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "lease": {
+    "lease_id": "lease-synthetic-0001",
+    "scope": {
+      "resource_type": "local_build_slot",
+      "resource_id": "slot-build-03",
+      "exclusive": true,
+      "holder": "holder-synthetic-0001"
+    },
+    "fencing_token": 5,
+    "generation": 3,
+    "ttl_seconds": 7200,
+    "acquired_at": "2027-01-15T11:00:00Z",
+    "idempotency_key": "idem-lease-0001-release",
+    "state": "released",
+    "released_at": "2027-01-15T11:30:00Z",
+    "decision_receipt_id": "rcpt-decision-0001",
+    "grants_sdk_permission": false,
+    "reason": null
+  },
+  "digest": "sha256:80e490cad1d14ec69475dd10dc273194d0ab43fd6f815962ea73685b0f561b74"
+}

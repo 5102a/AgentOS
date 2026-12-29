@@ -1,0 +1,163 @@
+{
+  "schema": "agentos.contract.manifest/v1",
+  "contract": "resource-lease/v1",
+  "algorithm": "sha256",
+  "files": [
+    {
+      "path": "docs/contracts/resource-lease/v1/README.md",
+      "sha256": "sha256:7d2de7677684686e7c2e72d9c0917f5bb86139e333a4e5b49ef477001c93d93d"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/resource-lease.v1.schema.json",
+      "sha256": "sha256:b9facd9ec9df8c1b8beeafe433fdc78455de58b126b5182a487c98d598e84494"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/index.json",
+      "sha256": "sha256:b49090ff21cd9cbd77208d8a7bd0ee1bbf8c3c72dbddfb1ec0cf6a71099a8839"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-broken-chain-digest.json",
+      "sha256": "sha256:629c126619b339cbd5c730f2c0bd9f64c5675bb95a445802d2b3ea174841fc8b"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-broken-chain-unknown-parent.json",
+      "sha256": "sha256:8739a5a3c437f8b34bb41232aaaec27ad979a67b90572832939f5914bf8334e1"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-broker-spoof-reported.json",
+      "sha256": "sha256:8c09b3787c7ffe69b50aad66563134d210ba204c203e3716c0a4fbf6dfd2ef89"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-broker-spoof-untrusted.json",
+      "sha256": "sha256:41fd5eb4d0b21bbe1e2d11ba261f6b0be84e9b243b4b613ef6eb9054fde24b80"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-cross-project.json",
+      "sha256": "sha256:bce43ea239b92c77b12f474146b6bd96376c07f496f1f1d29bcb8d77cdee25b7"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-cross-run.json",
+      "sha256": "sha256:1f2d63c79610ed05d82780e57fd0c7cc51b7ea8472c2dd40a6a71f1db49945ac"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-cross-task.json",
+      "sha256": "sha256:089c089e4a93fec0078500d763aa977caebd88c35d0d9851f091587b6b2ce87a"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-digest-mismatch.json",
+      "sha256": "sha256:283d1f0dbb82499be2b42537bd4d78716ae65bd0eb95808f9ef330b1ae278d15"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-double-occupancy.json",
+      "sha256": "sha256:7f741b4a3e340a72727f898d19012f521c9dece00b0ff87f48edfd830137458a"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-expired-state.json",
+      "sha256": "sha256:1a0eda3a6bdf40b5a2050a17496dfa05eb8d437d7ed67b41209d6830d12178fd"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-expired.json",
+      "sha256": "sha256:a56fd5811acef447862f9e24dd4a96b324f41af802c148503e631b711462c08b"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-generation-regression.json",
+      "sha256": "sha256:f53fdf45c1038409b79fae91ba755671eed098db218992256a625ea7c5cfa928"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-idempotency-conflict.json",
+      "sha256": "sha256:2d736d427c1888785631f986b3c25d06d8e45ae3d8ee611772b6fb9612cbacda"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-lease-not-active.json",
+      "sha256": "sha256:b3ba37826f020de7f7d3b23052c6d398d03ec8d5f6912ea6a30c2c48c1ea0560"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-out-of-order-sequence.json",
+      "sha256": "sha256:fb80946001193d5eb2b7ea09d58fd445426c0e36d239e2b3c2c2f386412e6ed8"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-out-of-order-window.json",
+      "sha256": "sha256:ee6f991ec78265091dad576dc8b0f235dce9f8ba5e18f8518763aeca3566bd28"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-path.json",
+      "sha256": "sha256:e3d46f1e07e5ef1f43d2d602a9cf245f30fb31beecac513d6105d2acedefdb34"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-privacy-secret.json",
+      "sha256": "sha256:4660c6cb5d77540a8592c967821468c2dd7d6d44b66a28bb22dbf7e0b3248a67"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-replay.json",
+      "sha256": "sha256:5e5b872a3721c98a9da5fe82daa86ff3e5d5d18f33df1719eaa7a76ba94cdf35"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-revoked-consumed.json",
+      "sha256": "sha256:0a8b2b955a8145f4017eafb0c9d829ce12704a7af3583be5e98f4bd33d3d92a1"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-schema-missing-parent.json",
+      "sha256": "sha256:bae1e94b009f08c1bcd9b4fc370b3e5870449b48463e74c44f9c71166cb9cd22"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-sdk-permission-claim.json",
+      "sha256": "sha256:bbc8fd1067c5608c9e1a2fe7319f8c92bd5484ee783492bbadeeaa9b2702da10"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-stale-fencing-token.json",
+      "sha256": "sha256:602e4467c724aa49f5ef351ad21b1e0124782f52a741e7dd0ab29c74224a8ef5"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-stale-lease-holder.json",
+      "sha256": "sha256:d922cf894ba17e20b5de91fd8ae222a1a906fde3d70016b206f654f4274477a0"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-ttl-acquired-drift.json",
+      "sha256": "sha256:552c53c822a42d59b336e659fa77c1fa7e41d4acbd2a0f52ba541aec02663e07"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-ttl-out-of-bounds.json",
+      "sha256": "sha256:87491eac147b88a44f6789aff59ef4f9f6f8d3583114721dfb0d762603d5baf9"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-ttl-window.json",
+      "sha256": "sha256:6989e7daf633d4b47c4b4df55e397373d4e1d1557a03a2befa163f65cd546d10"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-unknown-field.json",
+      "sha256": "sha256:8288cbbfbc9c37c18e3a730f37da153f9924afbafe77978624c8fe297b4083e7"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-unknown-resource-type.json",
+      "sha256": "sha256:bc7f6879d96fccf56d7d917c3d879ccef4f2adc39ee9f026d50c70dcf87ff455"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-unknown-version-schema.json",
+      "sha256": "sha256:c2d3c79a55c85f9f808978887d4df576b4e76e80618d6e38043be6935420dd3f"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/negative-unknown-version.json",
+      "sha256": "sha256:b98b5168eedf68234fbceb2bc740e4536e1d37509f884243de696452c5e3c8e1"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/positive-active.json",
+      "sha256": "sha256:dcb09bdbb7ec14bd9b30490137067027dbef9c8fd643ad0543e8c0c619a0a381"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/positive-released.json",
+      "sha256": "sha256:f802627a7c895fc94dccea34a010c2fb703b5e9f964b27cd0cfe4a7da6fc7d32"
+    },
+    {
+      "path": "docs/contracts/resource-lease/v1/fixtures/positive-revoked.json",
+      "sha256": "sha256:ae41b716e9c29b00d30c0e3f4487671f8944c21e44317cc9a7d73a27e359d020"
+    },
+    {
+      "path": "docs/contracts/common/correlation-v1.schema.json",
+      "sha256": "sha256:66dbec32909bc194da58bab4e1198541e40d6ca8bdb2c51a8a9683bdb30e7a5a"
+    },
+    {
+      "path": "docs/contracts/common/correlation-v1.md",
+      "sha256": "sha256:1c7167bd43e0538d7cbb88a7abeae3f0139ba9e87931493613a6a4a9dfdaf95a"
+    }
+  ]
+}
