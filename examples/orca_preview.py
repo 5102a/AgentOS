@@ -201,7 +201,8 @@ def _single(route, expected, catalog, hard):
     excluded = planning.get("excluded_vendors")
     author = _binding(expected.get("author"), expected.get("author_model"))
     if (
-        type(excluded) is not list
+        ("author" in expected) != ("author_model" in expected)
+        or type(excluded) is not list
         or any(v not in KNOWN_VENDORS for v in excluded)
         or binding.vendor in excluded
         or (
@@ -305,6 +306,13 @@ def preview(route, *, expected_scope, verified_catalog, now):
         or expected.get("worktree_isolated") is not True
     ):
         hard.append("external_checks")
+    # The trusted scope is a closed object. Any other field is overreach, including
+    # wallet, credit, funding, dispatch or proof fields the preview never reads.
+    if any(
+        key not in ("scope", "external_authorized", "worktree_isolated", "author", "author_model")
+        for key in expected
+    ):
+        hard.append("scope_overreach")
     if at is None or until is None or _time(now) is None or not at <= now < until:
         hard.append("invalid_window")
 

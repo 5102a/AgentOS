@@ -76,6 +76,23 @@ class SchemaTests(unittest.TestCase):
             self.assertIsNone(result["candidate"])
             self.response.validate(result)
 
+    def test_scope_overreach_rejected_on_both_layers(self):
+        for extra in ({"useG1Credits": True}, {"funding": "wallet"}, {"proof": "manual"}):
+            req = example()
+            req["expected_scope"].update(extra)
+            self.assertFalse(self.request.is_valid(req))
+            result = preview(**req)
+            self.assertIn("scope_overreach", result["hard_blockers"])
+            self.assertIsNone(result["candidate"])
+            self.response.validate(result)
+        req = example()
+        req["expected_scope"]["author"] = "codex"
+        self.assertFalse(self.request.is_valid(req))
+        result = preview(**req)
+        self.assertIn("author_or_vendor", result["hard_blockers"])
+        self.assertIsNone(result["candidate"])
+        self.response.validate(result)
+
     def test_review_identity(self):
         req = example()
         route, _, planning, *_ = fields(req)

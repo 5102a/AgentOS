@@ -16,6 +16,7 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 
 - `route` 取自协调者本轮同一次查询的 `agentos.route/v1` 对象。拒绝事件列表、事件行、缓存缺号、历史写入错误和通用估算。禁止拿旧结果拼装、补字段、删限制或覆盖窗口。校验 JSON 时拒绝重名键、非有限数和类型转换。计数、序号和 ID 用整数，布尔值不能代替数字。
 - `expected_scope` 来自独立可信的协调上下文。上游只提供 `project` 或 `task` 层级，未提供可验证的具体项目或任务身份。协调者须在本地把原请求、当前项目、任务与返回值绑定，不能仅凭 `route_id` 认定归属。明确核准本次 Orca 独立执行、数据范围与预算后才传 `external_authorized=true`，核实隔离工作树后才传 `worktree_isolated=true`。二者任一缺失或为假均阻断。独立审查另传已核实的原作者客户端 `author` 和实际型号 `author_model`。
+- `expected_scope` 是封闭对象，只接受 `scope`、`external_authorized`、`worktree_isolated`、`author`、`author_model`。出现任何其他字段一律 `scope_overreach`，即使函数从不读取该字段：钱包、额外点数、资金来源、派发、付费回退、证明有效期、手工快照来源等都不能借协调上下文夹带。`author` 与 `author_model` 必须同时出现或同时缺失，只给其一即 `author_or_vendor`。缺字段不构成通过。
 - `verified_catalog` 是协调者传入的本机逐对核准记录数组，默认用空数组。每条恰好五个字符串字段，见下例。调用方只提供当前有效且已核的必要子集。禁止从路由、历史、默认绑定或对方自报生成核准记录。函数无法鉴别伪造的授权、目录或时钟。
 - `now` 是调用方当前 Unix 秒。仅当 `at <= now < selection.until` 时允许预览。过期立即作废，禁止延长或当成并发、余量证明。
 - 输入 Schema（Draft 2020-12）描述本地四个参数，兼容上游说明字段和无候选的等待结果。结构校验后还要过下述跨字段门禁。对外只交接符合封闭输出 Schema 的必要字段。禁止转发完整路由、目录、原话、名册、账号、会话、终端、凭据、绝对路径和其他项目资料。陌生值置空或用固定错误码，不复制原始错误正文。
@@ -105,11 +106,26 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 | 选择 | `panel` | 保留席号、原厂、初评/终评阶段、`panel.waves` 和初评、终评、视觉、原厂、总席位缺口，替补不计席。同厂合票，分批复核，禁止据此发起评审 |
 | 隔离包 | `--read-only-packet`、`read_only_packet`、`planning.packet`、`packet_only` 或 `basis=packet` | 只读展示。原席与 `packet.seats` 分开，包有自己的状态、缺口和批次。未核实照录为 unverified，不得借包操作项目 |
 | 规划 | `recommended` 且 `basis=screened` | 核对排名第 1、模式、任务类型、精确指定与原始席位。conditional、alternative_only、incompatible、alternatives、standbys 均不能补位 |
+| 越权 | `expected_scope` 含契约外字段，或 `author`/`author_model` 不成对 | 停止。分别为 `scope_overreach`、`author_or_vendor`。协调上下文不得夹带钱包、点数、资金、派发、回退或证明字段 |
 | 漂移 | 未知状态、格式错误、非白名单阻断或绑定不明 | 保留可安全展示的部分，停止。不得自动切客户端或伪造缺失数据 |
 
 单席必须是 `scope=full`，原始席与排名的 client、model、effort、pool、scope、role、seat、images、fit、capacity、projected 按上游复制字段逐项一致。拒绝带席号或分阶段的单席，核对 vendor 和指定的型号、强度。独立审查须按下文的精确型号确认作者原厂并在 `excluded_vendors` 中回避，候选厂商不能被排除。
 
 检查 `selection.blocked` 中与本席的模型、客户端或 `模型@池` 对应的限制。其他型号被排除不连带否决本席。要求订阅池等于客户端，band 为 available、selective 或 reserve，capacity 为 ample、selective 或 tight，预计周余及已提供的短窗余量为 0–100，AGY 必须有短窗。有效期由上游综合快照、周窗和短窗给出，函数不刷新额度，不推断真实余额或并发。
+
+## L1/L2 拒绝路径（只读层）
+
+预览只输出四类互不替代的结论：推荐（`planning_status`、`ranked`）、准入（`status`、`shortfall` 与各缺口）、执行许可（恒为 `false`）和拒绝原因（`advisory_blockers`、`hard_blockers`）。任何拒绝或保护不足都只返回只读拒绝：`execution_allowed=false`、`dispatch=false`、`candidate=null`，不派发、不自动补位、不换模、不重试、不付费回退。
+
+| 反例 | 判定 | 拒绝码 |
+| --- | --- | --- |
+| 证明过期或未生效 | `now` 不在 `at <= now < until` 半开窗口内；缺 `until` 不推测新窗口 | `invalid_window` |
+| 资金/钱包歧义 | 任一行 `wallet_enabled`、`useG1Credits`、`paid_fallback`、`retry` 为真或 `funding≠subscription`；协调上下文夹带同类字段 | `policy`、`scope_overreach` |
+| 模型精确匹配失败 | 型号不在白名单（非 `-1214` 后缀的 `deepseek-v4.1-flash`、未授权的 `kimi-k3.2-flash-eco`、带后缀的 `gpt-6.3-astra-1214`）；目录缺该对或 provider ID、强度不等 | `unsupported_binding`、`unverified_pair` |
+| 并发耗尽 | `selection.blocked` 命中本席型号、客户端或 `模型@池`；`capacity`、`band`、`projected` 越界或 AGY 缺短窗 | `quota_or_policy` |
+| 手工快照 | 顶层 `origin`、`history`、`events`、`options`、`history_error`；或 `本地快照不可用，仅提供订阅目录建议` | `history`、该 B 类原文 |
+| 伪造目录或伪造状态 | 目录行键集、类型、绑定、provider ID/强度、重复项不符；状态、准入或任一缺口非 `ok`/0 | `unverified_pair`、`invalid_status`、`admission` |
+| 缺必填关联或保护字段 | 缺 `execution_blockers`、`until`、`blocked`、`excluded_vendors`、成对 `author`、`external_authorized`、`worktree_isolated` | `invalid_blockers`、`invalid_window`、`quota_or_policy`、`author_or_vendor`、`external_checks` |
 
 ## execution_blockers 的来源与精确分级
 
