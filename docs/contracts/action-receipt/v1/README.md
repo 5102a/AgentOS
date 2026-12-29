@@ -69,6 +69,12 @@ E 的十个字段（`schema_version`、`contract`、`receipt_id`、`correlation`
 
 `decision_receipt_id` 必填，指向同任务 `D`；接收方上下文若带 `decision_receipts` 锚点，未知标识即 `broken_chain`。强控资源动作以 `lease_receipt_id` + `fencing_token` 关联 `L`，未知租约即 `broken_chain`，令牌不高于锚点即 `stale_fencing_token`。E 的 `correlation.parent_receipt_id` / `parent_digest` 负责回执间接链，规则与 `D`、`L` 完全一致。
 
+### 接收方必须实现的时间、关联链与策略引用规则（语义级）
+
+- **时间合法性**：`issued_at`、`expires_at`、`revoked_at`（非 null 时）、`action.resolved_at`（非 null 时）与接收方核验时刻必须是**合法日历** RFC 3339 时刻：格式严格（大写 `T`、无空格、显式 `Z` 或 `±HH:MM` 时区），且真实月/日/时/分/秒并在 `datetime` 可表示范围内。任一非法（如 `2027-13-45T99:99:99Z`、`2027-02-30T11:00:00Z`、`2027-01-15 12:00:00+00:00`、缺时区，或 `0001-01-01T00:00:00+00:01` 这类时区偏移越界极值）→ `schema`，**fail-closed：不崩溃、不当作零值或过期处理**，且不进入任何时间比较。
+- **关联链**：上下文提供 `last_sequence` 时它必须是 `>= 0` 的整数（`bool`、浮点、字符串、负数一律 `schema`），且必须 `sequence == last_sequence + 1`（回退**与跳号**均 `out_of_order`）；`parent_receipt_id == receipt_id`（自环）、上下文提供 `last_receipt_id` 时 `parent_receipt_id != last_receipt_id`（分叉挂旧父）均 `broken_chain`。
+- `provenance.tier = policy` 时 `policy_ref` 必须非 null（公共 Schema `if/then` 强制），否则 `schema`。
+
 ## 离线核验顺序与错误码
 
 接收方按顺序判定，命中即拒收：
@@ -77,13 +83,14 @@ E 的十个字段（`schema_version`、`contract`、`receipt_id`、`correlation`
 | --- | --- | --- |
 | 1 | `schema_version` / `contract` 不在支持集合 | `unknown_version` |
 | 2 | 弱证据升级 / `deny_requested` 冒充已拦截 | `weak_evidence_escalation` / `deny_requested_spoof` |
-| 3 | 未声明字段 → `unknown_field`；命中防泄露模式 → `privacy_leak`；其余结构失败 | `schema` |
+| 3 | 未声明字段 → `unknown_field`；命中防泄露模式 → `privacy_leak`；其余结构失败（含 `tier=policy` 缺 `policy_ref`） | `schema` |
 | 4 | `project_id` / `run_id` / `task_id` 与本轮上下文不一致 | `cross_task` |
-| 5 | `sequence` 未递增、`expires_at <= issued_at`、`issued_at` 晚于核验时刻 | `out_of_order` |
+| 4a | `issued_at` / `expires_at` / `revoked_at` / `action.resolved_at` / 接收方 `now` 非法日历或格式、或 `context.last_sequence` 非 `>= 0` 整数 | `schema` |
+| 5 | `sequence != last_sequence + 1`（回退或跳号）、`expires_at <= issued_at`、`issued_at` 晚于核验时刻 | `out_of_order` |
 | 6 | `receipt_id` 或 `action_id` 已消费 | `replay` |
 | 7 | 核验时刻 `>= expires_at` | `expired` |
 | 8 | `status == revoked` 或 `revoked_at` 非 null | `revoked` |
-| 9 | 父引用缺失/摘要不符、`decision_receipt_id` 或 `lease_receipt_id` 不在锚点 | `broken_chain` |
+| 9 | 自环（`parent_receipt_id == receipt_id`）、父引用缺失/摘要不符、上下文带 `last_receipt_id` 时分叉挂旧父、`decision_receipt_id` 或 `lease_receipt_id` 不在锚点 | `broken_chain` |
 | 10 | 非 broker 携带 broker 字段，或 broker 锚点缺失/不符 | `broker_spoof` |
 | 11 | `fencing_token` 不高于租约锚点 | `stale_fencing_token` |
 | 12 | 重算 `digest` 不一致 | `digest_mismatch` |
@@ -99,5 +106,5 @@ E 的十个字段（`schema_version`、`contract`、`receipt_id`、`correlation`
 1. 用本包 `manifest.json` 复算摘要，确认样本未被改动。
 2. 跑离线校验器：`python3 -B -m unittest discover -s tests`（或只跑 `tests/contracts/action_receipt`）。
 3. 逐例核对 `fixtures/index.json`：4 个正例必须 `accept`，全部反例必须命中表内错误码。
-4. 接入方须实现上表 12 步判定，并拒绝任何 `weak_evidence_escalation` / `deny_requested_spoof`；不得把 `observed` / `reported` 当作强审计或已拦截。
-5. 记录自身上下文锚点（`parents`、`trusted_brokers`、`decision_receipts`、`lease_receipts`、`seen_receipt_ids`、`seen_action_ids`），再消费真实回执。
+4. 接入方须实现上表全部判定（含 4a 时间与 `last_sequence` 合法性），并拒绝任何 `weak_evidence_escalation` / `deny_requested_spoof`；不得把 `observed` / `reported` 当作强审计或已拦截。
+5. 记录自身上下文锚点（`parents`、`trusted_brokers`、`decision_receipts`、`lease_receipts`、`seen_receipt_ids`、`seen_action_ids`、`last_sequence`、`last_receipt_id`），再消费真实回执。

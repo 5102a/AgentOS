@@ -7,6 +7,7 @@ Standard library only; jsonschema cross-checks are skipped when unavailable.
 import hashlib
 import io
 import json
+from copy import deepcopy
 import re
 import sys
 import unittest
@@ -188,6 +189,130 @@ class ManifestTests(unittest.TestCase):
                       V.COMMON, V.COMMON.parent / "correlation-v1.md"]
         }
         self.assertEqual(listed, expected)
+
+
+class AdversarialTests(unittest.TestCase):
+    """Fail-closed checks for timestamp, path-prefix, chain and policy bypasses."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.index = load_index()
+        cls.validator = V.action_validator()
+        cls.base = V.load_json(FIXTURES / "positive-broker-fixed-put.json")
+
+    def receipt(self, **over):
+        receipt = deepcopy(self.base)
+        receipt["correlation"].update(over.pop("correlation", {}))
+        receipt["provenance"].update(over.pop("provenance", {}))
+        receipt["action"].update(over.pop("action", {}))
+        receipt.update(over)
+        receipt["digest"] = V.canonical_digest(receipt)
+        return receipt
+
+    def context(self, **over):
+        context = deepcopy(self.index["context"])
+        context.update(over)
+        return context
+
+    def test_illegal_calendar_timestamps(self):
+        illegal = "2027-13-45T99:99:99Z"
+        for top in ({"issued_at": illegal}, {"expires_at": illegal}, {"status": "revoked", "revoked_at": illegal}):
+            with self.subTest(top=top):
+                self.assertEqual(V.verify(self.receipt(**top), self.context(), self.validator), "schema")
+        for action in ({"resolved_at": illegal}, {"resolved_at": "2027-02-30T11:05:00Z"}):
+            with self.subTest(action=action):
+                self.assertEqual(V.verify(self.receipt(action=action), self.context(), self.validator), "schema")
+        for now in (illegal, "2027-01-15T12:00:00", None, 12, ""):
+            with self.subTest(now=now):
+                self.assertEqual(V.verify(self.base, self.context(now=now), self.validator), "schema")
+        context = self.context()
+        del context["now"]
+        self.assertEqual(V.verify(self.base, context, self.validator), "schema")
+
+    def test_strict_timestamp_format_and_overflow(self):
+        bad = (
+            "2027-01-15 12:00:00+00:00",
+            "2027-01-15t12:00:00Z",
+            "0001-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-00:01",
+            "0001-01-01T00:00:00+23:59",
+            "9999-12-31T23:59:59-23:59",
+        )
+        for value in bad:
+            with self.subTest(value=value):
+                self.assertIsNone(V._parse_time(value))
+                self.assertEqual(V.verify(self.receipt(issued_at=value), self.context(), self.validator), "schema")
+                self.assertEqual(V.verify(self.receipt(expires_at=value), self.context(), self.validator), "schema")
+                revoked = self.receipt(status="revoked", revoked_at=value)
+                self.assertEqual(V.verify(revoked, self.context(), self.validator), "schema")
+                self.assertEqual(V.verify(self.receipt(action={"resolved_at": value}), self.context(), self.validator), "schema")
+                self.assertEqual(V.verify(self.base, self.context(now=value), self.validator), "schema")
+
+    def test_illegal_last_sequence(self):
+        for value in (False, True, 1.0, "0", -1, [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(V.verify(self.base, self.context(last_sequence=value), self.validator), "schema")
+        self.assertEqual(V.verify(self.base, self.context(last_sequence=None), self.validator), "accept")
+        self.assertEqual(V.verify(self.base, self.context(last_sequence=0), self.validator), "accept")
+
+    def test_sequence_gap_fork_and_self_loop(self):
+        parent = "rcpt-action-parent-0001"
+        digest = "sha256:" + "2" * 64
+        parents = {parent: digest, "rcpt-action-parent-0002": "sha256:" + "4" * 64}
+        chained = {"sequence": 3, "parent_receipt_id": parent, "parent_digest": digest}
+        self.assertEqual(V.verify(self.receipt(correlation=chained), self.context(last_sequence=1, parents=parents), self.validator), "out_of_order")
+        self.assertEqual(
+            V.verify(self.receipt(correlation=chained), self.context(last_sequence=2, last_receipt_id="rcpt-action-parent-0002", parents=parents), self.validator),
+            "broken_chain",
+        )
+        loop_id = "rcpt-action-self-loop-0001"
+        loop_digest = "sha256:" + "5" * 64
+        loop = self.receipt(receipt_id=loop_id, correlation={"sequence": 2, "parent_receipt_id": loop_id, "parent_digest": loop_digest})
+        self.assertEqual(V.verify(loop, self.context(last_sequence=1, parents={loop_id: loop_digest}), self.validator), "broken_chain")
+        aligned = self.receipt(correlation={"sequence": 2, "parent_receipt_id": parent, "parent_digest": digest})
+        self.assertEqual(
+            V.verify(aligned, self.context(last_sequence=1, last_receipt_id=parent, parents=parents), self.validator),
+            "accept",
+        )
+
+    def test_path_and_credential_bypasses(self):
+        texts = (
+            "file:///Users/synthetic-operator/x",
+            "path:/Users/synthetic-operator/x",
+            "(/Users/synthetic-operator/x)",
+            "[/home/synthetic-operator/x]",
+            "{/private/var/synthetic}",
+            ",/opt/synthetic",
+            "C:/Users/synthetic-operator/x",
+            "C:\\Users\\synthetic-operator\\x",
+            "xoxb-1234567890-abcdefghij",
+            "AKIA1234567890ABCDEF",
+            "passwd=hunter2",
+        )
+        for text in texts:
+            with self.subTest(text=text):
+                receipt = self.receipt(action={"reason": text})
+                self.assertEqual(V.verify(receipt, self.context(), self.validator), "privacy_leak")
+                self.assertTrue(V.privacy_violations(receipt))
+                if Draft202012Validator is not None:
+                    self.assertFalse(jsonschema_validator().is_valid(receipt))
+
+    def test_policy_tier_requires_ref(self):
+        policy = {
+            "tier": "policy",
+            "broker_id": None,
+            "broker_digest": None,
+            "policy_ref": None,
+        }
+        action = {"evidence_tier": "policy", "outcome": "failed", "strong_audit": False, "enforcement_confirmed": False}
+        receipt = self.receipt(provenance=policy, action=action)
+        self.assertEqual(V.verify(receipt, self.context(), self.validator), "schema")
+        if Draft202012Validator is not None:
+            self.assertFalse(jsonschema_validator().is_valid(receipt))
+        receipt = self.receipt(provenance=dict(policy, policy_ref="policy-synthetic-0001"), action=action)
+        self.assertEqual(V.verify(receipt, self.context(), self.validator), "accept")
+        if Draft202012Validator is not None:
+            self.assertTrue(jsonschema_validator().is_valid(receipt))
 
 
 class RegressionTests(unittest.TestCase):

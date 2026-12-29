@@ -92,11 +92,17 @@
     },
     {
       "file": "negative-broken-chain-digest.json",
-      "expect": "broken_chain"
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
     },
     {
       "file": "negative-broken-chain-unknown-parent.json",
-      "expect": "broken_chain"
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
     },
     {
       "file": "negative-schema-missing-decision.json",

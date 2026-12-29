@@ -5,7 +5,7 @@
   "files": [
     {
       "path": "docs/contracts/action-receipt/v1/README.md",
-      "sha256": "sha256:84b757d61dc5f2f701d63713833b1512f884fa8edb6db7957d88b16ffea7cee9"
+      "sha256": "sha256:2110ad733e435075a0f9aea2d9d39599a08d707346ba3fd1d2fc0f4cc75e636d"
     },
     {
       "path": "docs/contracts/action-receipt/v1/action-receipt.v1.schema.json",
@@ -13,11 +13,7 @@
     },
     {
       "path": "docs/contracts/action-receipt/v1/fixtures/index.json",
-      "sha256": "sha256:78a3de9c924de30087d16c36a979f9531375ae5e650fbd979e75e9d27763fc22"
-    },
-    {
-      "path": "docs/contracts/action-receipt/v1/fixtures/index.json",
-      "sha256": "sha256:78a3de9c924de30087d16c36a979f9531375ae5e650fbd979e75e9d27763fc22"
+      "sha256": "sha256:2b368eff19f955749d37b2c5c89cfb694cc07acc7b444eceb9aed83126aa9e4a"
     },
     {
       "path": "docs/contracts/action-receipt/v1/fixtures/negative-broken-chain-decision-unknown.json",
@@ -153,11 +149,11 @@
     },
     {
       "path": "docs/contracts/common/correlation-v1.schema.json",
-      "sha256": "sha256:66dbec32909bc194da58bab4e1198541e40d6ca8bdb2c51a8a9683bdb30e7a5a"
+      "sha256": "sha256:8763f0229c90264a6ee6c5ea78145c8653b3c225fc2b5faadf38cb636434dd65"
     },
     {
       "path": "docs/contracts/common/correlation-v1.md",
-      "sha256": "sha256:1c7167bd43e0538d7cbb88a7abeae3f0139ba9e87931493613a6a4a9dfdaf95a"
+      "sha256": "sha256:78a0f5c2f1447c81c5dfd2e18fcc97e370619dc0c703102ec0206dd6ff4b0dbf"
     }
   ]
 }
