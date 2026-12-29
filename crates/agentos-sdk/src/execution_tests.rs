@@ -490,6 +490,71 @@ sleep 30;
 
 #[cfg(target_os = "macos")]
 #[test]
+fn perl_coop_early_exit_setsid_grandchild_is_killed() {
+    // R3 PERL_COOP repro: the middle process forks a setsid grandchild and
+    // exits 0 immediately (no ready-file handshake). On macOS 26+ platform
+    // binaries drop their environ from KERN_PROCARGS2, so only the inherited
+    // sentinel vnode fd can find and kill the reparented grandchild.
+    if executor::backend() == "unavailable" {
+        return;
+    }
+    for round in 0..5 {
+        let f = Fixture::new(true);
+        let pidfile = f.ws.join("out/coop.pid");
+        let done = f.ws.join("out/done");
+        let script = format!(
+            r#"
+use POSIX qw(setsid);
+my $mid = fork();
+if (!$mid) {{
+    my $pid = fork();
+    if (!$pid) {{
+        setsid();
+        open my $p, ">", "{}"; print $p $$; close $p;
+        select undef, undef, undef, 1.55;
+        open my $d, ">", "{}"; print $d "done"; close $d;
+        exit 0;
+    }}
+    exit 0;
+}}
+sleep 30;
+"#,
+            pidfile.display(),
+            done.display()
+        );
+        let tool = f.tool(&["/usr/bin/perl", "-e", &script], 1);
+        let started = std::time::Instant::now();
+        let (m, _) = executor::execute(&f.policy, &tool).expect("timeout should settle");
+        assert_eq!(m["timeout"], true, "round {round}: {m}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "round {round}: slow return"
+        );
+        let pid: i32 = fs::read_to_string(&pidfile)
+            .unwrap_or_else(|_| panic!("round {round}: grandchild pid missing"))
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        let mut alive = true;
+        for _ in 0..60 {
+            alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive, "round {round}: grandchild {pid} survived timeout");
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(
+            !done.exists(),
+            "round {round}: orphaned grandchild wrote out/done after timeout"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn read_only_update_failing_anchor_restores_original_bytes() {
     let f = Fixture::new(true);
     let target = f.ws.join("out/readonly");

@@ -181,10 +181,33 @@ fn fixed_write_scope_refuses_replaced_directory_and_times_out_cleanly() {
             }
         }
     });
-    let _ = sro.put("out/doc", "modified!!", Some(&ro_sha));
+    let ro_result = sro.put("out/doc", "modified!!", Some(&ro_sha));
     handle.join().unwrap();
+    if let Err(e) = &ro_result {
+        assert!(
+            matches!(
+                e.0,
+                "workspace_changed"
+                    | "cleanup_failed"
+                    | "publish_cleanup_failed"
+                    | "rollback_failed"
+                    | "filesystem_refused"
+            ),
+            "unexpected put error: {e}"
+        );
+    }
     if let Ok(bytes) = fs::read(moved_ro.join("doc")) {
         assert_eq!(bytes, b"original!");
+    }
+    if moved_ro.is_dir() {
+        assert!(
+            !fs::read_dir(&moved_ro).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".agentos-")),
+            "rollback temp file left in moved directory"
+        );
     }
     // A symlinked write scope registered later is also refused.
     assert!(
@@ -227,8 +250,20 @@ fn fixed_write_scope_refuses_replaced_directory_and_times_out_cleanly() {
         });
         let result = s3.put("out/item", &payload, None);
         handle.join().unwrap();
-        if result.is_ok() {
-            assert!(c3.root.join("out/item").exists());
+        match &result {
+            Ok(_) => assert!(c3.root.join("out/item").exists()),
+            Err(e) => assert!(
+                matches!(
+                    e.0,
+                    "workspace_changed"
+                        | "cleanup_failed"
+                        | "publish_cleanup_failed"
+                        | "rollback_failed"
+                        | "filesystem_refused"
+                        | "already_exists"
+                ),
+                "round {round}: unexpected put error: {e}"
+            ),
         }
         assert!(
             !moved.join("item").exists(),

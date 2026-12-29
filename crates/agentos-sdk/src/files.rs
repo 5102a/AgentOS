@@ -165,12 +165,10 @@ fn restore(dir: &File, leaf: &str, old: Option<(&[u8], u32)>, published: [u64; 2
                 Ok(())
             })();
             if write.is_err() {
-                let _ = unlinkat(dir, &rb, AtFlags::empty());
-                return Err(Error("rollback_failed"));
+                return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
             }
             if renameat(dir, &rb, dir, leaf).is_err() {
-                let _ = unlinkat(dir, &rb, AtFlags::empty());
-                return Err(Error("rollback_failed"));
+                return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
             }
             dir.sync_all().map_err(|_| Error("rollback_failed"))
         }
@@ -178,6 +176,14 @@ fn restore(dir: &File, leaf: &str, old: Option<(&[u8], u32)>, published: [u64; 2
             unlinkat(dir, leaf, AtFlags::empty()).map_err(|_| Error("rollback_failed"))?;
             dir.sync_all().map_err(|_| Error("rollback_failed"))
         }
+    }
+}
+/// Map the result of deleting a rollback temp file to an explicit error:
+/// a leftover temp file is never silently discarded.
+fn rollback_residue(res: std::result::Result<(), rustix::io::Errno>) -> Error {
+    match res {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Error("rollback_failed"),
+        Err(_) => Error("publish_cleanup_failed"),
     }
 }
 /// Classify cleanup/rollback failures after a publish attempt. Pre-publish
@@ -308,14 +314,10 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
                 cleanup_failed = true;
             }
         }
-        if rollback_failed {
-            return Err(Error("rollback_failed"));
+        if rollback_failed || cleanup_failed {
+            return Err(classify_failure(published, cleanup_failed, rollback_failed));
         }
-        return Err(if cleanup_failed {
-            classify_failure(published, true, false)
-        } else {
-            e
-        });
+        return Err(e);
     }
     cleanup?;
     if dir.sync_all().is_err() {
@@ -323,11 +325,8 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
         // Roll back the committed write (0400-safe) and never drop errors.
         let rollback = restore(&dir, leaf, old_ref, staged_id);
         let cleanup = remove_tmp(&dir, &tmp);
-        if rollback.is_err() {
-            return Err(Error("rollback_failed"));
-        }
-        if cleanup.is_err() {
-            return Err(Error("publish_cleanup_failed"));
+        if rollback.is_err() || cleanup.is_err() {
+            return Err(classify_failure(true, cleanup.is_err(), rollback.is_err()));
         }
         return Err(Error("filesystem_sync_failed"));
     }
@@ -490,6 +489,22 @@ mod tests {
         let wrong = [0u64, 0u64];
         assert_eq!(
             restore(&dir, leaf, Some(old), wrong).unwrap_err(),
+            Error("rollback_failed")
+        );
+    }
+    #[test]
+    fn rollback_residue_reports_unlink_failures() {
+        assert_eq!(rollback_residue(Ok(())), Error("rollback_failed"));
+        assert_eq!(
+            rollback_residue(Err(rustix::io::Errno::NOENT)),
+            Error("rollback_failed")
+        );
+        assert_eq!(
+            rollback_residue(Err(rustix::io::Errno::PERM)),
+            Error("publish_cleanup_failed")
+        );
+        assert_ne!(
+            rollback_residue(Err(rustix::io::Errno::IO)),
             Error("rollback_failed")
         );
     }
