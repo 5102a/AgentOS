@@ -1,0 +1,123 @@
+{
+  "schema": "agentos.contract.manifest/v1",
+  "contract": "decision-receipt/v1",
+  "algorithm": "sha256",
+  "files": [
+    {
+      "path": "docs/contracts/decision-receipt/v1/README.md",
+      "sha256": "sha256:138c98e58dc39594b7f539043b9e8a3c20c910156d623c7f3bff1774a20c4d3d"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/decision-receipt.v1.schema.json",
+      "sha256": "sha256:3c385ca8997dd6a861d1629f3db1b5002b24c40cdf6204250a307b2a1559c927"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/index.json",
+      "sha256": "sha256:5d1f41f5eced73f0e28c74cd89d75f78103c8cf6f25b642409d9639b75db4c69"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-broken-chain-digest.json",
+      "sha256": "sha256:72c3226bc5f732e6ac2ed3c92b134c07fde46f1712dacf0bd9f32fffab873ad5"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-broken-chain-unknown-parent.json",
+      "sha256": "sha256:16533436fd2fb69b1d53c074924c0b750568dd07b4194cde8b9600111b9065bf"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-broker-spoof-reported.json",
+      "sha256": "sha256:29f90e4686d6988bad51f09da25b2654a6faa0f8cde9a8ac4b6f1bf26d013d53"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-broker-spoof-untrusted.json",
+      "sha256": "sha256:ede4dcf8544acb3e258b5073d328bf982606433a9050ff4446d484b27c89fee0"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-cross-project.json",
+      "sha256": "sha256:f958100d08677f931f61fcccce0feecf891d816c3c5f794d9d91a634a9e523a8"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-cross-run.json",
+      "sha256": "sha256:9323be136dd659723dd20af43ee4f9c5229f2ad709d3c40366c1e21e57dec549"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-cross-task.json",
+      "sha256": "sha256:e56651fc8dc8dcdf3d278ae83fac2b1d31f95a5d109cc06c6149bfc5d82b99ed"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-digest-mismatch.json",
+      "sha256": "sha256:82200cfe176e8b19a57554bbbb3829e189b7a2a6ba832e990a0c88b9e0602197"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-execution-without-recommendation.json",
+      "sha256": "sha256:f88f04c1d51d8d4879ba5eab6982f6e0807213540cfed27c8173f085a0de2c50"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-expired.json",
+      "sha256": "sha256:c588f28e7ab2fbc792f996a4d01a7128f4e08c9928780566b77ca2255a6e6a68"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-out-of-order-sequence.json",
+      "sha256": "sha256:e4d0249658ffa3833180126d92db78d121fc8c0d55e21d43ffc7f3de09317b4a"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-out-of-order-window.json",
+      "sha256": "sha256:24eece8ed3d76b625d5cc9c017f439302acb167616d988ca0e15578a7e6cf195"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-privacy-path.json",
+      "sha256": "sha256:26655a3351a31c81cb75d031c8730bbd2c4f080e91510ea48e95a15b2a978536"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-privacy-secret.json",
+      "sha256": "sha256:b6fe16b54449ca4789d16683da4002a01916eb872670dfb1d1e87511d49fde97"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-replay.json",
+      "sha256": "sha256:fb604b60277f16eb4cf1dae39755ba888d93243dc55bfecd129c8eecaa242cb6"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-revoked.json",
+      "sha256": "sha256:e5185474bdf121ea0430dae08bf1ba8a21e487a19de5e1e866d518777c844047"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-schema-execution-blocked.json",
+      "sha256": "sha256:70caca12dd98e5abfbeb1881134ac6eb40486c4ff25ca327569478e616909b08"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-schema-missing-parent.json",
+      "sha256": "sha256:a56078c65038a9701ec7dfacd046ca5f6c05bdf7a3ce11a184c5561600906ccf"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-unknown-field.json",
+      "sha256": "sha256:ad517d8ee4ac4e7c0b24cfdffd5a884308ee05354db48e0476262733d5e4be9d"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-unknown-version-malformed.json",
+      "sha256": "sha256:74842d185e3cba47867d1d7e51100b3a39a418f01aa6c8a7f2417aa5bf2ff949"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/negative-unknown-version.json",
+      "sha256": "sha256:0d4654a03c8480c0e11f990ac0b74f124dbfa7f2c293899a05c66aca823d2bdb"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/positive-admitted.json",
+      "sha256": "sha256:026257c6a71260767e77f70018bbdbf945d378ad5dff30157c47422e34c246d7"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/positive-chained.json",
+      "sha256": "sha256:c02adf3ab239038dc123fc6e18fb800743c3a984f1ea98880203bdd5a975dc2f"
+    },
+    {
+      "path": "docs/contracts/decision-receipt/v1/fixtures/positive-rejected.json",
+      "sha256": "sha256:91c71cdc3ced11db82a3de7d772849cbeedbba0146532de014820987e1ad17ed"
+    },
+    {
+      "path": "docs/contracts/common/correlation-v1.schema.json",
+      "sha256": "sha256:66dbec32909bc194da58bab4e1198541e40d6ca8bdb2c51a8a9683bdb30e7a5a"
+    },
+    {
+      "path": "docs/contracts/common/correlation-v1.md",
+      "sha256": "sha256:1c7167bd43e0538d7cbb88a7abeae3f0139ba9e87931493613a6a4a9dfdaf95a"
+    }
+  ]
+}

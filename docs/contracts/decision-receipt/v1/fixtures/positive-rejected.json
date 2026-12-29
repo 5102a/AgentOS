@@ -1,0 +1,45 @@
+{
+  "schema_version": "agentos.correlation/v1",
+  "contract": "decision-receipt/v1",
+  "receipt_id": "rcpt-positive-rejected",
+  "correlation": {
+    "project_id": "proj-synthetic-alpha",
+    "run_id": "run-synthetic-0001",
+    "task_id": "task-synthetic-0001",
+    "dispatch_id": "dispatch-synthetic-0001",
+    "sequence": 1,
+    "parent_receipt_id": null,
+    "parent_digest": null
+  },
+  "issued_at": "2027-01-15T11:00:00Z",
+  "expires_at": "2027-01-15T13:00:00Z",
+  "status": "active",
+  "revoked_at": null,
+  "provenance": {
+    "tier": "policy",
+    "issuer": "issuer-synthetic-0002",
+    "policy_ref": "policy-synthetic-0001",
+    "broker_id": null,
+    "broker_digest": null
+  },
+  "digest": "sha256:80144eaf8ac040998e9f75941fd78f58eaf7e88a988858a73e6104658f9a9ae4",
+  "decision": {
+    "recommendation": {
+      "status": "recommended",
+      "basis": "screened"
+    },
+    "admission": {
+      "status": "rejected",
+      "shortfall": 2
+    },
+    "execution_allowed": false,
+    "execution_blockers": [],
+    "binding": null,
+    "refusal_reasons": [
+      {
+        "code": "admission_shortfall",
+        "detail": "缺口 2 席，未获准入"
+      }
+    ]
+  }
+}
