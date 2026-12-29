@@ -37,10 +37,23 @@ pub fn backend() -> &'static str {
     "unavailable"
 }
 
+/// Hard requirement: a missing sandbox backend is always a refusal, never a
+/// fallback to an unconfined spawn.
+pub(crate) fn require_backend(available: bool) -> Result<()> {
+    check(available, "backend_unavailable")
+}
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn macos_rules_for_test(policy: &Policy, spec: &Tool) -> Result<String> {
+    macos::rules_text(policy, spec)
+}
 pub fn validate(p: &Policy, s: &Tool) -> Result<()> {
     let exe = Path::new(s.argv.first().ok_or(Error("invalid_tool"))?);
+    let root = files::root_of(p)?;
     check(
-        exe.is_absolute() && exe.canonicalize()? == exe && fingerprint(exe)? == s.sha256,
+        exe.is_absolute()
+            && !exe.starts_with(root)
+            && exe.canonicalize()? == exe
+            && fingerprint(exe)? == s.sha256,
         "tool_changed",
     )?;
     for scope in &s.write {
@@ -48,7 +61,7 @@ pub fn validate(p: &Policy, s: &Tool) -> Result<()> {
         files::directory(p, scope)?;
     }
     check((1..=600).contains(&s.timeout), "invalid_timeout")?;
-    check(backend() != "unavailable", "backend_unavailable")
+    require_backend(backend() != "unavailable")
 }
 fn command(p: &Policy, s: &Tool) -> Result<Command> {
     validate(p, s)?;
@@ -100,25 +113,113 @@ fn nonblock(f: &impl AsFd) -> Result<()> {
     fcntl_setfl(f, fcntl_getfl(f)? | OFlags::NONBLOCK)?;
     Ok(())
 }
+/// Descendant pids below `root`, best effort, used to catch children that
+/// left the process group via setsid. On macOS via libproc; on Linux by
+/// scanning /proc/<pid>/stat parent links. Empty when unavailable.
+fn descendants(root: i32) -> Vec<i32> {
+    let mut found = Vec::new();
+    let mut queue = vec![root];
+    while let Some(pid) = queue.pop() {
+        for child in children_of(pid) {
+            if child != root && !found.contains(&child) {
+                found.push(child);
+                queue.push(child);
+            }
+        }
+        if found.len() >= 1024 {
+            break;
+        }
+    }
+    found
+}
+#[cfg(target_os = "macos")]
+fn children_of(pid: i32) -> Vec<i32> {
+    let mut buf = [0i32; 256];
+    // SAFETY: buffer is writable and length is given in bytes.
+    let n = unsafe {
+        libc::proc_listchildpids(
+            pid,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * size_of::<i32>()) as i32,
+        )
+    };
+    if n <= 0 {
+        return Vec::new();
+    }
+    let count = (n as usize / size_of::<i32>()).min(buf.len());
+    buf[..count].iter().copied().filter(|&p| p > 0).collect()
+}
+#[cfg(target_os = "linux")]
+fn children_of(pid: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{name}/stat")) else {
+            continue;
+        };
+        // Fields after the parenthesised comm: state ppid ...; comm may contain
+        // spaces or parentheses, so split at the last ')'.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let _state = fields.next();
+        let Some(ppid) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if ppid == pid
+            && let Ok(child) = name.parse::<i32>()
+            && child != pid
+        {
+            out.push(child);
+        }
+    }
+    out
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn children_of(_pid: i32) -> Vec<i32> {
+    Vec::new()
+}
 struct Group(i32);
 impl Group {
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence/permission.
+        pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    }
     fn stop(&self) {
-        if self.0 > 0 {
-            // SAFETY: group id is the positive pid of our own new process group.
+        if self.0 <= 0 {
+            return;
+        }
+        // Snapshot descendants before signalling so setsid escapees are caught
+        // while their parent link still exists.
+        let tree = descendants(self.0);
+        for pid in &tree {
+            // SAFETY: best-effort kill of a verified descendant pid.
             unsafe {
-                libc::kill(-self.0, libc::SIGKILL);
+                libc::kill(*pid, libc::SIGKILL);
             }
+        }
+        // SAFETY: group id is the positive pid of our own new process group.
+        unsafe {
+            libc::kill(-self.0, libc::SIGKILL);
         }
     }
 }
 impl Drop for Group {
     fn drop(&mut self) {
         if self.0 > 0 {
+            let tree = descendants(self.0);
             self.stop();
             // SAFETY: only reap the child we spawned on exceptional exits.
             unsafe {
                 libc::waitpid(self.0, std::ptr::null_mut(), 0);
             }
+            self.settle(&tree);
         }
     }
 }
@@ -175,7 +276,11 @@ pub fn execute(policy: &Policy, spec: &Tool) -> Result<(Value, Value)> {
             std::thread::sleep(Duration::from_millis(2))
         }
     }
+    // The direct child is reaped above; kill anything else left in the group
+    // (background descendants) and wait for them to actually disappear.
+    let tree = descendants(group.0);
     group.stop();
+    group.settle(&tree);
     group.0 = 0;
     let end = Instant::now();
     while end.elapsed() < Duration::from_millis(100)

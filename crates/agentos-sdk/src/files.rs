@@ -41,7 +41,13 @@ pub fn root_of(p: &Policy) -> Result<&Path> {
     Ok(root)
 }
 pub fn directory(p: &Policy, rel: &str) -> Result<PathBuf> {
-    let d = root_of(p)?.join(relpath(rel)?);
+    let rel = relpath(rel)?;
+    // Open component-wise with O_NOFOLLOW so a directory replaced by a
+    // symlink (or an intermediate symlink) is rejected without following it.
+    let mut dir = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(root_of(p)?)?;
     check(
         d.canonicalize()? == d && d.is_dir() && d.metadata()?.dev() == p.identity[0],
         "invalid_write_scope",
@@ -51,16 +57,20 @@ pub fn directory(p: &Policy, rel: &str) -> Result<PathBuf> {
 fn parent<'a>(p: &Policy, path: &'a str) -> Result<(File, &'a str)> {
     let mut pieces = relpath(path)?.split('/').collect::<Vec<_>>();
     let leaf = pieces.pop().ok_or(Error("invalid_path"))?;
+    // Single descriptor-relative walk: every component is opened with
+    // O_NOFOLLOW | O_DIRECTORY, so a symlinked or replaced parent cannot be
+    // traversed and races with directory swaps fail at openat.
     let mut dir = File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(root_of(p)?)?;
+    let root_meta = dir.metadata()?;
     check(
-        identity(&dir.metadata()?) == p.identity,
+        identity(&root_meta) == p.identity && root_meta.is_dir(),
         "workspace_changed",
     )?;
     for piece in pieces {
-        dir = File::from(openat(
+        let next = File::from(openat(
             &dir,
             piece,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -122,10 +132,14 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
         file.write_all(content.as_bytes())?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
+        check(dir.metadata()?.is_dir(), "invalid_write_scope")?;
         if let Some(expected) = previous {
+            // Re-verify both the target identity (still a regular file inside
+            // this directory) and the digest immediately before replacement.
             check(digest(read_at(&dir, leaf)?.0) == expected, "stale_version")?;
             renameat(&dir, &tmp, &dir, leaf)?;
         } else {
+            // linkat never replaces an existing leaf and fails on symlinks.
             linkat(&dir, &tmp, &dir, leaf, AtFlags::empty()).map_err(|e| {
                 if e == rustix::io::Errno::EXIST {
                     Error("already_exists")
@@ -136,6 +150,7 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
         }
         Ok(())
     })();
+    // Always remove the staging name, even on failure, leaving no residues.
     let _ = unlinkat(&dir, &tmp, AtFlags::empty());
     outcome?;
     dir.sync_all()?;

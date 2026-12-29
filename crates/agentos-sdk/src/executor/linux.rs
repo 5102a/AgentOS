@@ -163,6 +163,8 @@ fn filter() -> Result<BpfProgram> {
     .map_err(|_| Error("filter_setup_failed"))
 }
 pub fn command(policy: &Policy, spec: &Tool) -> Result<Command> {
+    // Never degrade to an unconfined spawn when Landlock ABI 3+ is absent.
+    crate::check(available(), "backend_unavailable")?;
     let fd = rules(policy, spec)?;
     let filter = filter()?;
     let mut cmd = Command::new(&spec.argv[0]);
