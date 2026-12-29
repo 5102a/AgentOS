@@ -424,6 +424,28 @@ class Advice(unittest.TestCase):
         self.assertIn("缺少读数", str(p))
         self.assertEqual(p["ranked"][0]["vendor"], "google")
 
+    def test_unverified_author_allocates_nothing(self):
+        for mode in ("one", "panel"):
+            with self.subTest(mode=mode):
+                x = self.env.go(
+                    "demo",
+                    "job",
+                    "--select",
+                    mode,
+                    "--type",
+                    "review",
+                    "--author",
+                    "omp",
+                )
+                self.assertFalse(x["execution_allowed"])
+                p = x["selection"]["planning"]
+                self.assertTrue(p["unverified_author"])
+                self.assertEqual(p["ranked"], [])
+                self.assertEqual(p["alternatives"], [])
+                self.assertEqual(p["status"], "incompatible")
+                self.assertEqual(p["shortfall"], p["target"])
+                self.assertIn("无法核实", "".join(p["conditions"]))
+
     def test_original_author_when_omitted(self):
         x = self.env.go("demo", "job", "--type", "review", "--select", "panel")
         self.assertFalse(x["selection"]["selected"])

@@ -39,7 +39,7 @@ class Recusal(unittest.TestCase):
         ):
             with self.subTest(author=author):
                 self.assertEqual(jury.author_vendor(author), vendor)
-        inv = {"clients": {"omp": {"model": OPEN_DESIGN}}}
+        inv = {"clients": {"omp": {"model": OPEN_DESIGN, "matches": True}}}
         self.assertEqual(jury.author_vendor("omp", inv), "minimax")
         for author in (None, "", "unknown-author", "deepseek-v4.1-flash", 7):
             with self.subTest(unresolved=author):
@@ -76,6 +76,47 @@ class Recusal(unittest.TestCase):
         self.assertIn("无法核实", s["reason"])
         self.assertEqual(s["shortfall"], 5)
         self.assertIsNone(s["panel"]["author_vendor"])
+
+    def test_unverified_author_allocates_nothing(self):
+        # The fixture binds omp to a model outside the verified whitelist, so
+        # neither a single seat nor a panel may leak a substitute into advice.
+        for mode in ("one", "panel"):
+            with self.subTest(mode=mode):
+                x = self.env.env.go(
+                    "demo",
+                    "job",
+                    "--select",
+                    mode,
+                    "--type",
+                    "review",
+                    "--author",
+                    "omp",
+                )
+                self.assertFalse(x["execution_allowed"])
+                p = x["selection"]["planning"]
+                self.assertTrue(p["unverified_author"])
+                self.assertEqual(p["ranked"], [])
+                self.assertEqual(p["alternatives"], [])
+                self.assertEqual(p["status"], "incompatible")
+                self.assertEqual(p["shortfall"], p["target"])
+                self.assertIn("无法核实", "".join(p["conditions"]))
+
+    def test_unverified_binding_is_not_a_vendor(self):
+        inv = {"clients": {"omp": {"model": OPEN_DESIGN}}}
+        self.assertIsNone(jury.author_vendor("omp", inv))
+        for matches in (False, 1, "yes", None):
+            with self.subTest(matches=matches):
+                self.assertIsNone(
+                    jury.author_vendor(
+                        "omp", {"clients": {"omp": {"model": OPEN_DESIGN, "matches": matches}}}
+                    )
+                )
+        self.assertEqual(
+            jury.author_vendor(
+                "omp", {"clients": {"omp": {"model": OPEN_DESIGN, "matches": True}}}
+            ),
+            "minimax",
+        )
 
     def test_same_vendor_models_share_one_vote(self):
         s = self.env.ask("--evidence", "mixed", "--reserve-final")

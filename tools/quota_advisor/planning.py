@@ -234,14 +234,16 @@ def advice(
     if pin and pin not in policy.ALIASES:
         p["conditions"].append("指定型号不在已核实目录，替代项必须另行确认")
     author = args.author or (task.get("agent") if kind == "review" else None)
+    unverified_author = bool(author) and jury.author_vendor(author, inv) is None
     if kind == "review" and not args.author:
         if author:
             avoid.update(jury.excluded({"author": author, "exclude": []}, inv))
             p["excluded_vendors"] = sorted(avoid)
         p["conditions"].append("原作者未核实，先确认并排除同厂，不可按此分配")
-    if author and jury.author_vendor(author, inv) is None:
+    if unverified_author:
         # Recusal cannot be verified, so no seat may be allocated at all.
         seeds = []
+        p["unverified_author"] = True
         p["conditions"].append("原作者厂商无法核实，不能确认跨厂回避，不分配席位")
     if screen["kind"] in policy.SPECIAL:
         p["conditions"].append(
@@ -413,8 +415,9 @@ def advice(
         )
         options.append(((bool(visual), client in allowed, bool(b), score), row))
     options.sort(key=lambda pair: pair[0], reverse=True)
-    if dev:
-        # No substitute model, no seat fill and no paid lane for these projects.
+    if dev or unverified_author:
+        # No substitute model, no seat fill and no paid lane for these projects
+        # or for an author whose vendor cannot be verified.
         options = []
     final_vendor = next(
         (jury.VENDORS[r["model"]] for r in seeds if r.get("stage") == "final"), None

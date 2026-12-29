@@ -51,8 +51,10 @@ def author_vendor(author, inv=None):
     if author == "agy":
         return "google"
     if author == "omp":
-        binding = ((inv or {}).get("clients", {}).get("omp") or {}).get("model")
-        return VENDORS.get(bare_model(binding))
+        client = (inv or {}).get("clients", {}).get("omp") or {}
+        if client.get("matches") is not True:
+            return None
+        return VENDORS.get(bare_model(client.get("model")))
     name = bare_model(author)
     if name in VENDORS:
         return VENDORS[name]
