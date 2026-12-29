@@ -1,0 +1,45 @@
+{
+  "schema_version": "agentos.correlation/v1",
+  "contract": "action-receipt/v1",
+  "receipt_id": "rcpt-negative-broker-spoof-reported",
+  "correlation": {
+    "project_id": "proj-synthetic-alpha",
+    "run_id": "run-synthetic-0001",
+    "task_id": "task-synthetic-0001",
+    "dispatch_id": "dispatch-synthetic-0001",
+    "sequence": 1,
+    "parent_receipt_id": null,
+    "parent_digest": null
+  },
+  "issued_at": "2027-01-15T11:00:00Z",
+  "expires_at": "2027-01-15T13:00:00Z",
+  "status": "active",
+  "revoked_at": null,
+  "provenance": {
+    "tier": "reported",
+    "issuer": "issuer-synthetic-0001",
+    "policy_ref": null,
+    "broker_id": "broker-synthetic-0001",
+    "broker_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "action": {
+    "action_id": "act-negative-broker-spoof-reported",
+    "action_kind": "client_report",
+    "evidence_tier": "reported",
+    "decision_receipt_id": "rcpt-decision-0001",
+    "lease_receipt_id": null,
+    "fencing_token": null,
+    "outcome": "succeeded",
+    "resolved_at": "2027-01-15T11:05:00Z",
+    "strong_audit": false,
+    "enforcement_confirmed": false,
+    "artifact_digests": [
+      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "path_patterns": [
+      "artifacts/fixed-put/*.json"
+    ],
+    "reason": null
+  },
+  "digest": "sha256:3a477d5c14629da80a7a21fd49ab848cbb331674d5f3942d0f26143ecf646ea7"
+}
