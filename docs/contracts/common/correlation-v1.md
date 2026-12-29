@@ -24,7 +24,7 @@
 | `revoked_at` | string \| null | `status=revoked` 必须为 RFC 3339；`active` 必须 null | 撤销时刻 |
 | `provenance.tier` | string | `policy` \| `broker` \| `observed` \| `reported` | 证据层级：`policy` 策略裁定、`broker` 本机 broker 签发、`observed` 宿主机观测、`reported` 客户端自报 |
 | `provenance.issuer` | string | identifier | 发行主体标识 |
-| `provenance.policy_ref` | string \| null | identifier | 策略裁定引用；仅 `policy` 层应非 null |
+| `provenance.policy_ref` | string \| null | identifier | 策略裁定引用；`tier=policy` 时**必须非 null**（Schema `if/then` 强制），其他层为 null |
 | `provenance.broker_id` | string \| null | identifier | broker 身份；仅 `tier=broker` 允许非 null |
 | `provenance.broker_digest` | string \| null | `sha256:<64 hex>` | broker 身份摘要；仅 `tier=broker` 允许非 null |
 | `digest` | string | `sha256:<64 hex>` | 内容摘要：去掉 `digest` 字段后按 `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)` 编码 UTF-8 求 SHA-256 |
@@ -36,17 +36,18 @@
 1. **未知版本**　`schema_version != agentos.correlation/v1` 或 `contract` 不在支持集合 → `unknown_version`。
 2. **结构与封闭**　Draft 2020-12 校验失败；出现未声明字段 → `unknown_field`；命中防泄露模式 → `privacy_leak`；其余 → `schema`。
 3. **跨任务串接**　`correlation.project_id / run_id / task_id` 与接收方本轮可信上下文不一致 → `cross_task`。
-4. **错序**　`sequence` 小于上下文已消费的最大序号、`expires_at <= issued_at` 或 `issued_at` 晚于核验时刻 → `out_of_order`。
-5. **重放**　`receipt_id` 已在本上下文消费过 → `replay`。
-6. **过期**　核验时刻 `>= expires_at` → `expired`。
-7. **撤销**　`status == revoked` 或 `revoked_at` 非 null → `revoked`。
-8. **断链**　`sequence >= 2` 而缺父引用，或 `parent_digest` 与上下文父回执摘要不一致，或父回执未知 → `broken_chain`。
-9. **冒充 broker**　`tier != broker` 却携带 `broker_id` / `broker_digest`；或 `tier == broker` 但 `broker_id` 不在可信锚点、或 `broker_digest` 与锚点不符 → `broker_spoof`。
-10. **内容摘要**　重算 `digest` 不一致 → `digest_mismatch`。
+4. **时间合法性**　`issued_at`、`expires_at`、`revoked_at`（非 null 时）与接收方 `context.now` 必须是**合法日历** RFC 3339 时刻（真实月/日/时/分/秒且带时区）。任一非法（如 `2027-13-45T99:99:99Z` 或缺时区）→ `schema`，**禁止崩溃、禁止当作零值或过期处理**。
+5. **错序**　`expires_at <= issued_at`、`issued_at` 晚于核验时刻，或上下文提供 `last_sequence` 时 `sequence != last_sequence + 1`（回退**与跳号**均拒收）→ `out_of_order`。
+6. **重放**　`receipt_id` 已在本上下文消费过 → `replay`。
+7. **过期**　核验时刻 `>= expires_at` → `expired`。
+8. **撤销**　`status == revoked` 或 `revoked_at` 非 null → `revoked`。
+9. **断链**　`parent_receipt_id == receipt_id`（自环）；`sequence >= 2` 而缺父引用；父回执未知或 `parent_digest` 与上下文父回执摘要不一致；上下文提供 `last_receipt_id` 时 `parent_receipt_id != last_receipt_id`（分叉挂载旧父回执）→ `broken_chain`。
+10. **冒充 broker**　`tier != broker` 却携带 `broker_id` / `broker_digest`；或 `tier == broker` 但 `broker_id` 不在可信锚点、或 `broker_digest` 与锚点不符 → `broker_spoof`。
+11. **内容摘要**　重算 `digest` 不一致 → `digest_mismatch`。
 
 ## 防泄露约束
 
-`safe_text`（自由文本，如拒绝原因明细）禁止：绝对路径（`/Users/`、`/home/`、`/private/`、`/var/`、`/tmp/`、`/opt/`、`/etc/`、`/Volumes/`、`C:\`）、`~/`、密钥类词（api key / token / secret / password / credential / bearer / authorization）、私钥与常见凭据前缀。回执内不得出现原始私密会话、账号、终端输出；未知值用固定错误码或 `null` 表达。
+`safe_text`（自由文本，如拒绝原因明细）禁止：绝对路径（`/Users/`、`/home/`、`/private/`、`/var/`、`/tmp/`、`/opt/`、`/etc/`、`/Volumes/`、Windows 盘符 `X:\` 或 `X:/`）、`~/`。路径判定的前缀锚点是「非标识符字符或字符串起点」，因此 `file:///Users/…`、`path:/Users/…`、`(/Users/…)`、`[/Users/…]`、`<…/Users/…>`、`,/Users/…` 一律命中，不得用分隔符前缀绕过。同时禁止密钥类词（api key / token / secret / password / credential / bearer / authorization / passwd=）与凭据模式（`sk-…`、`ghp_…`、`xoxb-…`、`AKIA` + 16 位大写数字、私钥头）。回执内不得出现原始私密会话、账号、终端输出；未知值用固定错误码或 `null` 表达。
 
 ## 演进
 

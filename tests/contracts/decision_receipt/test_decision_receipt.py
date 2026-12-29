@@ -9,6 +9,7 @@ import io
 import json
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -126,8 +127,100 @@ class FixtureTests(unittest.TestCase):
         for case in self.index["cases"]:
             with self.subTest(case=case["file"]):
                 receipt = V.load_json(FIXTURES / case["file"])
-                valid = js.is_valid(receipt)
-                self.assertEqual(valid, case["expect"] not in structural)
+                expected = case.get("schema_valid", case["expect"] not in structural)
+                self.assertEqual(js.is_valid(receipt), expected)
+
+    def test_stdlib_matches_jsonschema(self):
+        if Draft202012Validator is None:
+            self.skipTest("jsonschema not installed")
+        js = jsonschema_validator()
+        for case in self.index["cases"]:
+            with self.subTest(case=case["file"]):
+                receipt = V.load_json(FIXTURES / case["file"])
+                self.assertEqual(not self.validator.errors(receipt), js.is_valid(receipt))
+
+
+class AdversarialTests(unittest.TestCase):
+    """Fail-closed checks for timestamp, path-prefix and chain bypasses."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.index = load_index()
+        cls.validator = V.receipt_validator()
+        cls.base = V.load_json(FIXTURES / "positive-admitted.json")
+
+    def receipt(self, **over):
+        receipt = deepcopy(self.base)
+        receipt["correlation"].update(over.pop("correlation", {}))
+        receipt.update(over)
+        receipt["digest"] = V.canonical_digest(receipt)
+        return receipt
+
+    def context(self, **over):
+        context = dict(self.index["context"])
+        context.update(over)
+        return context
+
+    def test_illegal_calendar_timestamps(self):
+        for issued, expires in (
+            ("2027-13-45T99:99:99Z", "2027-13-46T99:99:99Z"),
+            ("2027-02-30T11:00:00Z", "2027-02-30T13:00:00Z"),
+            ("2027-01-15T11:00:00", "2027-01-15T13:00:00Z"),
+        ):
+            with self.subTest(issued=issued):
+                receipt = self.receipt(issued_at=issued, expires_at=expires)
+                self.assertEqual(V.verify(receipt, self.context(), self.validator), "schema")
+        revoked = self.receipt(status="revoked", revoked_at="2027-13-45T99:99:99Z")
+        self.assertEqual(V.verify(revoked, self.context(), self.validator), "schema")
+        for now in ("2027-13-45T99:99:99Z", "2027-01-15T12:00:00", None, 12):
+            with self.subTest(now=now):
+                self.assertEqual(V.verify(self.base, self.context(now=now), self.validator), "schema")
+
+    def test_path_and_credential_bypasses(self):
+        texts = (
+            "file:///Users/synthetic-operator/x",
+            "path:/Users/synthetic-operator/x",
+            "(/Users/synthetic-operator/x)",
+            "[/home/synthetic-operator/x]",
+            "{/private/var/synthetic}",
+            "</tmp/synthetic>",
+            ",/opt/synthetic",
+            "C:/Users/synthetic-operator/x",
+            "xoxb-1234567890-abcdefghij",
+            "AKIA1234567890ABCDEF",
+            "passwd=hunter2",
+        )
+        for text in texts:
+            with self.subTest(text=text):
+                receipt = self.receipt()
+                receipt["decision"]["execution_blockers"] = [text]
+                receipt["digest"] = V.canonical_digest(receipt)
+                self.assertEqual(V.verify(receipt, self.context(), self.validator), "privacy_leak")
+                self.assertTrue(V.privacy_violations(receipt))
+                if Draft202012Validator is not None:
+                    self.assertFalse(jsonschema_validator().is_valid(receipt))
+
+    def test_sequence_gap_fork_and_self_loop(self):
+        parents = {"rcpt-parent-00000001": "sha256:" + "2" * 64, "rcpt-parent-00000002": "sha256:" + "4" * 64}
+        gap = self.receipt(correlation={"sequence": 3, "parent_receipt_id": "rcpt-parent-00000001", "parent_digest": parents["rcpt-parent-00000001"]})
+        self.assertEqual(V.verify(gap, self.context(last_sequence=1, parents=parents), self.validator), "out_of_order")
+        fork = self.receipt(correlation={"sequence": 3, "parent_receipt_id": "rcpt-parent-00000001", "parent_digest": parents["rcpt-parent-00000001"]})
+        self.assertEqual(
+            V.verify(fork, self.context(last_sequence=2, last_receipt_id="rcpt-parent-00000002", parents=parents), self.validator),
+            "broken_chain",
+        )
+        loop_id = "rcpt-self-loop-0001"
+        loop_digest = "sha256:" + "5" * 64
+        loop = self.receipt(receipt_id=loop_id, correlation={"sequence": 2, "parent_receipt_id": loop_id, "parent_digest": loop_digest})
+        self.assertEqual(
+            V.verify(loop, self.context(last_sequence=1, parents={loop_id: loop_digest}), self.validator),
+            "broken_chain",
+        )
+        self.assertEqual(
+            V.verify(self.receipt(correlation={"sequence": 2, "parent_receipt_id": "rcpt-parent-00000001", "parent_digest": parents["rcpt-parent-00000001"]}),
+                     self.context(last_sequence=1, last_receipt_id="rcpt-parent-00000001", parents=parents), self.validator),
+            "accept",
+        )
 
 
 class ManifestTests(unittest.TestCase):

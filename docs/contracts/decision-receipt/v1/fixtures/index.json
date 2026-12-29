@@ -28,7 +28,10 @@
     },
     {
       "file": "positive-chained.json",
-      "expect": "accept"
+      "expect": "accept",
+      "context": {
+        "last_sequence": 1
+      }
     },
     {
       "file": "negative-cross-task.json",
@@ -54,6 +57,16 @@
       "expect": "out_of_order"
     },
     {
+      "file": "negative-sequence-gap.json",
+      "expect": "out_of_order",
+      "context": {
+        "last_sequence": 1,
+        "parents": {
+          "rcpt-parent-00000001": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      }
+    },
+    {
       "file": "negative-replay.json",
       "expect": "replay"
     },
@@ -75,11 +88,39 @@
     },
     {
       "file": "negative-broken-chain-digest.json",
-      "expect": "broken_chain"
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
     },
     {
       "file": "negative-broken-chain-unknown-parent.json",
-      "expect": "broken_chain"
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1
+      }
+    },
+    {
+      "file": "negative-chain-fork.json",
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 2,
+        "last_receipt_id": "rcpt-parent-00000002",
+        "parents": {
+          "rcpt-parent-00000001": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "rcpt-parent-00000002": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      }
+    },
+    {
+      "file": "negative-chain-self-loop.json",
+      "expect": "broken_chain",
+      "context": {
+        "last_sequence": 1,
+        "parents": {
+          "rcpt-negative-chain-self-loop": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      }
     },
     {
       "file": "negative-schema-missing-parent.json",
@@ -94,6 +135,10 @@
       "expect": "broker_spoof"
     },
     {
+      "file": "negative-policy-missing-ref.json",
+      "expect": "schema"
+    },
+    {
       "file": "negative-unknown-field.json",
       "expect": "unknown_field"
     },
@@ -102,8 +147,46 @@
       "expect": "privacy_leak"
     },
     {
+      "file": "negative-privacy-file-url.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-colon-path.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-paren-path.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-windows-drive.json",
+      "expect": "privacy_leak"
+    },
+    {
       "file": "negative-privacy-secret.json",
       "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-privacy-credential.json",
+      "expect": "privacy_leak"
+    },
+    {
+      "file": "negative-timestamp-illegal.json",
+      "expect": "schema",
+      "schema_valid": true
+    },
+    {
+      "file": "negative-timestamp-illegal-revoked.json",
+      "expect": "schema",
+      "schema_valid": true
+    },
+    {
+      "file": "negative-timestamp-naive-now.json",
+      "expect": "schema",
+      "context": {
+        "now": "2027-01-15T12:00:00"
+      },
+      "schema_valid": true
     },
     {
       "file": "negative-schema-execution-blocked.json",

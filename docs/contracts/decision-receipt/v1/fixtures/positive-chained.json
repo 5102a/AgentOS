@@ -22,7 +22,7 @@
     "broker_id": "broker-synthetic-0001",
     "broker_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
   },
-  "digest": "sha256:7f2e30044467d33a10cbc8733c5a8ee5eaed2d7230bb88d552f2ef65c0b4b1ee",
+  "digest": "sha256:ee0b9c4a7dd698f86b454d49956ab599d4021aec16d785bd544c5d2fe0f3d9f8",
   "decision": {
     "recommendation": {
       "status": "recommended",
@@ -32,10 +32,8 @@
       "status": "admitted",
       "shortfall": 0
     },
-    "execution_allowed": false,
-    "execution_blockers": [
-      "角色未开放原生调用"
-    ],
+    "execution_allowed": true,
+    "execution_blockers": [],
     "binding": {
       "client": "codex",
       "model": "gpt-6.3-astra",

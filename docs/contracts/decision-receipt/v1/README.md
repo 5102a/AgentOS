@@ -48,13 +48,13 @@ E 的十个字段（`schema_version`、`contract`、`receipt_id`、`correlation`
 | `unknown_version` | `schema_version` / `contract` 不在支持集合 |
 | `unknown_field` | 出现未声明字段（封闭对象被破坏） |
 | `privacy_leak` | 命中防泄露模式（绝对路径、密钥类词、凭据前缀） |
-| `schema` | 其他 Draft 2020-12 结构或跨字段门禁失败 |
+| `schema` | 其他 Draft 2020-12 结构或跨字段门禁失败；`issued_at` / `expires_at` / `revoked_at` / 接收方 `now` 不是合法日历 RFC 3339 时刻（含缺时区）时也归此码，**fail-closed，不崩溃** |
 | `cross_task` | `project_id` / `run_id` / `task_id` 与本轮可信上下文不一致 |
-| `out_of_order` | 序号回退、`expires_at <= issued_at` 或 `issued_at` 晚于核验时刻 |
+| `out_of_order` | 上下文提供 `last_sequence` 时 `sequence != last_sequence + 1`（回退或跳号）、`expires_at <= issued_at`、`issued_at` 晚于核验时刻 |
 | `replay` | `receipt_id` 已消费过 |
 | `expired` | 核验时刻 `>= expires_at` |
 | `revoked` | `status=revoked` 或 `revoked_at` 非 null |
-| `broken_chain` | 缺父引用、父摘要不符或父回执未知 |
+| `broken_chain` | 自环（`parent_receipt_id == receipt_id`）、缺父引用、父摘要不符、父回执未知，或上下文提供 `last_receipt_id` 时挂载了旧父回执（分叉） |
 | `broker_spoof` | 非 `broker` 层携带 broker 身份，或 `broker` 层身份/摘要不在可信锚点 |
 | `execution_not_permitted` | 未获推荐却放行 |
 | `digest_mismatch` | 重算 `digest` 不一致 |

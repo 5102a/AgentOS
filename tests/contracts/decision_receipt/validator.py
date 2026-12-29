@@ -174,12 +174,16 @@ def receipt_validator():
 
 
 def _parse_time(text):
+    """Return an aware UTC datetime, or None when the value is not a legal RFC 3339 instant."""
     if not isinstance(text, str):
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def canonical_digest(receipt):
@@ -243,8 +247,18 @@ def verify(receipt, context, validator=None):
 
     issued_at = _parse_time(receipt["issued_at"])
     expires_at = _parse_time(receipt["expires_at"])
-    now = _parse_time(context["now"])
-    if expires_at <= issued_at or issued_at > now or correlation["sequence"] <= context["last_sequence"]:
+    revoked_at = _parse_time(receipt["revoked_at"]) if receipt["revoked_at"] is not None else None
+    now = _parse_time(context.get("now"))
+    if issued_at is None or expires_at is None or now is None:
+        return "schema"
+    if receipt["revoked_at"] is not None and revoked_at is None:
+        return "schema"
+
+    sequence = correlation["sequence"]
+    last_sequence = context.get("last_sequence")
+    if expires_at <= issued_at or issued_at > now:
+        return "out_of_order"
+    if last_sequence is not None and sequence != last_sequence + 1:
         return "out_of_order"
     if receipt["receipt_id"] in context["seen_receipt_ids"]:
         return "replay"
@@ -253,12 +267,16 @@ def verify(receipt, context, validator=None):
     if receipt["status"] == "revoked" or receipt["revoked_at"] is not None:
         return "revoked"
 
-    sequence = correlation["sequence"]
     parent_id = correlation["parent_receipt_id"]
+    if parent_id == receipt["receipt_id"]:
+        return "broken_chain"
     if sequence == 1:
         if parent_id is not None or correlation["parent_digest"] is not None:
             return "broken_chain"
     else:
+        last_receipt_id = context.get("last_receipt_id")
+        if last_receipt_id is not None and parent_id != last_receipt_id:
+            return "broken_chain"
         known = context["parents"].get(parent_id)
         if known is None or known != correlation["parent_digest"]:
             return "broken_chain"
