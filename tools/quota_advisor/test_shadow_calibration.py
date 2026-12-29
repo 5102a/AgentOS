@@ -98,7 +98,8 @@ class ShadowCalibrationTest(unittest.TestCase):
         self.assertEqual(out["eligible_pools"], [])
 
     def test_three_weeks_short(self):
-        out = sc.evaluate(make_rows(weeks=3))
+        # 4 ISO week labels spanning 21 days = 3 complete natural weeks.
+        out = sc.evaluate(make_rows(weeks=4))
         self.assertEqual(out["pools"][0]["complete_weeks"], 3)
         self.assert_not_eligible(out, "complete_weeks_short")
 
@@ -138,6 +139,27 @@ class ShadowCalibrationTest(unittest.TestCase):
         self.assertAlmostEqual(pool["brier_reduction_pct"], 4.9, places=4)
         self.assert_not_eligible(out, "brier_reduction_insufficient")
 
+    def _brier_boundary_rows(self, improved_rows):
+        rows = make_rows(count=10050, weeks=5, all_pass=True,
+                         baseline_pass=0.9, baseline_fail=0.9,
+                         shadow_pass=0.9, shadow_fail=0.9)
+        for i in range(len(rows) - 10000, len(rows)):
+            rows[i]["shadow_p"] = 1.0 if i < len(rows) - 10000 + improved_rows else 0.9
+        return rows
+
+    def test_brier_reduction_499_percent_short(self):
+        rows = self._brier_boundary_rows(499)
+        pool = sc.evaluate(rows, holdout_size=10000)["pools"][0]
+        self.assertEqual(pool["brier_reduction_pct"], 4.99)
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertIn("brier_reduction_insufficient", pool["reasons"])
+
+    def test_brier_reduction_exact_50_percent_eligible(self):
+        rows = self._brier_boundary_rows(500)
+        pool = sc.evaluate(rows, holdout_size=10000)["pools"][0]
+        self.assertEqual(pool["brier_reduction_pct"], 5.0)
+        self.assertTrue(pool["eligible_for_bounded_tuning"])
+
     def test_baseline_brier_zero_not_tuned(self):
         rows = make_rows(all_pass=True, baseline_pass=1.0, baseline_fail=1.0,
                          shadow_pass=1.0, shadow_fail=1.0)
@@ -169,14 +191,15 @@ class ShadowCalibrationTest(unittest.TestCase):
         self.assertEqual(out["pools"][0]["valid_samples"], 90)
         self.assert_not_eligible(out, "valid_samples_short")
 
-    def test_duplicate_same_task_round_dropped(self):
+    def test_duplicate_same_task_round_conflict_rejected(self):
         rows = make_rows(count=120)
         dup = dict(rows[0])
         dup["baseline_p"] = 0.0
         out = sc.evaluate(rows + [dup])
-        self.assertEqual(out["duplicate_dropped"], 1)
-        self.assertEqual(out["pools"][0]["valid_samples"], 120)
-        self.assertTrue(out["pools"][0]["eligible_for_bounded_tuning"])
+        self.assertEqual(out["duplicate_dropped"], 0)
+        self.assertEqual(out["pools"][0]["valid_samples"], 119)
+        self.assertGreaterEqual(out["pools"][0]["violations"], 1)
+        self.assert_not_eligible(out, "hard_gate_violation")
 
     def test_excluded_outcomes_dropped(self):
         rows = make_rows(count=120)
@@ -294,6 +317,196 @@ class ShadowCalibrationTest(unittest.TestCase):
     def test_breaker_no_events_clean(self):
         self.assertEqual(sc.circuit_breaker([], ()),
                          {"trip_kill_switch": False, "reasons": []})
+
+
+    # --- S1 complete natural-week window ---------------------------------
+    def _offset_rows(self, offsets):
+        rows = make_rows(count=120, weeks=5)
+        for i, r in enumerate(rows):
+            r["timestamp"] = stamp(offsets[i % len(offsets)] + i)
+        return rows
+
+    def test_fifteen_day_24s_span_rejected(self):
+        day = 86400
+        out = sc.evaluate(self._offset_rows([6 * day, 7 * day, 14 * day, 21 * day + 24]))
+        pool = out["pools"][0]
+        self.assertLess(pool["complete_weeks"], 4)
+        self.assert_not_eligible(out, "complete_weeks_short")
+
+    def test_four_mondays_span_rejected(self):
+        offsets = [i * 7 * 86400 for i in range(4)]
+        out = sc.evaluate(self._offset_rows(offsets))
+        self.assertLess(out["pools"][0]["complete_weeks"], 4)
+        self.assert_not_eligible(out, "complete_weeks_short")
+
+    def test_skipped_week_rejected(self):
+        day = 86400
+        out = sc.evaluate(self._offset_rows([0, 14 * day, 49 * day, 105 * day]))
+        self.assertLess(out["pools"][0]["complete_weeks"], 4)
+        self.assert_not_eligible(out, "complete_weeks_short")
+
+    def test_full_four_week_window_eligible(self):
+        out = sc.evaluate(make_rows(count=120, weeks=5),
+                          window=("2026-01-05T00:00:00Z", "2026-02-02T00:00:00Z"))
+        pool = out["pools"][0]
+        self.assertEqual(pool["complete_weeks"], 4)
+        self.assertTrue(pool["eligible_for_bounded_tuning"])
+
+    # --- S2 order-independent dedup and violations -----------------------
+    def test_conflicting_duplicates_100_shuffles_identical(self):
+        import random
+        rows = make_rows(count=120)
+        dup = dict(rows[0])
+        dup["baseline_p"] = 0.0
+        base = sc.evaluate(rows + [dup])
+        self.assertEqual(base["pools"][0]["valid_samples"], 119)
+        self.assertGreaterEqual(base["pools"][0]["violations"], 1)
+        for seed in range(100):
+            shuffled = [dict(r) for r in rows + [dup]]
+            random.Random(seed).shuffle(shuffled)
+            self.assertEqual(repr(sc.evaluate(shuffled)), repr(base))
+
+    def test_conflicting_duplicate_violation_retained_last_or_first(self):
+        rows = make_rows(count=120)
+        bad = dict(rows[0])
+        bad["shadow_p"] = 0.0
+        bad["violations"] = ["hard_gate_drift"]
+        out_last = sc.evaluate(rows + [bad])
+        out_first = sc.evaluate([bad] + rows)
+        for out in (out_last, out_first):
+            self.assertGreaterEqual(out["pools"][0]["violations"], 1)
+            self.assert_not_eligible(out, "hard_gate_violation")
+
+    def test_excluded_rows_keep_violations(self):
+        for outcome in ("pending", "mixed_attribution", "not_executed"):
+            rows = make_rows(count=120)
+            bad = dict(rows[0])
+            bad.update(task_id="excl-" + outcome, outcome=outcome,
+                       violations=["hard_gate_drift"])
+            out = sc.evaluate(rows + [bad])
+            pool = out["pools"][0]
+            self.assertEqual(pool["valid_samples"], 120)
+            self.assertGreaterEqual(pool["violations"], 1)
+            self.assert_not_eligible(out, "hard_gate_violation")
+
+    def test_invalid_round_ids_rejected(self):
+        for rid in (1.0, 1.5, "001", " 1 ", 0, -1, True, [], {}):
+            rows = make_rows(count=120)
+            rows[0]["round_id"] = rid
+            with self.assertRaises(ValueError):
+                sc.evaluate(rows)
+
+    def test_missing_or_wrong_kind_size_rejected(self):
+        for field in ("kind", "size"):
+            for value in (None, 1, " code", "code "):
+                rows = make_rows(count=120)
+                if value is None:
+                    del rows[0][field]
+                else:
+                    rows[0][field] = value
+                out = sc.evaluate(rows)
+                pool = out["pools"][0]
+                self.assertFalse(pool["eligible_for_bounded_tuning"])
+                self.assertGreaterEqual(pool["violations"], 1)
+                self.assertIn("hard_gate_violation", pool["reasons"])
+
+    # --- S3 round ordering independent of input order --------------------
+    def test_inverted_rounds_rejected_both_orders(self):
+        rows = make_rows(count=120)
+        rows[0].update(round_id=2, timestamp=stamp(0))
+        rows[1].update(task_id=rows[0]["task_id"], round_id=1, timestamp=stamp(10))
+        for seq in (rows, rows[::-1]):
+            with self.assertRaises(ValueError):
+                sc.evaluate(seq)
+
+    def test_tied_round_timestamps_rejected(self):
+        rows = make_rows(count=120)
+        rows[0].update(round_id=1, timestamp=stamp(0))
+        rows[1].update(task_id=rows[0]["task_id"], round_id=2, timestamp=stamp(0))
+        with self.assertRaises(ValueError):
+            sc.evaluate(rows)
+
+    def test_normal_rounds_reversed_input_accepted(self):
+        rows = make_rows(count=120)
+        rows[0].update(round_id=1, timestamp=stamp(0))
+        rows[1].update(task_id=rows[0]["task_id"], round_id=2, timestamp=stamp(10))
+        out_a = sc.evaluate(rows)
+        rows_rev = [dict(r) for r in rows[::-1]]
+        out_b = sc.evaluate(rows_rev)
+        self.assertEqual(out_a["pools"][0]["valid_samples"], 120)
+        self.assertEqual(out_a["pools"][0]["complete_weeks"],
+                         out_b["pools"][0]["complete_weeks"])
+
+    # --- S4 empirical first-pass rate and breaker linkage ----------------
+    def test_flipping_first_pass_labels_changes_delta(self):
+        rows = make_rows(count=120, weeks=5, baseline_pass=0.5,
+                         baseline_fail=0.5, shadow_pass=0.5, shadow_fail=0.5)
+        for r in rows:
+            r["first_pass_label"] = True
+        before = sc.evaluate(rows)["pools"][0]
+        for r in rows:
+            r["first_pass_label"] = not r["first_pass_label"]
+        after = sc.evaluate(rows)["pools"][0]
+        self.assertNotEqual(before["empirical_first_pass_rate"],
+                            after["empirical_first_pass_rate"])
+        self.assertNotEqual(before["first_pass_rate_delta_pp_exact"],
+                            after["first_pass_rate_delta_pp_exact"])
+
+    def test_breaker_trips_on_exact_300001pp_drop_from_evaluate(self):
+        rows = make_rows(count=150, weeks=5)
+        for i in range(50, 150):
+            rows[i]["first_pass_label"] = i < 140  # holdout 90/100
+        out = sc.evaluate(rows, holdout_size=100, baseline_ref="0.9300001")
+        pool = out["pools"][0]
+        self.assertEqual(pool["first_pass_rate_delta_pp"], -3.0)
+        self.assertLess(sc.Fraction(pool["first_pass_rate_delta_pp_exact"]), -3)
+        breaker = sc.circuit_breaker([pool])
+        self.assertTrue(breaker["trip_kill_switch"])
+        self.assertIn("first_pass_drop:codex:all", breaker["reasons"])
+
+    def test_breaker_exact_minus_3pp_does_not_trip_from_evaluate(self):
+        rows = make_rows(count=150, weeks=5)
+        for i in range(50, 150):
+            rows[i]["first_pass_label"] = i < 140
+        out = sc.evaluate(rows, holdout_size=100, baseline_ref="0.93")
+        self.assertFalse(sc.circuit_breaker([out["pools"][0]])["trip_kill_switch"])
+
+    def test_breaker_trips_on_pool_violation(self):
+        out = sc.evaluate(make_rows(count=120), violations=("hard_gate_drift",))
+        pool = out["pools"][0]
+        self.assertEqual(pool["violations"], 1)
+        breaker = sc.circuit_breaker([pool])
+        self.assertTrue(breaker["trip_kill_switch"])
+        self.assertTrue(any(r.startswith("violation:") for r in breaker["reasons"]))
+
+    def test_breaker_expands_strata_and_trips_on_large_drop(self):
+        rows = make_rows(count=140, weeks=5, size="small")
+        large = make_rows(count=140, weeks=5, size="large")
+        for i, r in enumerate(large):
+            r["task_id"] = "large-%04d" % i
+        combined = []
+        # Interleave timestamps so the pool holdout splits evenly.
+        for i in range(140):
+            combined.append(rows[i])
+            combined.append(large[i])
+        for r in combined:
+            r["baseline_p"] = 0.7
+            r["shadow_p"] = 0.7
+        for idx, r in enumerate(combined):
+            if idx >= len(combined) - 30:
+                if r["size"] == "small":
+                    r["first_pass_label"] = True
+                else:
+                    r["first_pass_label"] = (idx % 10) < 6
+        out = sc.evaluate(combined, holdout_size=30, baseline_ref="0.7")
+        pool = out["pools"][0]
+        strata = {s["stratum"]: s for s in pool["strata"]}
+        self.assertGreater(pool["first_pass_rate_delta_pp"], -3.0)
+        large_exact = sc.Fraction(strata["code/large"]["first_pass_rate_delta_pp_exact"])
+        self.assertLess(large_exact, -3)
+        breaker = sc.circuit_breaker([pool])
+        self.assertTrue(breaker["trip_kill_switch"])
+        self.assertIn("first_pass_drop:codex:code/large", breaker["reasons"])
 
     # --- zero live impact ----------------------------------------------
     def test_evaluation_does_not_touch_hybrid_state(self):
