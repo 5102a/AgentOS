@@ -518,5 +518,161 @@ class CliTests(unittest.TestCase):
         self.assertEqual(report["weeks"][0]["numerator"], 1)
 
 
+class ExcludedResourceIsolationTests(unittest.TestCase):
+    """Non-local waits are dropped before any evidence check: zero pollution."""
+
+    DEFECTS = (
+        "no_timestamps",
+        "only_start",
+        "reversed",
+        "no_task",
+        "bad_state",
+        "bad_source",
+        "stray_task",
+    )
+
+    def defect(self, form, resource):
+        event = {"event": "wait", "resource": resource, "task_id": "t1"}
+        if form == "no_timestamps":
+            return event
+        if form == "only_start":
+            return event | {"start": "2027-01-04T01:00:00+08:00"}
+        if form == "reversed":
+            return event | {"start": "2027-01-04T05:00:00+08:00", "end": "2027-01-04T01:00:00+08:00"}
+        if form == "no_task":
+            return {"event": "wait", "resource": resource, "start": "2027-01-04T01:00:00+08:00", "end": "2027-01-04T01:20:00+08:00"}
+        if form == "bad_state":
+            return event | {
+                "state": "queued",
+                "start": "2027-01-04T01:00:00+08:00",
+                "end": "2027-01-04T01:20:00+08:00",
+            }
+        if form == "bad_source":
+            return event | {
+                "source": "unknown-exporter",
+                "start": "2027-01-04T01:00:00+08:00",
+                "end": "2027-01-04T01:20:00+08:00",
+            }
+        return event | {
+            "task_id": "stray",
+            "start": "2027-01-04T01:00:00+08:00",
+            "end": "2027-01-04T01:20:00+08:00",
+        }
+
+    def report(self, form, resource):
+        events = []
+        for week in WEEKS[:4]:
+            events.append(dispatch(f"{week}-a", week))
+            events.append(
+                raw_wait(
+                    f"{week}-a",
+                    LOCAL_RESOURCES[0],
+                    f"{MONDAYS[week]}T01:00:00+08:00",
+                    f"{MONDAYS[week]}T01:20:00+08:00",
+                )
+            )
+        events.append(self.defect(form, resource))
+        return evaluate(document(events, weeks=WEEKS[:4]))
+
+    def test_defective_excluded_events_never_pollute(self):
+        for resource in EXCLUDED_RESOURCES:
+            for form in self.DEFECTS:
+                with self.subTest(resource=resource, form=form):
+                    report = self.report(form, resource)
+                    self.assertEqual(report["unattributed_missing"], 0)
+                    self.assertEqual(report["unattributed_reasons"], [])
+                    self.assertTrue(report["threshold_reached"])
+                    for row in report["weeks"]:
+                        self.assertEqual(row["status"], "met")
+                        self.assertEqual(row["missing_count"], 0)
+                        self.assertEqual(row["numerator"], 1)
+                        self.assertEqual(row["denominator"], 1)
+
+    def test_long_excluded_wait_never_enters_the_numerator(self):
+        for resource in EXCLUDED_RESOURCES:
+            with self.subTest(resource=resource):
+                events = [
+                    dispatch("t1", "2027-W01"),
+                    raw_wait(
+                        resource=resource,
+                        task="t1",
+                        start="2027-01-04T01:00:00+08:00",
+                        end="2027-01-04T05:00:00+08:00",
+                    ),
+                ]
+                row = rows(evaluate(document(events)))["2027-W01"]
+                self.assertEqual(row["numerator"], 0)
+                self.assertEqual(row["status"], "not_met")
+
+    def test_local_resource_defects_still_fail_closed(self):
+        for form in self.DEFECTS:
+            with self.subTest(form=form):
+                report = self.report(form, LOCAL_RESOURCES[0])
+                self.assertFalse(report["threshold_reached"])
+                row = rows(report)["2027-W01"]
+                self.assertTrue(row["status"] == "unknown" or report["unattributed_missing"] > 0)
+
+    def test_unknown_resource_defects_still_fail_closed(self):
+        for form in self.DEFECTS:
+            with self.subTest(form=form):
+                report = self.report(form, "local_mystery")
+                self.assertFalse(report["threshold_reached"])
+
+
+class DuplicateWeekDeclarationTests(unittest.TestCase):
+    def test_repeated_week_label_is_never_overridden(self):
+        events = [dispatch("t1", "2027-W01")]
+        doc = {
+            "events": events,
+            "weeks": [
+                {"week": "2027-W01", "complete": True},
+                {"week": "2027-W01", "complete": True},
+            ],
+        }
+        report = evaluate(doc)
+        row = rows(report)["2027-W01"]
+        self.assertEqual(row["data_scope"], "invalid")
+        self.assertEqual(row["status"], "unknown")
+        self.assertIn("duplicate_week_label", row["reasons"])
+        self.assertFalse(report["threshold_reached"])
+
+    def test_conflicting_week_label_is_unknown(self):
+        events = [dispatch("t1", "2027-W01")]
+        doc = {
+            "events": events,
+            "weeks": [
+                {"week": "2027-W01", "complete": True},
+                {"week": "2027-W01", "complete": False},
+            ],
+        }
+        row = rows(evaluate(doc))["2027-W01"]
+        self.assertEqual(row["status"], "unknown")
+        self.assertIn("duplicate_week_label", row["reasons"])
+
+
+class StrictJsonInputTests(unittest.TestCase):
+    def run_cli(self, payload):
+        return subprocess.run(
+            [sys.executable, "-B", str(ROOT / "examples" / "local_wait.py"), "-"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+        )
+
+    def test_duplicate_json_keys_are_rejected(self):
+        payload = '{"weeks": {"2027-W01": true, "2027-W01": true}, "events": []}'
+        result = self.run_cli(payload)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("duplicate key", result.stderr)
+
+    def test_nan_and_infinity_are_rejected(self):
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                result = self.run_cli(f'{{"weeks": {{}}, "events": [], "x": {constant}}}')
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("unsupported constant", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

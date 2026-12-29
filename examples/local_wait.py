@@ -8,6 +8,20 @@ seconds in one single continuous wait for a whitelisted local resource.
 It is fail-closed: incomplete, undeclared or contradictory evidence yields
 `unknown` instead of a guessed verdict. The module never touches the network,
 the host or the filesystem; `main` only reads its input and writes stdout.
+
+Accounting rules:
+- A wait belongs to the natural week of its `start` instant in Shanghai local
+  time; a wait crossing a week boundary is never split or credited twice.
+- A task counts at most once per week in the numerator, and only for a single
+  continuous wait strictly longer than 600 seconds on a whitelisted local
+  resource; shorter waits never add up.
+- Waits on non-local resources (`human_approval`, `model_quota`, `network`,
+  `ci`) are dropped before any evidence check and never affect a week.
+- `threshold_reached` requires the trailing run of consecutive met weeks
+  (`consecutive_met_weeks`, the run ending at the latest week in scope) to
+  reach 4; `max_consecutive_met_weeks` reports the historical peak and never
+  substitutes for it. Any gap, `unknown` week, zero denominator or unattributed
+  event breaks the run.
 """
 
 import json
@@ -125,11 +139,18 @@ def evaluate(document):
             buckets[label] = _bucket(label)
         return buckets[label]
 
+    declared = set()
     for label, complete in _declared_weeks(doc.get("weeks")):
         if _week_monday(label) is None:
             unattributed.append("invalid_week_label")
             continue
         week = bucket(label)
+        if label in declared:
+            # A repeated declaration never silently overrides the first one.
+            week["scope"] = "invalid"
+            _miss(week, "duplicate_week_label")
+            continue
+        declared.add(label)
         if type(complete) is not bool:
             week["scope"] = "invalid"
             _miss(week, "invalid_week_marker")
@@ -166,6 +187,10 @@ def evaluate(document):
 
     for event in events:
         if type(event) is not dict or event.get("event") != "wait":
+            continue
+        if _text(event.get("resource")) in EXCLUDED_RESOURCES:
+            # Not a local resource wait: dropped before any evidence check, so a
+            # defective excluded event never pollutes a week or the run.
             continue
         task = _text(event.get("task_id"))
         start = _moment(event.get("start"))
@@ -254,6 +279,9 @@ def evaluate(document):
 
 def _wait_defect(event, task, start, end, week, approved_sources):
     """Return the defect code for one wait event, or None when it is usable."""
+    if _text(event.get("resource")) in EXCLUDED_RESOURCES:
+        # Defensive: the caller already dropped these before any attribution.
+        return "excluded_resource"
     if task is None:
         return "missing_field"
     if start is None or end is None:
@@ -270,14 +298,24 @@ def _wait_defect(event, task, start, end, week, approved_sources):
     resource = _text(event.get("resource"))
     if resource is None:
         return "missing_field"
-    if resource in EXCLUDED_RESOURCES:
-        # Not a local resource wait: excluded from the numerator, not an anomaly.
-        return "excluded_resource"
     if resource not in LOCAL_RESOURCES:
         return "unknown_resource"
     if task not in week["tasks"]:
         return "task_not_dispatched"
     return None
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(name):
+    raise ValueError(f"unsupported constant {name}")
 
 
 def main(argv=None):
@@ -293,7 +331,7 @@ def main(argv=None):
         with open(source, encoding="utf-8") as handle:
             raw = handle.read()
     try:
-        document = json.loads(raw)
+        document = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except ValueError as error:
         print(f"invalid JSON input: {error}", file=sys.stderr)
         return 2
