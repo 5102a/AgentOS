@@ -87,10 +87,10 @@
 2. **缺来源**：`source` 缺失或不在枚举内 → `unknown`（`missing-source`）。
 3. **乱序 / 集合不符**：格集合不等于 16 个固定 ID、出现重复或未知 ID、顺序不符合规范、缺 `as_of`、`okr` 不符 → 整份快照**拒绝**（`rejected`），不出具任何格结论。
 4. **冲突来源**：同一 `kind` 出现载荷不一致的记录（尤其来自不同 `source`）→ `unknown`（`conflicting-sources`）。不取多数、不择新。
-5. **过期证据**：`observed_at` 距 `as_of` 超过 90 天 → `unknown`（`stale-evidence`）。
-6. **过期授权**：`approval.expires_at` 不晚于 `as_of` → `unknown`（`expired-authorization`）。
+5. **过期证据**：`observed_at` 距 `as_of` 超过 90 天 → `unknown`（`stale-evidence`）；`observed_at` 晚于 `as_of` → `unknown`（`future-observed-at`）。
+6. **过期授权**：`approval` 记录的 `source` 必须是 `policy`，否则 `unknown`（`approval-not-policy`）；`approval.expires_at` 不晚于 `as_of` → `unknown`（`expired-authorization`）。
 7. **违规计数**：任一违规计数 > 0，或 `manifest_pin` 的 tag / sha256 与锁定值不符 → `fail`。
-8. **结构缺陷**：`observed_at` 缺失或不可解析、计数字段非整数、结构化证据缺字段 → `unknown`（`missing-observed-at` / `malformed-evidence`）。
+8. **结构缺陷**：`observed_at` 缺失或不可解析、计数字段必须为非负整数（布尔值不算整数，负数不算计数）、`okr5_gate` 的周数与百分比必须是整数且非布尔、结构化证据缺字段 → `unknown`（`missing-observed-at` / `malformed-evidence`）。负值不得与正值抵消。
 9. **跨机抢跑**：跨机代码或 BND 读取 > 0，且未同时具备合格门槛与有效审批 → `fail`。
 
 ### 年度结论

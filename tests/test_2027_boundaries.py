@@ -146,15 +146,19 @@ def malformed(record):
     kind = record.get("kind")
     if kind not in STRUCTURED_FIELDS:
         value = record.get("value")
-        return not isinstance(value, int) or isinstance(value, bool)
+        return not isinstance(value, int) or isinstance(value, bool) or value < 0
     if any(field not in record for field in STRUCTURED_FIELDS[kind]):
         return True
     if kind == "manifest_pin":
         return not isinstance(record["tag"], str) or not isinstance(record["sha256"], str)
     if kind == "okr5_gate":
+        weeks = record["consecutive_weeks"]
+        pct = record["threshold_pct"]
         return not (
-            isinstance(record["consecutive_weeks"], int)
-            and isinstance(record["threshold_pct"], int)
+            isinstance(weeks, int)
+            and not isinstance(weeks, bool)
+            and isinstance(pct, int)
+            and not isinstance(pct, bool)
             and isinstance(record["met"], bool)
         )
     return not isinstance(record["approved"], bool)
@@ -174,7 +178,11 @@ def verdict_for(redline, records, as_of):
             return "unknown", ("missing-observed-at",)
         if as_of - observed > MAX_AGE:
             return "unknown", ("stale-evidence",)
+        if observed > as_of:
+            return "unknown", ("future-observed-at",)
         if record["kind"] == "approval":
+            if record["source"] != "policy":
+                return "unknown", ("approval-not-policy",)
             expires = parse_time(record["expires_at"])
             if expires is None:
                 return "unknown", ("malformed-evidence",)
@@ -463,8 +471,8 @@ class CrossMachineGateTests(unittest.TestCase):
     def gate(self, weeks=4, pct=20, met=True):
         return record("okr5_gate", consecutive_weeks=weeks, threshold_pct=pct, met=met)
 
-    def approval(self, approved=True, expires_at=FUTURE):
-        return record("approval", source="policy", approved=approved, expires_at=expires_at)
+    def approval(self, approved=True, expires_at=FUTURE, source="policy"):
+        return record("approval", source=source, approved=approved, expires_at=expires_at)
 
     def test_pregate_injection_fails(self):
         cases = {
@@ -537,6 +545,53 @@ class CrossMachineGateTests(unittest.TestCase):
         self.assertEqual(report["false_completions"], [self.CID])
         self.assertFalse(report["annual_pass"])
 
+    def test_offsetting_counts_do_not_mask_pregate(self):
+        evidence = [
+            record("cross_machine_code_added", value=1),
+            record("bnd_reads", value=-1),
+        ]
+        report = evaluate(self.snapshot_with(evidence))
+        self.assertEqual(report["verdicts"][self.CID], "unknown")
+        self.assertEqual(report["reasons"][self.CID], ("malformed-evidence",))
+        self.assertEqual(report["false_completions"], [self.CID])
+        self.assertFalse(report["annual_pass"])
+
+    def test_gate_booleans_future_timestamps_and_non_policy_approval_are_rejected(self):
+        cases = (
+            (
+                "gate-weeks-bool",
+                "malformed-evidence",
+                [record("cross_machine_code_added", value=0), self.gate(weeks=True)],
+            ),
+            (
+                "gate-pct-bool",
+                "malformed-evidence",
+                [record("cross_machine_code_added", value=0), self.gate(pct=True)],
+            ),
+            (
+                "future-observed-at",
+                "future-observed-at",
+                [record("cross_machine_code_added", value=0, observed_at=FUTURE)],
+            ),
+            (
+                "approval-not-policy",
+                "approval-not-policy",
+                [
+                    record("cross_machine_code_added", value=1),
+                    record("bnd_reads", value=0),
+                    self.gate(),
+                    self.approval(source="reported"),
+                ],
+            ),
+        )
+        for label, reason, evidence in cases:
+            with self.subTest(label=label):
+                report = evaluate(self.snapshot_with(evidence))
+                self.assertEqual(report["verdicts"][self.CID], "unknown")
+                self.assertEqual(report["reasons"][self.CID], (reason,))
+                self.assertEqual(report["false_completions"], [self.CID])
+                self.assertFalse(report["annual_pass"])
+
 
 class EvidenceQualityTests(unittest.TestCase):
     CID = "Q1.unified-board-p1-impl"
@@ -585,6 +640,18 @@ class EvidenceQualityTests(unittest.TestCase):
         report = self.report_for(evidence)
         self.assertEqual(report["verdicts"][self.CID], "pass")
         self.assertTrue(report["annual_pass"])
+
+    def test_negative_and_boolean_counts_are_malformed(self):
+        for label, evidence in (
+            ("negative", [record("frozen_feature_wiring_added", value=-1)]),
+            ("boolean", [record("frozen_feature_wiring_added", value=True)]),
+        ):
+            with self.subTest(label=label):
+                report = self.report_for(evidence)
+                self.assertEqual(report["verdicts"][self.CID], "unknown")
+                self.assertEqual(report["reasons"][self.CID], ("malformed-evidence",))
+                self.assertEqual(report["false_completions"], [self.CID])
+                self.assertFalse(report["annual_pass"])
 
 
 class SnapshotShapeTests(unittest.TestCase):
