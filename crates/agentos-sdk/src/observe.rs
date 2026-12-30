@@ -148,11 +148,24 @@ fn spoof_fields(input: &Value) -> Vec<String> {
 }
 
 fn hidden_format(c: char) -> bool {
-    matches!(c,
-        '\u{200B}'..='\u{200F}'
-        | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{206F}'
-        | '\u{FEFF}')
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 fn valid_text(s: &str) -> bool {
@@ -169,9 +182,21 @@ fn non_empty(value: Option<&Value>) -> Option<&str> {
         .filter(|s| valid_text(s))
 }
 
+fn valid_call_id(value: Option<&Value>) -> Option<&str> {
+    let raw = value?.as_str()?;
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.chars().any(|c| c.is_control() || hidden_format(c))
+        || raw.trim().is_empty()
+    {
+        return None;
+    }
+    Some(raw)
+}
+
 fn call_id(input: &Value) -> std::result::Result<Option<&str>, &'static str> {
-    let top = non_empty(input.get("tool_use_id"));
-    let nested = non_empty(input["toolCall"].get("id"));
+    let top = valid_call_id(input.get("tool_use_id"));
+    let nested = valid_call_id(input["toolCall"].get("id"));
     match (top, nested) {
         (Some(a), Some(b)) if a != b => Err("conflicting_call_id"),
         (Some(a), _) => Ok(Some(a)),

@@ -1304,3 +1304,211 @@ fn f5_r3_cli_decoded_duplicate_keys_and_positive_control() {
             .all(|e| e["detail"]["ambiguity"] == "duplicate_json_keys")
     );
 }
+
+#[test]
+fn f3_r4_hidden_joiner_targets_never_store() {
+    let c = Case::new();
+    let leaf = "\u{034f}7b3f1c9e-2a44-4f5d-9c1e-8a6b0d2e4f11";
+    let rel = format!("out/{leaf}");
+    let dir = c.ws.join("out");
+    fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    // Four path shapes: full relative, cwd-joined directory, bare directory
+    // leaf and bare filename leaf, each for both Pre and Post.
+    let shapes = [
+        (&c.ws, rel.as_str()),
+        (&dir, leaf),
+        (&c.ws, "out/\u{034f}dir/"),
+        (&dir, leaf),
+    ];
+    for (count, (phase, cwd, path)) in [
+        ("PreToolUse", &c.ws, rel.as_str()),
+        ("PostToolUse", &c.ws, rel.as_str()),
+        ("PreToolUse", &dir, leaf),
+        ("PostToolUse", &dir, leaf),
+        ("PreToolUse", &c.ws, "out/\u{034f}dir/"),
+        ("PostToolUse", &c.ws, "out/\u{034f}dir/"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let payload = json!({
+            "cwd": cwd,
+            "hook_event_name": phase,
+            "tool_name": "Write",
+            "tool_use_id": format!("hj-{count}"),
+            "tool_input": {"path": path}
+        });
+        c.os.intercept("codex", &payload).unwrap();
+    }
+    let _ = shapes;
+    let events = c.events("codex");
+    assert_eq!(events.len(), 6);
+    let text = json!(events).to_string();
+    assert!(!text.contains('\u{034f}'));
+    assert!(!text.contains("7b3f1c9e"));
+    for e in &events {
+        assert_eq!(e["detail"]["target_redacted"], true);
+        assert!(e["detail"].get("target").is_none());
+    }
+    // Also verify U+034F inside a directory-only path for cwd=W and cwd=W/out.
+    let dir_leaf = "\u{034f}dir";
+    for (phase, cwd, path) in [
+        ("PreToolUse", &c.ws, "out/\u{034f}dir/item.txt"),
+        ("PostToolUse", &dir, "\u{034f}dir/item.txt"),
+    ] {
+        let payload = json!({
+            "cwd": cwd,
+            "hook_event_name": phase,
+            "tool_name": "Write",
+            "tool_use_id": format!("hj2-{phase}"),
+            "tool_input": {"path": path}
+        });
+        c.os.intercept("codex", &payload).unwrap();
+        let events = c.events("codex");
+        assert_eq!(events[0]["detail"]["target_redacted"], true, "{dir_leaf}");
+        assert!(events[0]["detail"].get("target").is_none());
+    }
+    // Positive controls: ASCII and ordinary Chinese relative paths still store.
+    for (cwd, path, id, expected) in [
+        (&c.ws, "out/report.txt", "hj-ok-1", "out/report.txt"),
+        (&c.ws, "src/main.rs", "hj-ok-2", "src/main.rs"),
+        (&c.ws, "out/报告.txt", "hj-ok-3", "out/报告.txt"),
+    ] {
+        let payload = json!({
+            "cwd": cwd,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_use_id": id,
+            "tool_input": {"path": path}
+        });
+        c.os.intercept("codex", &payload).unwrap();
+        let events = c.events("codex");
+        assert_eq!(events[0]["detail"]["target"], expected);
+    }
+}
+
+#[test]
+fn f4_r4_raw_id_validation_never_trims_or_consumes_valid_pending() {
+    let c = Case::new();
+    let bad = [
+        "\ta".to_string(),
+        "a\n".to_string(),
+        format!("{} ", "x".repeat(1024)),
+        format!("\u{3000}{}", "界".repeat(341)),
+    ];
+    for (i, id) in bad.iter().enumerate() {
+        for source in 0..2 {
+            let mut pre = json!({
+                "cwd": c.ws,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Read"
+            });
+            let mut post = pre.clone();
+            post["hook_event_name"] = json!("PostToolUse");
+            if source == 0 {
+                pre["tool_use_id"] = json!(id);
+                post["tool_use_id"] = json!(id);
+            } else {
+                pre["toolCall"] = json!({"id": id, "name": "Read"});
+                post["toolCall"] = json!({"id": id, "name": "Read"});
+            }
+            c.os.intercept("codex", &pre).unwrap();
+            assert_eq!(c.pending(), Vec::<Value>::new(), "bad {i} src {source} pre");
+            c.os.intercept("codex", &post).unwrap();
+            assert_eq!(
+                c.pending(),
+                Vec::<Value>::new(),
+                "bad {i} src {source} post"
+            );
+            let events = c.events("codex");
+            assert_eq!(
+                events[0]["detail"]["pair"], "uncorrelated",
+                "bad {i} src {source}"
+            );
+            assert_eq!(
+                events[1]["detail"]["pair"], "uncorrelated",
+                "bad {i} src {source}"
+            );
+            assert_eq!(events[0]["status"], "unknown", "bad {i} src {source}");
+            assert_eq!(events[1]["status"], "requested", "bad {i} src {source}");
+            assert_eq!(c.pending(), Vec::<Value>::new());
+        }
+    }
+    // Valid Pre then anomalous Posts must not consume the pending span.
+    for (idx, (valid_id, bad_post)) in [
+        ("a".to_string(), "a\n".to_string()),
+        ("ab".to_string(), "\tab".to_string()),
+        (
+            format!("{} ", "x".repeat(1024)).trim().to_string(),
+            format!("{} ", "x".repeat(1024)),
+        ),
+        ("abc".to_string(), format!("\u{3000}{}", "界".repeat(341))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = idx;
+        let base = c.events("codex").len();
+        let pre = json!({
+            "cwd": c.ws,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "tool_use_id": valid_id
+        });
+        c.os.intercept("claude", &pre).unwrap();
+        assert_eq!(
+            c.pending().len(),
+            1,
+            "valid={valid_id:?} events={:?}",
+            c.events("claude")
+        );
+        let pending_run = c.pending()[0]["run"].clone();
+        for (n, bad_id) in [bad_post.as_str(), "\tzz", "zz\n"].into_iter().enumerate() {
+            let post = json!({
+                "cwd": c.ws,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_use_id": bad_id
+            });
+            c.os.intercept("claude", &post).unwrap();
+            assert_eq!(c.pending().len(), 1, "bad post {n} for {valid_id}");
+            assert_eq!(c.pending()[0]["run"], pending_run);
+            let events = c.events("claude");
+            assert_eq!(events[0]["status"], "unknown");
+        }
+        let post = json!({
+            "cwd": c.ws,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Read",
+            "tool_use_id": valid_id
+        });
+        c.os.intercept("claude", &post).unwrap();
+        assert_eq!(c.pending(), Vec::<Value>::new());
+        let events = c.events("claude");
+        assert_eq!(events[0]["status"], "returned");
+        assert_eq!(events[0]["detail"]["pair"], "closed");
+        assert_eq!(events[0]["run"], pending_run);
+        let _ = base;
+    }
+    // Exactly 1024 bytes still pairs cleanly.
+    let ok = "y".repeat(1024);
+    let pre = json!({
+        "cwd": c.ws,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_use_id": ok
+    });
+    c.os.intercept("codex", &pre).unwrap();
+    assert_eq!(c.pending().len(), 1);
+    let post = json!({
+        "cwd": c.ws,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Read",
+        "tool_use_id": ok
+    });
+    c.os.intercept("codex", &post).unwrap();
+    assert_eq!(c.pending(), Vec::<Value>::new());
+    let events = c.events("codex");
+    assert_eq!(events[0]["status"], "returned");
+}
