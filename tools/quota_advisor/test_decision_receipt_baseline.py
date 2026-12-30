@@ -687,6 +687,8 @@ class Adversarial(unittest.TestCase):
             [r["rule_base_points"] for r in base_parts],
             [r["rule_base_points"] for r in other_parts],
         )
+        # Sanity: rule_base_points is present on every emitted part.
+        self.assertTrue(all("rule_base_points" in r for r in base_parts))
         # Pure rule budget below threshold: history short_pp must not rescue it.
         self.q["codex"]["short"] = 9
         starved, _ = hybrid.build(
@@ -783,6 +785,112 @@ class Adversarial(unittest.TestCase):
                 **base,
             )
 
+    def test_b3a_r3_strict_sentinel_and_candidate_ids(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        plans = [{"id": "p1"}]
+        for selection_obj in (
+            {"status": "ok", "shortfall": None, "selected": plans, "candidates": plans},
+            {"status": "ok", "shortfall": 0.0, "selected": plans, "candidates": plans},
+            {"status": "partial", "shortfall": 2.0, "candidates": plans},
+            {"status": "ok", "shortfall": 0, "selected": [{}], "candidates": [{}]},
+            {"status": "ok", "shortfall": 0, "selected": [{"id": True}], "candidates": [{"id": 1}]},
+            {"status": "ok", "shortfall": 0, "selected": [{"id": []}], "candidates": [{"id": []}]},
+            {"status": "ok", "shortfall": 0, "selected": [{"id": "p1"}, {"id": "p1"}], "candidates": plans},
+        ):
+            with self.subTest(selection=selection_obj):
+                with self.assertRaises(ValueError):
+                    dr.from_route({"selection": selection_obj}, **base)
+        with self.assertRaises(ValueError):
+            dr.from_route(
+                {"selection": {"status": "wait", "candidates": []}},
+                kill_switch="false",
+                **base,
+            )
+        with self.assertRaises(ValueError):
+            dr.from_route(
+                {"selection": {"status": "wait", "candidates": [], "kill_switch": True}},
+                kill_switch=False,
+                **base,
+            )
+        with self.assertRaises(ValueError):
+            dr.build(**base, execution_blockers=["   "])
+        with self.assertRaises(ValueError):
+            dr.build(
+                **base,
+                admission_status="rejected",
+                shortfall=1,
+                refusal_detail="  ",
+            )
+
+    def test_b3c_r3_non_ascii_paths_unc_and_errors_resilience(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        for leak in (
+            "/目录/文件",
+            "/@test/f",
+            "/",
+            "\\\\主机\\共享",
+            "//主机/共享",
+        ):
+            with self.subTest(leak=leak):
+                with self.assertRaises(ValueError):
+                    dr.build(**base, refusal_detail=leak)
+        with self.assertRaises(ValueError):
+            dr.build(**{**base, "issued_at": "0001-01-01T00:00:00+22:00"})
+        receipt = dr.build(**base)
+        receipt["issued_at"] = "0001-01-01T00:00:00+22:00"
+        self.assertIn("timestamps", dr.errors(receipt))
+        receipt2 = dr.build(**base)
+        receipt2["decision"]["execution_blockers"].append("\ud800")
+        errors = dr.errors(receipt2)
+        self.assertTrue(any(e.startswith("safe_text:") for e in errors))
+        self.assertIn("digest", errors)
+        receipt3 = dr.build(**base)
+        receipt3["decision"]["admission"]["shortfall"] = 2
+        receipt3["digest"] = dr.digest(receipt3)
+        self.assertIn("admission.shortfall", dr.errors(receipt3))
+        row = route_log.record(
+            {
+                "kind": "build",
+                "selection": {
+                    "status": "wait",
+                    "candidates": [],
+                    "planning": {
+                        "ranked": [
+                            (
+                                {"/mnt/synthetic/f": "ok"},
+                                {"note": "sk-proj-abcdefgh12345678"},
+                                "\ud800",
+                            )
+                        ]
+                    },
+                    "reason": ({"note": "sk-proj-abcdefgh12345678"},),
+                },
+            },
+            {},
+            None,
+            self.q,
+            self.now,
+            1,
+            "request",
+        )
+        self.assertNotIn("/mnt/synthetic/f", json.dumps(row, ensure_ascii=False))
+        self.assertNotIn("sk-proj-", json.dumps(row, ensure_ascii=False))
+        self.assertNotIn("\ud800", json.dumps(row, ensure_ascii=False))
+
     def test_b3c_recursive_paths_credentials_surrogates_and_route_log(self):
         base = dict(
             project_id="proj-synthetic-alpha",
@@ -830,6 +938,41 @@ class Adversarial(unittest.TestCase):
         self.assertFalse(
             any(dr.unsafe_string(v) for _, v in dr._strings(row) if isinstance(v, str))
         )
+
+    def test_b1a_fingerprint_and_epoch_captured_under_one_lock(self):
+        state, deadline = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+        )
+        with hybrid._CACHE_LOCK:
+            epoch = hybrid._CACHE_EPOCH["value"]
+            key = hybrid.fingerprint(
+                state, self.q, epoch=epoch, deterministic=False, kill=False
+            )
+        self.assertEqual(key, hybrid.fingerprint(state, self.q))
+        # Explicit args must not require re-acquiring the lock (atomic capture).
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+
+    def test_b1b_explicit_task_still_binds_text_digest(self):
+        screen_a = {**self.screen, "project": "proj-a", "task": "task-a"}
+        screen_b = {**self.screen, "project": "proj-a", "task": "task-a"}
+        a, _ = hybrid.build(screen_a, self.inv, self.q, self.now, self.profile, "实现接口甲")
+        b, _ = hybrid.build(screen_b, self.inv, self.q, self.now, self.profile, "实现接口乙")
+        self.assertNotEqual(
+            hybrid.fingerprint(a, self.q), hybrid.fingerprint(b, self.q)
+        )
+
+    def test_b1_snapshot_markers_are_consistent(self):
+        hybrid.set_kill_switch(True)
+        markers = hybrid.rule_markers_snapshot()
+        self.assertEqual(
+            markers,
+            {
+                "rule_version": hybrid.RULE_VERSION,
+                "deterministic_only": True,
+                "kill_switch": True,
+            },
+        )
+        self.assertEqual(hybrid.deterministic_pair(None), (True, True))
 
     def test_b2_persistent_floor_short_window_and_rule_baseline(self):
         self.q["codex"]["short"] = 24
@@ -1064,7 +1207,52 @@ class Adversarial(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     dr.build(**base, **bad)
 
+    def test_b3_receipts_local_structure_and_digest(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        receipts = [
+            dr.build(**base),
+            dr.build(
+                **base,
+                admission_status="rejected",
+                shortfall=2,
+                refusal_code="admission_shortfall",
+                refusal_detail="缺口 2 席，未获准入",
+            ),
+            dr.build(
+                **base,
+                admission_status="wait",
+                shortfall=1,
+                refusal_code="wait",
+                refusal_detail="等待刷新",
+                kill_switch=True,
+            ),
+        ]
+        # Always runs, even in a git archive export.
+        for receipt in receipts:
+            self.assertEqual(dr.errors(receipt), [])
+            self.assertEqual(receipt["digest"], canonical(receipt))
+            self.assertFalse(receipt["decision"]["execution_allowed"])
+
     def test_b3_receipts_pass_main_validator_and_jsonschema(self):
+        import os
+        import subprocess
+
+        repo = Path(
+            os.environ.get("AGENTOS_MAIN_REPO")
+            or str(Path(__file__).resolve().parents[2])
+        )
+        has_git = (repo / ".git").exists()
+        if not has_git:
+            self.skipTest(
+                "main repo git checkout unavailable; cross-repo validation skipped"
+            )
         base = dict(
             project_id="proj-synthetic-alpha",
             run_id="run-synthetic-0001",
@@ -1121,27 +1309,11 @@ for raw in json.loads(sys.stdin.read()):
     out.append({"main": main_errors, "draft": schema_errors, "verify": verify})
 print(json.dumps(out))
 '''
-        import os
-        import subprocess
-
-        # Local self-check always runs, even in a git archive export.
-        for receipt in receipts:
-            self.assertEqual(dr.errors(receipt), [])
-            self.assertFalse(receipt["decision"]["execution_allowed"])
-        repo = Path(
-            os.environ.get("AGENTOS_MAIN_REPO")
-            or str(Path(__file__).resolve().parents[2])
-        )
         files = (
             "tests/contracts/decision_receipt/validator.py",
             "docs/contracts/common/correlation-v1.schema.json",
             "docs/contracts/decision-receipt/v1/decision-receipt.v1.schema.json",
         )
-        has_git = (repo / ".git").exists()
-        if not has_git and not os.environ.get("AGENTOS_MAIN_REPO"):
-            return
-        if not has_git:
-            self.skipTest("main repo checkout missing for cross-validation")
         with tempfile.TemporaryDirectory() as tmp:
             check_root = Path(tmp)
             for rel in files:

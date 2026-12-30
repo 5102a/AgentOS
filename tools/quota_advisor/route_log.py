@@ -105,13 +105,20 @@ ROW_FIELDS = (
 
 
 def _scrub(value):
-    """Recursive privacy review for every persisted string."""
+    """Recursive privacy review for keys, values, tuples, sets and surrogates."""
     if isinstance(value, str):
         return None if dr.unsafe_string(value) else value
-    if isinstance(value, list):
-        return [_scrub(v) for v in value if not isinstance(v, str) or not dr.unsafe_string(v)]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [_scrub(v) for v in value]
+        return [v for v in items if v is not None]
     if isinstance(value, dict):
-        return {str(k): _scrub(v) for k, v in value.items()}
+        out = {}
+        for key, item in value.items():
+            name = _scrub(key if isinstance(key, str) else str(key))
+            if name is None:
+                continue
+            out[name] = _scrub(item)
+        return out
     return value
 
 
@@ -143,39 +150,12 @@ def parse_label(label):
 def rule_markers(snapshot, selection_result, hybrid_result):
     """Record rule version and deterministic/kill-switch state from snapshots.
 
-    Selection snapshots are written at decision time; a later kill-switch
-    toggle must not rewrite history. Contradictory snapshots fail closed.
+    Uses the same resolver as decision_receipt so selection/route receipts and
+    the journal agree and conflicting snapshots fail closed.
     """
-    sources = (selection_result, hybrid_result, snapshot)
-    found = {}
-    for source in sources:
-        if not isinstance(source, dict):
-            continue
-        for key in ("rule_version", "deterministic", "deterministic_only", "kill_switch"):
-            if key not in found and source.get(key) is not None:
-                found[key] = source[key]
-    version = found.get("rule_version")
-    if version is None:
-        version = hybrid.RULE_VERSION
-    if isinstance(version, bool) or not isinstance(version, str) or not version:
-        raise ValueError("invalid rule_version")
-    kill = found.get("kill_switch")
-    det = found.get("deterministic")
-    det_only = found.get("deterministic_only")
-    if kill is not None and not isinstance(kill, bool):
-        raise ValueError("invalid kill_switch")
-    if det is not None and not isinstance(det, bool):
-        raise ValueError("invalid deterministic")
-    if det_only is not None and not isinstance(det_only, bool):
-        raise ValueError("invalid deterministic_only")
-    if det is not None and det_only is not None and det != det_only:
-        raise ValueError("conflicting deterministic markers")
-    if kill is True and (det is False or det_only is False):
-        raise ValueError("conflicting kill_switch/deterministic markers")
-    active = hybrid.kill_switch_active()
-    snapshot_det = det if det is not None else det_only
-    kill = active if kill is None else kill
-    det = (snapshot_det if snapshot_det is not None else active) or kill
+    version, det, kill = dr._resolve_markers(
+        (selection_result, hybrid_result, snapshot), hybrid.kill_switch_active()
+    )
     return {
         "rule_version": version,
         "deterministic": det,

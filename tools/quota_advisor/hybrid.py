@@ -84,6 +84,16 @@ def deterministic_only_enabled(flag=None):
     return kill_switch_active() if flag is None else flag or kill_switch_active()
 
 
+def deterministic_pair(flag=None):
+    """Atomic (deterministic, kill_switch) capture under the cache lock."""
+    if flag is not None and not isinstance(flag, bool):
+        raise ValueError("deterministic must be a bool")
+    with _CACHE_LOCK:
+        kill = bool(_KILL_SWITCH["enabled"])
+        det = kill if flag is None else flag or kill
+        return det, kill
+
+
 POOLS = ("codex", "agy", *SLOTS)
 LEVELS = ("medium", "high", "xhigh", "max")
 ASTRA = "gpt-6.3-astra"
@@ -606,7 +616,7 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
         b != "通用估算，未检查具体项目" for b in screen["blockers"]
     ):
         return None
-    det = deterministic_state(deterministic)
+    det, kill_snapshot = deterministic_pair(deterministic)
     lock = policy.exact(
         text,
         screen.get("exact", {}).get("model"),
@@ -993,7 +1003,7 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
         {
             "rule_version": RULE_VERSION,
             "deterministic": det,
-            "kill_switch": kill_switch_active(),
+            "kill_switch": kill_snapshot,
             "task": task,
             "capabilities": {
                 m: {
@@ -1049,30 +1059,58 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
     return state, deadline
 
 
+def _text_digest(state):
+    ident = getattr(state, "task_identity", None) or {}
+    text_hash = ident.get("anonymous_text")
+    if text_hash:
+        return text_hash
+    return hashlib.sha256(
+        _canonical_json(state.get("task") or {}).encode("utf-8")
+    ).hexdigest()
+
+
 def task_identity(state):
-    """Normalized explicit task identity; anonymous tasks isolate by text hash."""
+    """Task identity always binds the normalized task-text digest."""
     ident = getattr(state, "task_identity", None) or {}
     task = state.get("task") or {}
     project = ident.get("project") or task.get("project")
     task_id = ident.get("task") or task.get("task") or ident.get("id") or task.get("id")
+    text_hash = _text_digest(state)
     if project or task_id:
-        return (project, task_id)
-    text_hash = ident.get("anonymous_text")
-    if text_hash:
-        return ("anonymous", text_hash)
-    return ("anonymous", _canonical_json(task))
+        return (project, task_id, text_hash)
+    return ("anonymous", text_hash)
 
 
-def fingerprint(state, q):
+def rule_markers_snapshot():
+    """Atomic capture of rule_version/deterministic_only/kill_switch."""
+    with _CACHE_LOCK:
+        kill = bool(_KILL_SWITCH["enabled"])
+        return {
+            "rule_version": RULE_VERSION,
+            "deterministic_only": kill,
+            "kill_switch": kill,
+        }
+
+
+def fingerprint(state, q, *, epoch=None, deterministic=None, kill=None):
     # The binding, eligibility and all windows are rechecked on every cache hit.
     ident = task_identity(state)
     task = state["task"]
+    if epoch is None or kill is None:
+        # Capture epoch and kill switch under one lock so the pair is consistent.
+        with _CACHE_LOCK:
+            if epoch is None:
+                epoch = _CACHE_EPOCH["value"]
+            if kill is None:
+                kill = bool(_KILL_SWITCH["enabled"])
+    if deterministic is None:
+        deterministic = bool(state.get("deterministic"))
     key = [
         state.get("rule_version", RULE_VERSION),
-        cache_epoch(),
-        bool(state.get("deterministic")),
-        kill_switch_active(),
-        ident if ident is not None else ["anonymous", _canonical_json(task)],
+        epoch,
+        bool(deterministic),
+        bool(kill),
+        ident,
         "vela-planning-v2"
         if any(r["client"] == "vela" for p in state["options"] for r in p["parts"])
         else "strong-first-v1",
@@ -1190,11 +1228,16 @@ def _epoch_current_locked(start_epoch, state):
 def score(state, deadline, cache, now, root, allow, force, q):
     options = state["options"]
     ids = {p["id"] for p in options} | {"wait"}
-    # Anonymous tasks are isolated by normalized task-text hash in fingerprint().
-    key = fingerprint(state, q)
+    # Capture fingerprint, epoch and mode under one lock so a concurrent
+    # reset/kill toggle can never pair an old key with a new epoch.
     with _CACHE_LOCK:
         start_epoch = _CACHE_EPOCH["value"]
-        if state.get("deterministic") or _KILL_SWITCH["enabled"]:
+        det_flag = bool(state.get("deterministic"))
+        kill_flag = bool(_KILL_SWITCH["enabled"])
+        key = fingerprint(
+            state, q, epoch=start_epoch, deterministic=det_flag, kill=kill_flag
+        )
+        if det_flag or kill_flag:
             # Deterministic and kill-switch states never read, write or trust
             # the score cache and never call the external scorer.
             return "确定性规则 · 未评分", {}
@@ -1236,11 +1279,14 @@ def score(state, deadline, cache, now, root, allow, force, q):
         return "本地预估 · 可请求评分", {}
     if deadline - now < 12:
         return "快照将到期 · 未请求评分", {}
-    with _CACHE_LOCK:
-        if not _epoch_current_locked(start_epoch, state):
-            return "确定性规则 · 未评分", {}
     try:
-        scores = decision.request(root, state, deadline)
+        with _CACHE_LOCK:
+            if not _epoch_current_locked(start_epoch, state):
+                return "确定性规则 · 未评分", {}
+            # Call the scorer while holding the lock: RLock lets a same-thread
+            # kill toggle during scoring re-enter, while any other thread's
+            # toggle cannot slip between this check and the request entry.
+            scores = decision.request(root, state, deadline)
         if time.time() >= deadline:
             return "评分到达时快照已失效", {}
         with _CACHE_LOCK:

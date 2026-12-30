@@ -378,6 +378,9 @@ def recommend(
         if online:
             raise ValueError("多厂商评审只在本地选型")
         return jury.recommend(screen, inv, q, now, profile, root, text, focus, request)
+    # Capture the rule markers once, atomically, so this decision records one
+    # consistent snapshot even if the kill switch toggles concurrently.
+    markers = hybrid.rule_markers_snapshot()
     report = {
         **request,
         "selected": [],
@@ -385,9 +388,7 @@ def recommend(
         "generator": "本地",
         "judge": "未请求",
         "shortfall": request["count"],
-        "rule_version": hybrid.RULE_VERSION,
-        "deterministic_only": hybrid.deterministic_state(None),
-        "kill_switch": hybrid.kill_switch_active(),
+        **markers,
     }
 
     def stop(reason):
@@ -397,6 +398,10 @@ def recommend(
     if not initial:
         return stop(" · ".join(screen["blockers"]) or "指定条件冲突或没有合格入口")
     state, deadline = initial
+    # One consistent decision snapshot: build() captures deterministic/kill together.
+    report["rule_version"] = state["rule_version"]
+    report["deterministic_only"] = state["deterministic"]
+    report["kill_switch"] = state["kill_switch"]
     report["features"] = {k: state["task"][k] for k in ("tags", "axes")}
     report["blocked"] = state["blocked"]
     report["until"] = deadline

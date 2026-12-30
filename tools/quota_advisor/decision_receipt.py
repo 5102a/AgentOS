@@ -24,13 +24,13 @@ RFC3339 = re.compile(
     r"(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
 )
 UNSAFE_PATTERNS = (
-    # Any POSIX absolute path, not only a fixed prefix list.
-    re.compile(r"(?<![A-Za-z0-9._~-])/[A-Za-z0-9._~-]+"),
+    # Any POSIX absolute path (ASCII or non-ASCII), including bare "/".
+    re.compile(r"(?:^|\s|['\"(=:,;])/\S*"),
     re.compile(r"~/"),
     re.compile(r"file://", re.IGNORECASE),
-    # UNC paths (\\host\share or //host/share) and Windows drive paths.
-    re.compile(r"\\\\[A-Za-z0-9._-]+\\"),
-    re.compile(r"(?<![A-Za-z0-9:])//[A-Za-z0-9._-]+"),
+    # UNC paths (\\host\share or //host/share, any script) and Windows drives.
+    re.compile(r"\\\\[^\s\\]+\\"),
+    re.compile(r"(?<![A-Za-z0-9:])//[^\s/]+"),
     re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"),
     re.compile(
         r"[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn][=:]|[Ss][Ee][Cc][Rr][Ee][Tt][=:]"
@@ -146,12 +146,24 @@ def policy_ref(rule_version):
 
 
 def canonical(body):
-    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    try:
+        text = json.dumps(
+            body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        return text
+    except (ValueError, TypeError, OverflowError, UnicodeEncodeError) as exc:
+        raise ValueError("invalid receipt payload") from exc
 
 
 def digest(receipt):
     body = {k: v for k, v in receipt.items() if k != "digest"}
-    return "sha256:" + hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()
+    return "sha256:" + hashlib.sha256(
+        canonical(body).encode("utf-8")
+    ).hexdigest()
 
 
 def _valid_time(value):
@@ -163,7 +175,10 @@ def _valid_time(value):
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _identifier(value, name):
@@ -227,9 +242,10 @@ def build(
         raise ValueError("invalid shortfall")
     if admission_status == "admitted" and shortfall != 0:
         raise ValueError("admitted receipt cannot carry a shortfall")
-    if _valid_time(issued_at) is None or _valid_time(expires_at) is None:
+    issued, expires = _valid_time(issued_at), _valid_time(expires_at)
+    if issued is None or expires is None:
         raise ValueError("invalid timestamp")
-    if _valid_time(expires_at) <= _valid_time(issued_at):
+    if expires <= issued:
         raise ValueError("expires_at must follow issued_at")
     if isinstance(sequence, bool) or not isinstance(sequence, int) or not 1 <= sequence <= 1000000:
         raise ValueError("invalid sequence")
@@ -256,6 +272,8 @@ def build(
     blockers = []
     for item in (DEFAULT_BLOCKER, *execution_blockers):
         clean = _checked_text(item, "execution_blockers")
+        if not clean.strip():
+            raise ValueError("invalid execution_blockers")
         if clean not in blockers:
             blockers.append(clean)
     expected = (
@@ -279,6 +297,8 @@ def build(
     if refusal_code is not None and refusal_code not in REFUSAL_CODES:
         raise ValueError("invalid refusal_code")
     detail = _checked_text(refusal_detail, "refusal_detail", optional=True)
+    if detail is not None and not detail.strip():
+        raise ValueError("invalid refusal_detail")
     refusals = []
     if admission_status in ("rejected", "wait"):
         code = refusal_code
@@ -335,66 +355,82 @@ def build(
     return receipt
 
 
-def _int_shortfall(value, default):
-    """Strict shortfall parse: bool, non-int, non-finite or out-of-range fails closed."""
-    if value is None:
+_MISSING = object()
+
+
+def _int_shortfall(value, default=_MISSING):
+    """Strict shortfall parse: only a plain int in 0..8 is accepted."""
+    if value is _MISSING:
+        if default is _MISSING:
+            raise ValueError("invalid shortfall")
         return default
-    if isinstance(value, bool):
-        raise ValueError("invalid shortfall")
-    if isinstance(value, float):
-        if value != value or value in (float("inf"), float("-inf")):
-            raise ValueError("invalid shortfall")
-        if value != int(value):
-            raise ValueError("invalid shortfall")
-        value = int(value)
-    if not isinstance(value, int) or not 0 <= value <= 8:
+    if type(value) is not int or not 0 <= value <= 8:
         raise ValueError("invalid shortfall")
     return value
 
 
-def _route_markers(result):
-    """Resolve rule_version/deterministic/kill_switch from snapshots or live state.
+def _resolve_markers(sources, live):
+    """One consistent marker rule for receipts and route_log.
 
-    Snapshot markers recorded with the decision win over live state so closing
-    the kill switch later never rewrites history. Contradictory snapshots fail
-    closed.
+    Sources are checked in priority order; a conflicting value in any later
+    source fails closed rather than being silently ignored.
     """
-    active = hybrid.kill_switch_active()
-    version = result.get("rule_version")
-    if version is None:
-        version = hybrid.RULE_VERSION
-    if isinstance(version, bool) or not isinstance(version, str):
-        raise ValueError("invalid rule_version")
-    _checked_text(version, "rule_version")
-    kill = result.get("kill_switch")
-    det = result.get("deterministic")
-    det_only = result.get("deterministic_only")
-    if kill is not None:
-        kill = _strict_bool(kill, "kill_switch")
-    if det is not None:
-        det = _strict_bool(det, "deterministic")
-    if det_only is not None:
-        det_only = _strict_bool(det_only, "deterministic_only")
+    version = det = det_only = kill = None
+
+    def take(current, value, name):
+        if value is None:
+            return current
+        if name == "rule_version":
+            if isinstance(value, bool) or not isinstance(value, str):
+                raise ValueError("invalid rule_version")
+            _checked_text(value, "rule_version")
+        else:
+            value = _strict_bool(value, name)
+        if current is not None and current != value:
+            raise ValueError("conflicting " + name + " markers")
+        return value
+
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        version = take(version, source.get("rule_version"), "rule_version")
+        det = take(det, source.get("deterministic"), "deterministic")
+        det_only = take(det_only, source.get("deterministic_only"), "deterministic_only")
+        kill = take(kill, source.get("kill_switch"), "kill_switch")
     if det is not None and det_only is not None and det != det_only:
         raise ValueError("conflicting deterministic markers")
-    if kill is not None and kill and det is False:
+    if kill is True and (det is False or det_only is False):
         raise ValueError("conflicting kill_switch/deterministic markers")
-    if kill is not None and kill and det_only is False:
-        raise ValueError("conflicting kill_switch/deterministic markers")
-    if kill is None and det_only is True and det is False:
+    if det_only is True and det is False:
         raise ValueError("conflicting deterministic markers")
-    snapshot = det if det is not None else det_only
-    if snapshot is None:
-        snapshot = active
-    kill = active if kill is None else kill
-    det = snapshot or kill
+    if version is None:
+        version = hybrid.RULE_VERSION
+    snapshot_det = det if det is not None else det_only
+    if snapshot_det is None:
+        snapshot_det = live
+    kill = live if kill is None else kill
+    det = snapshot_det or kill
     return version, det, kill
+
+
+def _route_markers(result):
+    """Resolve markers from the result, its selection/snapshot, and live state."""
+    snapshot = result.get("snapshot")
+    selection = result.get("selection")
+    return _resolve_markers(
+        (result, selection, snapshot), hybrid.kill_switch_active()
+    )
 
 
 def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, expires_at, **kw):
     """Map a hybrid.compare/selection result onto a closed decision receipt."""
     source = result if isinstance(result, dict) else {}
     nested = source.get("selection")
+    # Resolve markers from raw pieces so a conflict between selection and the
+    # outer snapshot is detected instead of masked by the merge below.
+    version, deterministic, kill = _resolve_markers(
+        (nested, source, source.get("snapshot")), hybrid.kill_switch_active()
+    )
     if isinstance(nested, dict):
         merged = {**source, **nested}
         for key in (
@@ -415,6 +451,10 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
         for key in ("rule_version", "deterministic", "kill_switch"):
             if result.get(key) is None and snapshot.get(key) is not None:
                 result[key] = snapshot[key]
+    # Re-check after the merge: any disagreement between pieces fails closed.
+    version, deterministic, kill = _resolve_markers(
+        (result, nested, source, snapshot), hybrid.kill_switch_active()
+    )
     raw_plans = result.get("plans") or result.get("candidates") or []
     if not isinstance(raw_plans, list):
         raise ValueError("invalid candidates")
@@ -425,16 +465,31 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
     selected = selected or []
     status = result.get("status")
     first = result.get("first")
-    declared = result.get("shortfall")
-    plan_ids = {p.get("id") for p in plans if isinstance(p, dict)}
-    selected_ids = [
-        p.get("id") if isinstance(p, dict) else p for p in selected
-    ]
+    declared = result.get("shortfall", _MISSING)
+
+    def plan_id(item, name):
+        if not isinstance(item, dict):
+            raise ValueError("invalid " + name)
+        ident = item.get("id")
+        if type(ident) is not str or not ident.strip():
+            raise ValueError("invalid " + name)
+        return ident
+
+    plan_ids = set()
+    for item in plans:
+        ident = plan_id(item, "candidates")
+        if ident in plan_ids:
+            raise ValueError("duplicate candidate id")
+        plan_ids.add(ident)
+    selected_ids = [plan_id(item, "selected") for item in selected]
+    if len(set(selected_ids)) != len(selected_ids):
+        raise ValueError("duplicate selected id")
     for ident in selected_ids:
         if ident not in plan_ids:
             raise ValueError("selected id not in candidates")
-    if first is not None and first not in plan_ids:
-        raise ValueError("first id not in candidates")
+    if first is not None:
+        if type(first) is not str or first not in plan_ids:
+            raise ValueError("first id not in candidates")
     if status == "wait":
         admission = "wait"
     elif status in ("partial", "incompatible", "rejected"):
@@ -448,13 +503,11 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
     else:
         admission = "rejected"
     if admission == "admitted":
-        missing = _int_shortfall(declared, 0)
+        missing = 0 if declared is _MISSING else _int_shortfall(declared)
         if missing:
             admission = "rejected"
-        else:
-            missing = 0
     else:
-        missing = _int_shortfall(declared, 0)
+        missing = 0 if declared is _MISSING else _int_shortfall(declared)
         if not missing:
             missing = 1
     if admission == "admitted":
@@ -470,9 +523,26 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
         detail = detail if isinstance(detail, str) else None
         if detail is not None and unsafe_string(detail):
             detail = None
-    version, deterministic, kill = _route_markers(result)
+    # Explicit keyword markers must agree with the snapshot; never silently drop them.
+    if "rule_version" in kw and kw["rule_version"] is not None:
+        explicit = kw["rule_version"]
+        if isinstance(explicit, bool) or not isinstance(explicit, str):
+            raise ValueError("invalid rule_version")
+        _checked_text(explicit, "rule_version")
+        if explicit != version:
+            raise ValueError("conflicting rule_version markers")
+    if "deterministic" in kw and kw["deterministic"] is not None:
+        if _strict_bool(kw["deterministic"], "deterministic") != deterministic:
+            raise ValueError("conflicting deterministic markers")
+    if "deterministic_only" in kw and kw["deterministic_only"] is not None:
+        if _strict_bool(kw["deterministic_only"], "deterministic_only") != deterministic:
+            raise ValueError("conflicting deterministic markers")
+    if "kill_switch" in kw and kw["kill_switch"] is not None:
+        if _strict_bool(kw["kill_switch"], "kill_switch") != kill:
+            raise ValueError("conflicting kill_switch markers")
     kw.pop("rule_version", None)
     kw.pop("deterministic", None)
+    kw.pop("deterministic_only", None)
     kw.pop("kill_switch", None)
     return build(
         project_id=project_id,
@@ -644,13 +714,23 @@ def errors(receipt):
                 out.append("gate.binding")
             if not refusals:
                 out.append("gate.refusals")
+        if isinstance(adm, dict) and adm.get("status") == "admitted" and adm.get("shortfall") != 0:
+            out.append("admission.shortfall")
     if isinstance(decision, dict) and decision.get("execution_allowed") is True:
         if decision.get("recommendation", {}).get("status") != "recommended":
             out.append("execution_not_permitted")
-    for path, value in _strings(receipt):
-        if safe_text(value) is None:
-            out.append("safe_text:" + ".".join(map(str, path)))
-    if receipt.get("digest") != digest(receipt):
+    try:
+        for path, value in _strings(receipt):
+            if safe_text(value) is None:
+                out.append("safe_text:" + ".".join(map(str, path)))
+    except (ValueError, OverflowError, UnicodeEncodeError):
+        out.append("unsafe_string")
+    try:
+        expected = digest(receipt)
+    except (ValueError, TypeError, OverflowError, UnicodeEncodeError):
+        out.append("digest")
+        expected = None
+    if expected is not None and receipt.get("digest") != expected:
         out.append("digest")
     return out
 
