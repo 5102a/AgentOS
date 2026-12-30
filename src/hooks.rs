@@ -62,3 +62,44 @@ pub fn integration(agent: &str, home: &std::path::Path) -> Result<Value> {
     };
     Ok(json!({"target":relative,"format":"json","config":config}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_reply_is_a_request_not_an_enforced_claim() {
+        for agent in ["codex", "claude", "agy", "pi", "omp"] {
+            let reply = response(agent, HookDecision::Deny);
+            assert!(reply.is_object());
+            let text = reply.to_string();
+            for forbidden in ["strong_audit", "enforced", "denied", "evidence_tier"] {
+                assert!(!text.contains(forbidden), "{agent}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn observe_and_ignore_never_emit_a_deny_reply() {
+        for agent in ["codex", "claude", "agy", "pi", "omp"] {
+            for decision in [HookDecision::Observe, HookDecision::Ignore] {
+                let reply = response(agent, decision);
+                assert!(!reply.to_string().contains("deny"));
+                if agent == "agy" {
+                    assert_eq!(reply, json!({}));
+                } else {
+                    assert_eq!(reply, Value::Null);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_harness_stays_rejected() {
+        let home = std::path::Path::new("/tmp/example-state");
+        assert_eq!(
+            integration("unknown-client", home).unwrap_err(),
+            Error("unsupported_harness")
+        );
+    }
+}

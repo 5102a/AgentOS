@@ -1,8 +1,27 @@
 //! Cooperative observation. No field submitted by a client can grant privileges.
+//! Client hooks only ever produce `observed`; they never upgrade to `broker` or `policy`.
 use crate::{Result, Scope, check, digest, files, name, store::Store};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
+
+/// Payload keys that try to claim authority, a stronger tier or a final outcome.
+const SPOOF_FIELDS: [&str; 14] = [
+    "kind",
+    "status",
+    "strong_audit",
+    "enforced",
+    "enforcement_confirmed",
+    "evidence_tier",
+    "source",
+    "decision",
+    "provenance",
+    "outcome",
+    "tier",
+    "run",
+    "broker_id",
+    "broker_digest",
+];
 
 /// Decisions are requests to the client, never proof that a native operation ran.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +86,66 @@ pub fn gate(db: &Store, space: &str, agent: &str, blocked: Option<Vec<String>>) 
     Ok(json!({"space":space,"agent":agent,"blocked":rules(db,space,agent)?}))
 }
 
+fn spoof_fields(input: &Value) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let mut scan = |obj: Option<&serde_json::Map<String, Value>>| {
+        if let Some(map) = obj {
+            for key in map.keys() {
+                if SPOOF_FIELDS.contains(&key.as_str()) {
+                    found.insert(key.clone());
+                }
+            }
+        }
+    };
+    scan(input.as_object());
+    if let Some(call) = input["toolCall"].as_object() {
+        let meta = call
+            .iter()
+            .filter(|(k, _)| k.as_str() != "args")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        scan(Some(&meta));
+    }
+    found.into_iter().collect()
+}
+
+fn deny_requested_seen(db: &Store, run: &str) -> Result<bool> {
+    let count: i64 = db.db.query_row(
+        "SELECT count(*) FROM journal WHERE run=? AND status='deny_requested'",
+        params![run],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn call_id(input: &Value) -> Option<&str> {
+    input["tool_use_id"]
+        .as_str()
+        .or(input["toolCall"]["id"].as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
+}
+
+fn hook_run(space: &str, agent: &str, call: &str) -> String {
+    digest(format!("hook\n{space}\n{agent}\n{call}"))[..32].to_string()
+}
+
+fn open_hook(db: &Store, run: &str) -> Result<()> {
+    db.db.execute(
+        "INSERT OR REPLACE INTO open_runs(run,seq) SELECT run,seq FROM journal WHERE run=? ORDER BY seq DESC LIMIT 1",
+        params![run],
+    )?;
+    Ok(())
+}
+
+fn run_seen(db: &Store, run: &str) -> Result<bool> {
+    let count: i64 = db.db.query_row(
+        "SELECT count(*) FROM journal WHERE run=?",
+        params![run],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
     name(agent)?;
     if !crate::registry::enabled(db, agent)? {
@@ -106,14 +185,21 @@ pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
         .and_then(|s| name(s).ok())
         .unwrap_or("other");
     let deny = status == "requested" && rules(db, &space, agent)?.iter().any(|s| s == tool);
-    let mut detail = json!({"tool":tool,"source":"client_hook"});
-    if deny {
-        detail["decision"] = json!("deny_requested");
+    // Every field below is derived server-side from the request and the
+    // operator gate. Client-supplied verdicts are ignored and only named.
+    let mut detail = json!({
+        "tool": tool,
+        "source": "client_hook",
+        "evidence_tier": "observed",
+        "strong_audit": false,
+        "enforced": false
+    });
+    let spoof = spoof_fields(input);
+    if !spoof.is_empty() {
+        detail["spoof_fields_ignored"] = json!(spoof);
     }
-    if let Some(call) = input["tool_use_id"]
-        .as_str()
-        .or(input["toolCall"]["id"].as_str())
-    {
+    let call = call_id(input);
+    if let Some(call) = call {
         detail["correlation"] = json!(&digest(format!("{space}\n{agent}\n{call}"))[..24]);
     }
     let args = input
