@@ -24,8 +24,9 @@ RFC3339 = re.compile(
     r"(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
 )
 UNSAFE_PATTERNS = (
-    # Any POSIX absolute path (ASCII or non-ASCII), including bare "/".
-    re.compile(r"(?:^|\s|['\"(=:,;])/\S*"),
+    # Any POSIX absolute path (ASCII or non-ASCII), including bare "/" and any
+    # non-alphanumeric delimiter such as [ { < | : @ # or non-ASCII punctuation.
+    re.compile(r"(?:^|[^A-Za-z0-9._~-])/\S*"),
     re.compile(r"~/"),
     re.compile(r"file://", re.IGNORECASE),
     # UNC paths (\\host\share or //host/share, any script) and Windows drives.
@@ -94,7 +95,7 @@ def _checked_text(value, name, *, optional=False):
     return value
 
 
-def _scan(value, name, depth=0):
+def _scan(value, name, depth=0, seen=None):
     """Recursive fail-closed privacy scan over every input field."""
     if depth > 16:
         raise ValueError("invalid " + name)
@@ -106,22 +107,42 @@ def _scan(value, name, depth=0):
         return
     if isinstance(value, int):
         return
+    if isinstance(value, (bytes, bytearray)):
+        raise ValueError("invalid " + name)
     if isinstance(value, str):
         if _has_surrogate(value):
             raise ValueError("invalid " + name)
         if unsafe_string(value):
             raise ValueError("privacy leak in " + name)
         return
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            _scan(item, name, depth + 1)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        if seen is None:
+            seen = set()
+        ident = id(value)
+        if ident in seen:
+            raise ValueError("cyclic reference")
+        seen.add(ident)
+        try:
+            for item in value:
+                _scan(item, name, depth + 1, seen)
+        finally:
+            seen.discard(ident)
         return
     if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError("invalid " + name)
-            _scan(key, name, depth + 1)
-            _scan(item, name, depth + 1)
+        if seen is None:
+            seen = set()
+        ident = id(value)
+        if ident in seen:
+            raise ValueError("cyclic reference")
+        seen.add(ident)
+        try:
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ValueError("invalid " + name)
+                _scan(key, name, depth + 1, seen)
+                _scan(item, name, depth + 1, seen)
+        finally:
+            seen.discard(ident)
         return
     raise ValueError("invalid " + name)
 
@@ -413,23 +434,37 @@ def _resolve_markers(sources, live):
     return version, det, kill
 
 
+def marker_sources(result):
+    """Canonical marker sources shared by from_route and route_log.record."""
+    if not isinstance(result, dict):
+        return ()
+    sources = []
+    selection = result.get("selection")
+    if isinstance(selection, dict):
+        sources.append(selection)
+    hybrid_part = result.get("hybrid")
+    if isinstance(hybrid_part, dict) and isinstance(hybrid_part.get("snapshot"), dict):
+        sources.append(hybrid_part["snapshot"])
+    snapshot = result.get("snapshot")
+    if isinstance(snapshot, dict):
+        sources.append(snapshot)
+    sources.append(result)
+    return tuple(sources)
+
+
 def _route_markers(result):
     """Resolve markers from the result, its selection/snapshot, and live state."""
-    snapshot = result.get("snapshot")
-    selection = result.get("selection")
-    return _resolve_markers(
-        (result, selection, snapshot), hybrid.kill_switch_active()
-    )
+    return _resolve_markers(marker_sources(result), hybrid.kill_switch_active())
 
 
 def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, expires_at, **kw):
     """Map a hybrid.compare/selection result onto a closed decision receipt."""
     source = result if isinstance(result, dict) else {}
     nested = source.get("selection")
-    # Resolve markers from raw pieces so a conflict between selection and the
-    # outer snapshot is detected instead of masked by the merge below.
+    # Resolve markers from the shared source set so selection, hybrid.snapshot,
+    # top-level snapshot and explicit fields agree (conflicts fail closed).
     version, deterministic, kill = _resolve_markers(
-        (nested, source, source.get("snapshot")), hybrid.kill_switch_active()
+        marker_sources(source), hybrid.kill_switch_active()
     )
     if isinstance(nested, dict):
         merged = {**source, **nested}
@@ -453,7 +488,7 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
                 result[key] = snapshot[key]
     # Re-check after the merge: any disagreement between pieces fails closed.
     version, deterministic, kill = _resolve_markers(
-        (result, nested, source, snapshot), hybrid.kill_switch_active()
+        marker_sources(source), hybrid.kill_switch_active()
     )
     raw_plans = result.get("plans") or result.get("candidates") or []
     if not isinstance(raw_plans, list):
@@ -725,6 +760,8 @@ def errors(receipt):
                 out.append("safe_text:" + ".".join(map(str, path)))
     except (ValueError, OverflowError, UnicodeEncodeError):
         out.append("unsafe_string")
+    if _has_cycle(receipt):
+        out.append("cyclic")
     try:
         expected = digest(receipt)
     except (ValueError, TypeError, OverflowError, UnicodeEncodeError):
@@ -735,12 +772,51 @@ def errors(receipt):
     return out
 
 
-def _strings(value, path=()):
+def _has_cycle(value, seen=None, depth=0):
+    """Detect cyclic list/dict references without recursion blowup."""
+    if depth > 64:
+        return True
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        if seen is None:
+            seen = set()
+        ident = id(value)
+        if ident in seen:
+            return True
+        seen.add(ident)
+        try:
+            items = value.values() if isinstance(value, dict) else value
+            return any(_has_cycle(item, seen, depth + 1) for item in items)
+        finally:
+            seen.discard(ident)
+    return False
+
+
+def _strings(value, path=(), seen=None, depth=0):
+    if depth > 64:
+        raise ValueError("cyclic reference")
     if isinstance(value, str):
         yield path, value
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _strings(item, path + (index,))
+    elif isinstance(value, (list, tuple)):
+        if seen is None:
+            seen = set()
+        ident = id(value)
+        if ident in seen:
+            raise ValueError("cyclic reference")
+        seen.add(ident)
+        try:
+            for index, item in enumerate(value):
+                yield from _strings(item, path + (index,), seen, depth + 1)
+        finally:
+            seen.discard(ident)
     elif isinstance(value, dict):
-        for name, item in value.items():
-            yield from _strings(item, path + (name,))
+        if seen is None:
+            seen = set()
+        ident = id(value)
+        if ident in seen:
+            raise ValueError("cyclic reference")
+        seen.add(ident)
+        try:
+            for name, item in value.items():
+                yield from _strings(item, path + (name,), seen, depth + 1)
+        finally:
+            seen.discard(ident)

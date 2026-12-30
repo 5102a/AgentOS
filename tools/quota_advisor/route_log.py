@@ -104,21 +104,41 @@ ROW_FIELDS = (
 )
 
 
-def _scrub(value):
+def _scrub(value, seen=None):
     """Recursive privacy review for keys, values, tuples, sets and surrogates."""
     if isinstance(value, str):
         return None if dr.unsafe_string(value) else value
+    if isinstance(value, (bytes, bytearray)):
+        raise ValueError("invalid bytes in journal row")
     if isinstance(value, (list, tuple, set, frozenset)):
-        items = [_scrub(v) for v in value]
-        return [v for v in items if v is not None]
+        if seen is None:
+            seen = set()
+        ident = id(value)
+        if ident in seen:
+            raise ValueError("cyclic reference")
+        seen.add(ident)
+        try:
+            # Keep legitimate None elements; only scrub unsafe strings.
+            return [_scrub(v, seen) for v in value]
+        finally:
+            seen.discard(ident)
     if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
-            name = _scrub(key if isinstance(key, str) else str(key))
-            if name is None:
-                continue
-            out[name] = _scrub(item)
-        return out
+        if seen is None:
+            seen = set()
+        ident = id(value)
+        if ident in seen:
+            raise ValueError("cyclic reference")
+        seen.add(ident)
+        try:
+            out = {}
+            for key, item in value.items():
+                name = _scrub(key if isinstance(key, str) else str(key), seen)
+                if name is None:
+                    continue
+                out[name] = _scrub(item, seen)
+            return out
+        finally:
+            seen.discard(ident)
     return value
 
 
@@ -147,15 +167,13 @@ def parse_label(label):
     return parts
 
 
-def rule_markers(snapshot, selection_result, hybrid_result):
+def rule_markers(result):
     """Record rule version and deterministic/kill-switch state from snapshots.
 
-    Uses the same resolver as decision_receipt so selection/route receipts and
-    the journal agree and conflicting snapshots fail closed.
+    Uses decision_receipt's shared source extraction and resolver so receipts
+    and the journal always agree and conflicting snapshots fail closed.
     """
-    version, det, kill = dr._resolve_markers(
-        (selection_result, hybrid_result, snapshot), hybrid.kill_switch_active()
-    )
+    version, det, kill = dr._route_markers(result)
     return {
         "rule_version": version,
         "deterministic": det,
@@ -220,7 +238,7 @@ def record(result, task, args, q, at, elapsed, origin):
         "tags": features.get("tags", []),
         "axes": features.get("axes", []),
         "blocked": {} if trial else s.get("blocked", snapshot.get("blocked", {})),
-        **rule_markers(snapshot, s, h),
+        **rule_markers(result),
         "quota": {
             k: compact(v, ("state", "week", "short", "reset", "short_reset", "at"))
             for k, v in q.items()

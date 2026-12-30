@@ -354,6 +354,7 @@ def stable_option_key(p, scores=None):
             for r in parts
         ),
         p.get("label", ""),
+        str(p.get("id", "")),
     )
 
 
@@ -612,6 +613,8 @@ class RouteState(dict):
 
 
 def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None):
+    if text is None:
+        text = ""
     if screen["kind"] not in DEFAULTS or any(
         b != "通用估算，未检查具体项目" for b in screen["blockers"]
     ):
@@ -1035,7 +1038,7 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
             "task": screen.get("task"),
             "id": screen.get("id"),
             "anonymous_text": hashlib.sha256(
-                " ".join((text or "").split()).encode("utf-8", "replace")
+                " ".join((text or "").split()).encode("utf-8", "surrogatepass")
             ).hexdigest(),
         },
     )
@@ -1228,8 +1231,8 @@ def _epoch_current_locked(start_epoch, state):
 def score(state, deadline, cache, now, root, allow, force, q):
     options = state["options"]
     ids = {p["id"] for p in options} | {"wait"}
-    # Capture fingerprint, epoch and mode under one lock so a concurrent
-    # reset/kill toggle can never pair an old key with a new epoch.
+    # Capture fingerprint, epoch and mode under one short lock, then release it
+    # before any slow external scoring so kill-switch toggles never block.
     with _CACHE_LOCK:
         start_epoch = _CACHE_EPOCH["value"]
         det_flag = bool(state.get("deterministic"))
@@ -1283,10 +1286,9 @@ def score(state, deadline, cache, now, root, allow, force, q):
         with _CACHE_LOCK:
             if not _epoch_current_locked(start_epoch, state):
                 return "确定性规则 · 未评分", {}
-            # Call the scorer while holding the lock: RLock lets a same-thread
-            # kill toggle during scoring re-enter, while any other thread's
-            # toggle cannot slip between this check and the request entry.
-            scores = decision.request(root, state, deadline)
+        # External I/O runs WITHOUT the cache lock so a concurrent
+        # set_kill_switch(True, cache) completes immediately.
+        scores = decision.request(root, state, deadline)
         if time.time() >= deadline:
             return "评分到达时快照已失效", {}
         with _CACHE_LOCK:
@@ -1326,7 +1328,17 @@ def compare(
             "plans": [],
         }
     state, deadline = snapshot
+    with _CACHE_LOCK:
+        publish_epoch = _CACHE_EPOCH["value"]
     source, scores = score(state, deadline, cache, now, root, allow, force, q)
+    # Before publishing, re-check that no kill-switch toggle or cache reset
+    # happened since the snapshot was taken; otherwise drop the stale scores.
+    with _CACHE_LOCK:
+        stale = _CACHE_EPOCH["value"] != publish_epoch or _KILL_SWITCH["enabled"]
+    if stale:
+        source, scores = "确定性规则 · 未评分", {}
+        state["deterministic"] = True
+        state["kill_switch"] = True
     options = state["options"]
     for p in options:
         p["preference"] = scores.get(p["id"])
@@ -1362,7 +1374,9 @@ def compare(
         out["reason"] = "没有符合任务能力的候选，等待主力额度恢复"
         return out
     if scores:
-        cached_at = _cache_at(cache, fingerprint(state, q))
+        cached_at = _cache_at(
+            cache, fingerprint(state, q, epoch=publish_epoch, deterministic=False, kill=False)
+        )
         if cached_at is not None:
             out["until"] = min(deadline, cached_at + 600)
         top = ranked[0]["preference"]

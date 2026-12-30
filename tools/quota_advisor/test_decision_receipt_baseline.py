@@ -891,6 +891,120 @@ class Adversarial(unittest.TestCase):
         self.assertNotIn("sk-proj-", json.dumps(row, ensure_ascii=False))
         self.assertNotIn("\ud800", json.dumps(row, ensure_ascii=False))
 
+    def test_r4_marker_sources_agree_between_receipt_and_journal(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        selection = {
+            "status": "wait",
+            "candidates": [],
+            "rule_version": hybrid.RULE_VERSION,
+            "deterministic_only": True,
+            "kill_switch": True,
+        }
+        for payload in (
+            {"selection": selection, "hybrid": {"snapshot": {"kill_switch": True, "deterministic": True}}},
+            {"selection": selection, "snapshot": {"kill_switch": True, "deterministic": True}},
+        ):
+            with self.subTest(keys=sorted(payload)):
+                receipt = dr.from_route(payload, **base)
+                blockers = " ".join(receipt["decision"]["execution_blockers"])
+                self.assertIn("kill_switch=on", blockers)
+                self.assertIn("deterministic_only=true", blockers)
+                row = route_log.record(
+                    {"kind": "build", **payload}, {}, None, self.q, self.now, 1, "request"
+                )
+                self.assertTrue(row["kill_switch"])
+                self.assertTrue(row["deterministic"])
+                self.assertEqual(row["rule_version"], hybrid.RULE_VERSION)
+        conflict = {
+            "selection": selection,
+            "hybrid": {"snapshot": {"kill_switch": False, "deterministic": False}},
+        }
+        with self.assertRaises(ValueError):
+            dr.from_route(conflict, **base)
+        with self.assertRaises(ValueError):
+            route_log.record(
+                {"kind": "build", **conflict}, {}, None, self.q, self.now, 1, "request"
+            )
+
+    def test_r4_m1_all_path_delimiters_unsafe(self):
+        for sample in (
+            "[/foo/bar]",
+            "{/foo/bar}",
+            "</foo/bar>",
+            "|/foo/bar",
+            "路径：/目录/文件",
+            "（/目录/文件）",
+            "`/foo/bar`",
+            "【/目录/文件】",
+            "\u200b/foo/bar",
+            "@/foo/bar",
+            "#/foo/bar",
+        ):
+            with self.subTest(sample=sample):
+                self.assertTrue(dr.unsafe_string(sample))
+        # Safe identifiers keep passing.
+        for ok in ("decision-receipt/v1", "agentos.correlation/v1", "foo/bar"):
+            self.assertFalse(dr.unsafe_string(ok))
+
+    def test_r4_m2_cycles_bytes_and_none_elements(self):
+        cyclic_list = []
+        cyclic_list.append(cyclic_list)
+        cyclic_dict = {}
+        cyclic_dict["self"] = cyclic_dict
+        with self.assertRaises(ValueError):
+            route_log._scrub(cyclic_list)
+        with self.assertRaises(ValueError):
+            route_log._scrub(cyclic_dict)
+        with self.assertRaises(ValueError):
+            route_log._scrub([b"/mnt/synthetic/f"])
+        self.assertEqual(route_log._scrub(["ok", None, "/mnt/x"]), ["ok", None, None])
+        receipt = dr.build(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        receipt["decision"]["execution_blockers"] = cyclic_list
+        self.assertIn("cyclic", dr.errors(receipt))
+
+    def test_r4_m3_priority_order_shuffle_stable(self):
+        import random
+
+        base_plan = {
+            "id": "p1",
+            "band": "available",
+            "label": "same",
+            "local": 50,
+            "parts": [],
+        }
+        plans = [base_plan, dict(base_plan, id="another")]
+        rng = random.Random(11)
+        expected = hybrid.priority_order(plans, {})[0]["id"]
+        for _ in range(128):
+            shuffled = list(plans)
+            rng.shuffle(shuffled)
+            self.assertEqual(hybrid.priority_order(shuffled, {})[0]["id"], expected)
+
+    def test_r4_l1_text_none_and_surrogate_digest(self):
+        state, _ = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, None
+        )
+        self.assertTrue(state)
+        a, _ = hybrid.build(self.screen, self.inv, self.q, self.now, self.profile, "\ud800")
+        b, _ = hybrid.build(self.screen, self.inv, self.q, self.now, self.profile, "\ud801")
+        self.assertNotEqual(
+            hybrid.fingerprint(a, self.q), hybrid.fingerprint(b, self.q)
+        )
+
     def test_b3c_recursive_paths_credentials_surrogates_and_route_log(self):
         base = dict(
             project_id="proj-synthetic-alpha",
@@ -938,6 +1052,43 @@ class Adversarial(unittest.TestCase):
         self.assertFalse(
             any(dr.unsafe_string(v) for _, v in dr._strings(row) if isinstance(v, str))
         )
+
+    def test_b1a_slow_scorer_does_not_block_kill_switch_and_discards_result(self):
+        import threading
+        import time
+
+        state, deadline = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+        )
+        cache = {}
+        entered = threading.Event()
+        release = threading.Event()
+        outcome = {}
+
+        def slow(root, snap, until):
+            entered.set()
+            release.wait(2)
+            return {"p1": 60, "p2": 35, "wait": 5}
+
+        def run_score():
+            with patch.object(hybrid.decision, "request", side_effect=slow):
+                outcome["result"] = hybrid.score(
+                    state, deadline, cache, self.now, Path("."), True, True, self.q
+                )
+
+        worker = threading.Thread(target=run_score)
+        worker.start()
+        self.assertTrue(entered.wait(2))
+        # Kill switch must complete immediately while the scorer is blocked.
+        start = time.monotonic()
+        hybrid.set_kill_switch(True, cache)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 0.1)
+        release.set()
+        worker.join(5)
+        hybrid.set_kill_switch(False)
+        self.assertEqual(outcome["result"][1], {})
+        self.assertEqual(cache, {})
 
     def test_b1a_fingerprint_and_epoch_captured_under_one_lock(self):
         state, deadline = hybrid.build(
@@ -1244,14 +1395,20 @@ class Adversarial(unittest.TestCase):
         import os
         import subprocess
 
-        repo = Path(
-            os.environ.get("AGENTOS_MAIN_REPO")
-            or str(Path(__file__).resolve().parents[2])
+        explicit_repo = os.environ.get("AGENTOS_MAIN_REPO")
+        repo = Path(explicit_repo or str(Path(__file__).resolve().parents[2]))
+        files = (
+            "tests/contracts/decision_receipt/validator.py",
+            "docs/contracts/common/correlation-v1.schema.json",
+            "docs/contracts/decision-receipt/v1/decision-receipt.v1.schema.json",
         )
         has_git = (repo / ".git").exists()
-        if not has_git:
+        has_files = all((repo / rel).is_file() for rel in files)
+        # Explicit AGENTOS_MAIN_REPO with files on disk works without .git;
+        # a bare archive export without explicit repo is an explicit skip.
+        if not has_files and not has_git:
             self.skipTest(
-                "main repo git checkout unavailable; cross-repo validation skipped"
+                "main repo checkout unavailable; cross-repo validation skipped"
             )
         base = dict(
             project_id="proj-synthetic-alpha",
@@ -1309,22 +1466,20 @@ for raw in json.loads(sys.stdin.read()):
     out.append({"main": main_errors, "draft": schema_errors, "verify": verify})
 print(json.dumps(out))
 '''
-        files = (
-            "tests/contracts/decision_receipt/validator.py",
-            "docs/contracts/common/correlation-v1.schema.json",
-            "docs/contracts/decision-receipt/v1/decision-receipt.v1.schema.json",
-        )
         with tempfile.TemporaryDirectory() as tmp:
             check_root = Path(tmp)
             for rel in files:
+                target = check_root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if has_files:
+                    target.write_text((repo / rel).read_text())
+                    continue
                 blob = subprocess.run(
                     ["git", "-C", str(repo), "show", "main:" + rel],
                     capture_output=True,
                     text=True,
                     check=True,
                 )
-                target = check_root / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(blob.stdout)
             proc = subprocess.run(
                 [
