@@ -505,7 +505,21 @@ impl State {
                 .leases
                 .get(&b.lease_id)
                 .ok_or(Error("invalid_lease_state"))?;
-            check(l.idempotency_key == *key, "invalid_lease_state")?;
+            check(l.keys.contains(key), "invalid_lease_state")?;
+            check(
+                b.generation >= 1
+                    && b.generation <= l.generation
+                    && (MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&b.ttl_seconds)
+                    && b.ttl_seconds <= l.ttl_seconds,
+                "invalid_lease_state",
+            )?;
+            let expected = if b.grant {
+                *grants.entry(b.lease_id.as_str()).or_default() += 1;
+                grant_fingerprint(l, b.ttl_seconds)?
+            } else {
+                renewal_fingerprint(&l.lease_id, b.ttl_seconds)?
+            };
+            check(b.fingerprint == expected, "invalid_lease_state")?;
         }
         // Reverse: every key a lease declares is still in the table and points
         // back at it, so an emptied or trimmed `idempotency` fails closed.
@@ -957,7 +971,13 @@ impl LeaseRegistry {
         ]))?);
         self.with(STATE_HEADROOM, |state, at| {
             if let Some(b) = state.idempotency.get(r.idempotency_key) {
-                check(b.fingerprint == fingerprint, "idempotency_conflict")?;
+                // A bound key is never a new grant: the parameters must be the
+                // ones it was bound with, the lease must still be live, and it
+                // must still be at the generation the key was bound at.
+                check(
+                    b.grant && b.fingerprint == fingerprint,
+                    "idempotency_conflict",
+                )?;
                 let lease = state
                     .leases
                     .get(&b.lease_id)

@@ -1595,24 +1595,28 @@ fn assert_all_accepted(receipts: &[Value]) {
 fn a_twelve_step_chain_passes_the_frozen_validator_with_real_anchors() {
     let c = Case::new();
     let r = &c.registry;
-    let grant = r
-        .acquire(&request("holder-a", "idem-validator-0001", 60))
+    let mut chain = Chain::new();
+    let mut receipts = vec![];
+    let a = r
+        .acquire(&request("holder-a", "idem-chain-a-0001", 60))
+        .unwrap();
+    receipts.push(chain.receipt(&a));
+    let a = r
+        .renew(&a.lease_id, a.fencing_token, 120, "idem-chain-a-0002")
         .unwrap();
     receipts.push(chain.receipt(&a));
     let a = r
         .renew(&a.lease_id, a.fencing_token, 180, "idem-chain-a-0003")
         .unwrap();
-    let released = r.release(&grant.lease_id, renewed.fencing_token).unwrap();
-    let first = grant.receipt(&context(1)).unwrap();
-    let digest = first["digest"].as_str().unwrap().to_owned();
-    let second = renewed
-        .receipt(&ReceiptContext {
-            correlation: Correlation {
-                parent_digest: Some(digest.clone()),
-                ..context(2).correlation
-            },
-            ..context(2)
-        })
+    receipts.push(chain.receipt(&a));
+    let a = r.release(&a.lease_id, a.fencing_token).unwrap();
+    receipts.push(chain.receipt(&a));
+    let b = r
+        .acquire(&request("holder-b", "idem-chain-b-0001", 60))
+        .unwrap();
+    receipts.push(chain.receipt(&b));
+    let b = r
+        .renew(&b.lease_id, b.fencing_token, 120, "idem-chain-b-0002")
         .unwrap();
     receipts.push(chain.receipt(&b));
     let b = r.revoke(&b.lease_id).unwrap();
@@ -1624,158 +1628,481 @@ fn a_twelve_step_chain_passes_the_frozen_validator_with_real_anchors() {
             "idem-chain-c-0001",
         ))
         .unwrap();
-    let anchor = |fencing_token: u64, generation: u64| json!({"fencing_token": fencing_token, "generation": generation});
-    // The receiver's context before each receipt: anchors, keys and parents
-    // it has already accepted.
-    let context = |now: &str, anchors: Value, leases: Value, keys: Value, parents: Value| {
-        json!({
-            "project_id": "proj-synthetic-alpha",
-            "run_id": "run-synthetic-0001",
-            "task_id": "task-synthetic-0001",
-            "now": now,
-            "seen_receipt_ids": [],
-            "parents": parents,
-            "trusted_brokers": {"broker-synthetic-0001": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
-            "resource_anchors": {"slot-build-01": anchors},
-            "lease_anchors": leases,
-            "idempotency": keys,
-        })
-    };
-    let fingerprint = |receipt: &Value| {
-        let lease = &receipt["lease"];
-        let body: serde_json::Map<String, Value> = [
-            "lease_id",
-            "scope",
-            "fencing_token",
-            "generation",
-            "ttl_seconds",
-            "acquired_at",
-        ]
-        .iter()
-        .map(|k| (k.to_string(), lease[k].clone()))
-        .collect();
-        format!(
-            "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&body).unwrap())
-        )
-    };
-    let after = |receipt: &Value| {
-        rfc3339(receipt["issued_at"].as_str().unwrap()) + chrono::Duration::seconds(1)
-    };
-    let stamp =
-        |at: chrono::DateTime<chrono::Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let keys = json!({
-        "idem-validator-0001": fingerprint(&first),
-        "idem-validator-0002": fingerprint(&second),
-    });
-    let cases = [
-        (
-            "accept",
-            &first,
-            context(
-                &stamp(after(&first)),
-                anchor(0, 0),
-                json!({}),
-                json!({}),
-                json!({}),
-            ),
+    receipts.push(chain.receipt(&d));
+    let d = r
+        .renew(&d.lease_id, d.fencing_token, 120, "idem-chain-c-0002")
+        .unwrap();
+    receipts.push(chain.receipt(&d));
+    let d = r.release(&d.lease_id, d.fencing_token).unwrap();
+    receipts.push(chain.receipt(&d));
+    let e = r
+        .acquire(&request("holder-e", "idem-chain-e-0001", 60))
+        .unwrap();
+    receipts.push(chain.receipt(&e));
+    let e = r
+        .renew(&e.lease_id, e.fencing_token, 300, "idem-chain-e-0002")
+        .unwrap();
+    receipts.push(chain.receipt(&e));
+    assert_eq!(receipts.len(), 12);
+    assert_all_accepted(&receipts);
+}
+
+#[test]
+fn three_short_chains_pass_the_frozen_validator_with_real_anchors() {
+    // acquire -> renew -> release
+    let c = Case::new();
+    let r = &c.registry;
+    let mut chain = Chain::new();
+    let a = r
+        .acquire(&request("holder-a", "idem-short-a-0001", 60))
+        .unwrap();
+    let mut receipts = vec![chain.receipt(&a)];
+    let a = r
+        .renew(&a.lease_id, a.fencing_token, 120, "idem-short-a-0002")
+        .unwrap();
+    receipts.push(chain.receipt(&a));
+    let a = r.release(&a.lease_id, a.fencing_token).unwrap();
+    receipts.push(chain.receipt(&a));
+    assert_all_accepted(&receipts);
+
+    // acquire -> renew -> revoke
+    let c = Case::new();
+    let r = &c.registry;
+    let mut chain = Chain::new();
+    let b = r
+        .acquire(&request("holder-b", "idem-short-b-0001", 60))
+        .unwrap();
+    let mut receipts = vec![chain.receipt(&b)];
+    let b = r
+        .renew(&b.lease_id, b.fencing_token, 120, "idem-short-b-0002")
+        .unwrap();
+    receipts.push(chain.receipt(&b));
+    let b = r.revoke(&b.lease_id).unwrap();
+    receipts.push(chain.receipt(&b));
+    assert_all_accepted(&receipts);
+
+    // acquire -> renew -> expiry -> a new lease takes the resource over
+    let c = Case::new();
+    let r = &c.registry;
+    let mut chain = Chain::new();
+    let d = r
+        .acquire(&request("holder-d", "idem-short-d-0001", 2))
+        .unwrap();
+    let mut receipts = vec![chain.receipt(&d)];
+    let d = r
+        .renew(&d.lease_id, d.fencing_token, 3, "idem-short-d-0002")
+        .unwrap();
+    receipts.push(chain.receipt(&d));
+    thread::sleep(Duration::from_millis(3300));
+    assert!(r.active("slot-build-01").unwrap().is_none());
+    let e = r
+        .acquire(&request("holder-e", "idem-short-e-0001", 60))
+        .unwrap();
+    receipts.push(chain.receipt(&e));
+    assert_all_accepted(&receipts);
+}
+
+#[test]
+fn a_bound_key_is_kept_and_never_grants_again() {
+    let c = Case::new();
+    let r = &c.registry;
+    let first = r
+        .acquire(&request("holder-a", "idem-keep-0001", 300))
+        .unwrap();
+    let second = r
+        .renew(&first.lease_id, first.fencing_token, 600, "idem-keep-0002")
+        .unwrap();
+    // The grant key is still bound: a renewal under it is a conflict, and a
+    // replay of the grant itself is stale, never a fresh grant.
+    code(
+        r.renew(
+            &second.lease_id,
+            second.fencing_token,
+            900,
+            "idem-keep-0001",
         ),
-        (
-            "accept",
-            &second,
-            context(
-                &stamp(after(&second)),
-                anchor(1, 1),
-                json!({grant.lease_id.as_str(): 1}),
-                json!({"idem-validator-0001": keys["idem-validator-0001"]}),
-                json!({"rcpt-lease-0001": first["digest"]}),
-            ),
-        ),
-        (
-            "accept",
-            &third,
-            context(
-                &stamp(after(&third)),
-                anchor(1, 1),
-                json!({grant.lease_id.as_str(): 1}),
-                keys.clone(),
-                json!({"rcpt-lease-0002": second["digest"]}),
-            ),
-        ),
-        // The renewal under the grant's key is a conflict, which is why a
-        // renewal rotates the key; a replay of the grant behind the renewed
-        // anchor is stale.
-        (
-            "idempotency_conflict",
-            &second,
-            context(
-                &stamp(after(&second)),
-                anchor(1, 1),
-                json!({}),
-                json!({"idem-validator-0002": keys["idem-validator-0001"]}),
-                json!({"rcpt-lease-0001": first["digest"]}),
-            ),
-        ),
-        (
-            "stale_generation",
-            &first,
-            context(
-                &stamp(after(&first)),
-                anchor(2, 2),
-                json!({}),
-                json!({}),
-                json!({}),
-            ),
-        ),
-    ];
-    let scratch = tempfile::tempdir().unwrap();
-    let script = scratch.path().join("verify.py");
-    fs::write(
-        &script,
-        r#"
-import importlib.util, json, sys
-spec = importlib.util.spec_from_file_location("lease_validator", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-cases = json.load(open(sys.argv[2]))
-print(json.dumps([module.verify(c["receipt"], c["context"]) for c in cases]))
-"#,
-    )
-    .unwrap();
-    let path = scratch.path().join("cases.json");
-    fs::write(
-        &path,
-        serde_json::to_vec(
-            &cases
-                .iter()
-                .map(|(_, receipt, context)| json!({"receipt": receipt, "context": context}))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let validator = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/contracts/resource_lease/lease_validator.py");
-    let out = match Command::new("python3")
-        .arg("-B")
-        .arg(&script)
-        .arg(&validator)
-        .arg(&path)
-        .output()
-    {
-        Ok(out) if out.status.success() => out,
-        // The frozen validator needs python3; without it this proof is skipped.
-        _ => {
-            eprintln!("python3 unavailable: frozen validator not run");
-            return;
-        }
-    };
-    let verdicts: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
-    let expected: Vec<&str> = cases.iter().map(|(code, _, _)| *code).collect();
-    assert_eq!(
-        verdicts,
-        expected,
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        "idempotency_conflict",
     );
+    code(
+        r.acquire(&request("holder-a", "idem-keep-0001", 300)),
+        "stale_generation",
+    );
+    assert_eq!(r.lease(&first.lease_id).unwrap(), second);
+    // A key bound at an earlier generation never renews again.
+    let third = r
+        .renew(
+            &second.lease_id,
+            second.fencing_token,
+            900,
+            "idem-keep-0003",
+        )
+        .unwrap();
+    code(
+        r.renew(&third.lease_id, third.fencing_token, 600, "idem-keep-0002"),
+        "stale_generation",
+    );
+    // Once the lease is over, none of its keys can start anything.
+    let released = r.release(&third.lease_id, third.fencing_token).unwrap();
+    code(
+        r.acquire(&request("holder-a", "idem-keep-0001", 300)),
+        "lease_not_active",
+    );
+    code(
+        r.acquire(&request("holder-a", "idem-keep-0001", 301)),
+        "idempotency_conflict",
+    );
+    code(
+        r.renew(&third.lease_id, third.fencing_token, 900, "idem-keep-0003"),
+        "lease_not_active",
+    );
+    assert_eq!(r.lease(&first.lease_id).unwrap(), released);
+    assert!(r.active("slot-build-01").unwrap().is_none());
+}
+
+#[test]
+fn a_repointed_key_or_an_emptied_key_table_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let first = r
+        .acquire(&request("holder-a", "idem-audit-0001", 60))
+        .unwrap();
+    r.acquire(&LeaseRequest {
+        resource_id: "slot-build-02",
+        ..request("holder-b", "idem-audit-0002", 60)
+    })
+    .unwrap();
+    let good = snapshot(&dir);
+    // The key of one grant carries the fingerprint of the other one.
+    let mut v = good.clone();
+    let other = v["idempotency"]["idem-audit-0002"]["fingerprint"].clone();
+    v["idempotency"]["idem-audit-0001"]["fingerprint"] = other;
+    restore(&dir, &v);
+    code(r.active("slot-build-01"), "invalid_lease_state");
+    code(
+        r.acquire(&LeaseRequest {
+            resource_id: "slot-build-02",
+            ..request("holder-a", "idem-audit-0001", 60)
+        }),
+        "invalid_lease_state",
+    );
+    // An emptied table, and a table with one key trimmed out of it.
+    let mut v = good.clone();
+    v["idempotency"] = json!({});
+    restore(&dir, &v);
+    code(r.active("slot-build-01"), "invalid_lease_state");
+    code(
+        r.verify(&first.lease_id, first.fencing_token),
+        "invalid_lease_state",
+    );
+    let mut v = good.clone();
+    v["idempotency"]
+        .as_object_mut()
+        .unwrap()
+        .remove("idem-audit-0002");
+    restore(&dir, &v);
+    code(r.active("slot-build-01"), "invalid_lease_state");
+    // A key history that claims a key the table does not hold is refused too.
+    let mut v = good.clone();
+    v["leases"][first.lease_id.as_str()]["keys"] = json!(["idem-audit-0001", "idem-audit-0009"]);
+    restore(&dir, &v);
+    code(r.active("slot-build-01"), "invalid_lease_state");
+    restore(&dir, &good);
+    assert_eq!(
+        r.verify(&first.lease_id, first.fencing_token).unwrap(),
+        first
+    );
+}
+
+#[test]
+fn a_renewal_that_would_leave_year_9999_is_refused_before_it_is_written() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let lease = r
+        .acquire(&request("holder-a", "idem-year-0001", 300))
+        .unwrap();
+    let mut v = snapshot(&dir);
+    v["leases"][lease.lease_id.as_str()]["acquired_at"] = json!("9999-12-31T23:54:59.999Z");
+    restore(&dir, &v);
+    // The edited snapshot is legal on its own: 300 s still ends inside 9999.
+    let before = r.verify(&lease.lease_id, lease.fencing_token).unwrap();
+    assert_eq!(before.acquired_at, "9999-12-31T23:54:59.999Z");
+    let good = snapshot(&dir);
+    code(
+        r.renew(&lease.lease_id, lease.fencing_token, 600, "idem-year-0002"),
+        "invalid_lease_state",
+    );
+    assert_eq!(snapshot(&dir), good, "a refused renewal writes nothing");
+    assert_eq!(
+        r.verify(&lease.lease_id, lease.fencing_token).unwrap(),
+        before
+    );
+    let receipt = before.receipt(&context(1)).unwrap();
+    assert_eq!(receipt["expires_at"], "9999-12-31T23:59:59.999Z");
+    assert_eq!(receipt["lease"]["ttl_seconds"], json!(300));
+}
+
+#[test]
+fn a_symlink_anywhere_in_the_path_is_refused_whatever_it_points_at() {
+    let base = tempfile::tempdir().unwrap();
+    // A link the caller made itself, pointing at a system directory.
+    let alias = base.path().join("alias");
+    std::os::unix::fs::symlink("/private/tmp", &alias).unwrap();
+    code(LeaseRegistry::open(&alias), "unsafe_state_directory");
+    code(
+        LeaseRegistry::open(alias.join("leases")),
+        "unsafe_state_directory",
+    );
+    // A parent moved away and replaced by a link back to the same inode.
+    let parent = base.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let r = LeaseRegistry::open(parent.join("leases")).unwrap();
+    let lease = r
+        .acquire(&request("holder-a", "idem-link-0001", 60))
+        .unwrap();
+    assert_eq!(
+        r.verify(&lease.lease_id, lease.fencing_token).unwrap(),
+        lease
+    );
+    let moved = base.path().join("moved");
+    fs::rename(&parent, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &parent).unwrap();
+    code(
+        r.verify(&lease.lease_id, lease.fencing_token),
+        "unsafe_state_directory",
+    );
+    code(r.active("slot-build-01"), "unsafe_state_directory");
+}
+
+#[test]
+fn short_credentials_and_an_incomplete_broker_identity_are_refused() {
+    let c = Case::new();
+    let r = &c.registry;
+    for reason in [
+        "sk-abcdef",
+        "sk-xxxxxxxx",
+        "xoxb-123456",
+        "xoxb-xxxxxxxx",
+        "passwd=hunter2",
+        "api-keyx",
+        "api_keyz",
+        "AKIA123456",
+        "ghp_abcdef",
+        "bearer abcdef",
+        "token=abcdef",
+        "secret=abcdef",
+        "\\\\server\\share",
+        "C:\\build",
+    ] {
+        code(
+            r.acquire(&LeaseRequest {
+                reason: Some(reason),
+                ..request("holder-a", "idem-leak-0001", 60)
+            }),
+            "invalid_reason",
+        );
+    }
+    assert!(r.active("slot-build-01").unwrap().is_none());
+    let lease = r
+        .acquire(&request("holder-a", "idem-leak-0002", 60))
+        .unwrap();
+    let ok = context(1);
+    for bad in [
+        Provenance {
+            broker_id: None,
+            ..ok.provenance.clone()
+        },
+        Provenance {
+            broker_digest: None,
+            ..ok.provenance.clone()
+        },
+    ] {
+        code(
+            lease.receipt(&ReceiptContext {
+                provenance: bad,
+                ..ok.clone()
+            }),
+            "invalid_receipt_context",
+        );
+    }
+    assert!(lease.receipt(&ok).is_ok());
+}
+
+#[test]
+fn sixty_four_threads_adopt_one_cold_directory_without_an_error() {
+    const THREADS: usize = 64;
+    const ROUNDS: usize = 32;
+    let base = tempfile::tempdir().unwrap();
+    let path = base.path().join("cold").join("leases");
+    let start = Arc::new(Barrier::new(THREADS));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let start = Arc::clone(&start);
+            let path = path.clone();
+            thread::spawn(move || {
+                start.wait();
+                let mut errors = 0;
+                for _ in 0..ROUNDS {
+                    if LeaseRegistry::open(&path).is_err() {
+                        errors += 1;
+                    }
+                }
+                errors
+            })
+        })
+        .collect();
+    let errors: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    assert_eq!(errors, 0);
+}
+
+/// The fingerprint `acquire` binds to a grant key, recomputed from a record.
+fn grant_fingerprint(lease: &Value) -> String {
+    let body = json!([
+        lease["scope"]["holder"],
+        lease["scope"]["resource_type"],
+        lease["scope"]["resource_id"],
+        lease["ttl_seconds"],
+        lease["decision_receipt_id"],
+        lease["reason"],
+    ]);
+    format!("{:x}", Sha256::digest(serde_json::to_vec(&body).unwrap()))
+}
+#[test]
+fn short_identifiers_at_the_size_ceiling_still_end_their_leases() {
+    const MAX: usize = 8 << 20;
+    // The most the registry itself writes: one lifecycle transition below the
+    // ceiling it reserves for the stamps that follow.
+    const FULL: usize = MAX - 512;
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let first = r
+        .acquire(&LeaseRequest {
+            resource_id: "aa",
+            ..request("holder-a", "idem-full-0001", 3600)
+        })
+        .unwrap();
+    let second = r
+        .acquire(&LeaseRequest {
+            resource_id: "bb",
+            ..request("holder-b", "idem-full-0002", 3600)
+        })
+        .unwrap();
+    let mut v = snapshot(&dir);
+    let template = v["leases"][first.lease_id.as_str()].clone();
+    // Terminal history with the shortest identifiers the contract allows.
+    let pad = |v: &mut Value, n: usize| {
+        // Fixed width, so every entry costs exactly the same and the fill
+        // below can size its batches from one measurement.
+        let lease_id = format!("z{n:07}");
+        let key = format!("k{n:07}");
+        let mut l = template.clone();
+        l["lease_id"] = json!(lease_id);
+        l["idempotency_key"] = json!(key);
+        l["keys"] = json!([key]);
+        l["state"] = json!("released");
+        l["released_at"] = json!(l["acquired_at"]);
+        l["prior_token"] = json!(l["fencing_token"]);
+        l["scope"]["resource_id"] = json!("aa");
+        let fingerprint = grant_fingerprint(&l);
+        v["idempotency"][key] = json!({
+            "fingerprint": fingerprint,
+            "lease_id": lease_id,
+            "generation": l["generation"],
+            "ttl_seconds": l["ttl_seconds"],
+            "grant": true,
+        });
+        v["leases"][lease_id] = l;
+    };
+    let mut n = 0usize;
+    let mut size = serde_json::to_vec(&v).unwrap().len();
+    pad(&mut v, n);
+    n += 1;
+    let per = serde_json::to_vec(&v).unwrap().len() - size;
+    size += per;
+    while size + per + 400 <= FULL {
+        let batch = ((FULL - 400 - size) / per).clamp(1, 4096);
+        for _ in 0..batch {
+            pad(&mut v, n);
+            n += 1;
+        }
+        size = serde_json::to_vec(&v).unwrap().len();
+    }
+    // Pad `reason` until the snapshot sits exactly on the registry's own
+    // limit; the binding fingerprint of the padded lease follows its reason.
+    let pads: Vec<String> = v["leases"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with('z'))
+        .cloned()
+        .collect();
+    let mut it = pads.into_iter();
+    while size < FULL {
+        let id = it.next().expect("room to pad");
+        let chars = (FULL - size + 2).clamp(1, 200);
+        v["leases"][&id]["reason"] = json!("p".repeat(chars));
+        let fingerprint = grant_fingerprint(&v["leases"][&id]);
+        let key = v["leases"][&id]["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        v["idempotency"][key]["fingerprint"] = json!(fingerprint);
+        let next = serde_json::to_vec(&v).unwrap().len();
+        assert!(next <= FULL, "{next} > {FULL}");
+        size = next;
+    }
+    assert_eq!(size, FULL);
+    restore(&dir, &v);
+    assert_eq!(
+        fs::metadata(dir.join("leases.json")).unwrap().len() as usize,
+        size
+    );
+    assert_eq!(
+        r.verify(&first.lease_id, first.fencing_token).unwrap(),
+        first
+    );
+    // A growing operation is refused at the limit, and neither lifecycle
+    // transition is: `release` and `revoke` still fit under the ceiling.
+    code(
+        r.acquire(&LeaseRequest {
+            resource_id: "cc",
+            ..request("holder-c", "idem-full-0003", 3600)
+        }),
+        "lease_state_too_large",
+    );
+    code(
+        r.renew(&first.lease_id, first.fencing_token, 7200, "idem-full-0004"),
+        "lease_state_too_large",
+    );
+    let released = r.release(&first.lease_id, first.fencing_token).unwrap();
+    assert_eq!(released.state, LeaseState::Released);
+    assert!(fs::metadata(dir.join("leases.json")).unwrap().len() as usize <= MAX);
+    assert_eq!(
+        r.release(&first.lease_id, first.fencing_token).unwrap(),
+        released
+    );
+    let revoked = r.revoke(&second.lease_id).unwrap();
+    assert_eq!(revoked.state, LeaseState::Revoked);
+    assert!(fs::metadata(dir.join("leases.json")).unwrap().len() as usize <= MAX);
+    // A snapshot over the limit is refused without being read into state.
+    let mut v = snapshot(&dir);
+    let mut extra = v["leases"]["z0000000"].clone();
+    extra["lease_id"] = json!("z999999");
+    extra["idempotency_key"] = json!("k9999999");
+    extra["keys"] = json!(["k9999999"]);
+    extra["reason"] = json!("p".repeat(200));
+    let fingerprint = grant_fingerprint(&extra);
+    v["idempotency"]["k9999999"] = json!({
+        "fingerprint": fingerprint,
+        "lease_id": "z999999",
+        "generation": extra["generation"],
+        "ttl_seconds": extra["ttl_seconds"],
+        "grant": true,
+    });
+    v["leases"]["z999999"] = extra;
+    assert!(serde_json::to_vec(&v).unwrap().len() > MAX);
+    restore(&dir, &v);
+    code(r.lease(&first.lease_id), "lease_state_too_large");
 }
