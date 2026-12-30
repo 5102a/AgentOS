@@ -18,7 +18,7 @@ CACHE = "vela-previews.json"
 
 
 def models(slot):
-    return MODELS if slot == "omp" else MODELS[:3] if slot in fleet.GO else ()
+    return fleet.catalog(slot)
 
 
 def targets(root, candidates):
@@ -29,7 +29,7 @@ def targets(root, candidates):
         return {}
     result = {}
     for slot, meta in candidates.items():
-        if slot not in fleet.SLOTS or meta.get("problem"):
+        if slot not in fleet.SLOTS or meta.get("problem") or meta.get("operator") or meta.get("gateway") != slot:
             continue
         wd = root if slot == "omp" else root / slot
         workspace = fleet.metadata(wd / "target.json").get("workspace")

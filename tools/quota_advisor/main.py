@@ -21,6 +21,7 @@ import jury
 import outcomes
 import planning
 import policy
+import precheck
 import project_route
 import receipts
 import route_log
@@ -112,7 +113,10 @@ def inventory(config, root, *, source=None):
                 if name == "omp" and "channel" in binding
                 else {}
             ),
-            "matches": bool(model and model == config["models"].get(name)),
+            "matches": bool(model and (
+                receipts.same_binding(model, config["models"].get(name))
+                if name == "omp" else model == config["models"].get(name)
+            )),
         }
     try:
         roles = load(Path(config["roles"]))["spaces"]
@@ -174,6 +178,7 @@ def collect(old, sources, force=False, *, early=0, boundary=()):
 def parser():
     p = argparse.ArgumentParser(prog="agentos")
     sub = p.add_subparsers(dest="cmd", required=True)
+    precheck.arguments(sub)
     outcomes.arguments(
         sub,
         identifier,
@@ -1018,6 +1023,8 @@ def calculate(args, root, conf, *, source=None):
 
 
 def run(args, root, *, source=None):
+    if args.cmd == "precheck":
+        return precheck.run(args)
     st = root.stat()
     if root.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise PermissionError()
@@ -1103,7 +1110,13 @@ def run(args, root, *, source=None):
 def main():
     os.umask(0o077)
     p = parser()
-    args = p.parse_args()
+    argv = sys.argv[1:]
+    if argv[:1] == ["--precheck"]:
+        argv[0] = "precheck"
+    args = p.parse_args(argv)
+    if args.cmd == "precheck":
+        print(json.dumps(precheck.run(args), ensure_ascii=False, allow_nan=False))
+        return
     if args.cmd == "route":
         try:
             project_route.prepare(args, sys.stdin)

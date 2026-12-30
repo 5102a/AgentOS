@@ -16,11 +16,19 @@ GO = ("go02", "go03", "go04", "go05")
 SLOTS = (*GO, "omp")
 LABEL = {**{s: "Go " + s[-2:] for s in GO}, "omp": "Ultra"}
 MODEL = "deepseek-v4.1-flash"
-VARIANT = MODEL + "-1214"
+VARIANT = "deepseek-v4.1-flash-1214"
 
 
 def scoped_model(key):
-    return VARIANT if key in ("go03", "omp") else MODEL
+    return VARIANT if key in SLOTS else None
+
+
+def catalog(slot):
+    if slot == "omp":
+        return UNLIMITED
+    if slot == "go03":
+        return (VARIANT,)
+    return (VARIANT, "minimax-m4") if slot in GO else ()
 
 
 def identity(workspace):
@@ -70,12 +78,13 @@ def reviewed_gateway(manifest, workspace):
     return None
 
 
-def read_go(root, slot, expected, *, directory=None, gateway=None):
+def read_go(root, slot, expected, *, directory=None, gateway=None, model=None):
     row = vela(directory or root / slot, binary=root / "vela")["omp"]
     if (
         row.get("tier") != "go"
         or row.get("workspace_tag") != expected
-        or row.get("model") != scoped_model(gateway or slot)
+        or row.get("model") != (model or scoped_model(slot))
+        or row.get("model") not in catalog(slot)
         or "short" not in row
         or "week" not in row
     ):
@@ -123,7 +132,9 @@ def register(root, old, auto):
                 gateway = slot
         elif slot == "omp" and w and manifest.get("ultra_match") == identity(w):
             gateway = "omp"
-        model = scoped_model(gateway or slot)
+        model = scoped_model(slot)
+        if slot in GO and target.get("model") in catalog(slot):
+            model = target["model"]
         if slot == "omp" and target.get("model") in (*UNLIMITED, MODEL):
             # Legacy target locates the profile only, never authorizes a model.
             model = target["model"]
@@ -162,18 +173,18 @@ def register(root, old, auto):
         if (
             prior
             and not prior.get("manual")
-            and (prior.get("workspace_tag") != tag or prior.get("model") != model)
+            and (prior.get("workspace_tag") != tag or prior.get("model") != model or (gateway and gateway != slot))
         ):
             old.pop(slot, None)
         if slot in GO and auto is not None:
-            auto[(slot,)] = partial(read_go, root, slot, tag, gateway=gateway)
+            auto[(slot,)] = partial(read_go, root, slot, tag, gateway=gateway, model=model)
         candidates[slot] = {
-            "matched": gateway is not None and not operator,
+            "matched": gateway == slot and not operator,
             "operator": operator,
             "gateway": gateway,
             "model": model,
             "workspace_tag": tag,
-            "models": UNLIMITED if slot == "omp" else (model,),
+            "models": catalog(slot),
         }
     return candidates
 
@@ -210,8 +221,10 @@ def overview(q, inv, candidates, now):
             or x.get("workspace_tag") != info.get("workspace_tag")
         ):
             reason = "无限池空间或槽位未核实"
-        elif slot in GO and gateway and gateway != slot and proof:
+        elif gateway and gateway != slot:
             reason = "网关槽位错绑"
+        elif model not in catalog(slot):
+            reason = "非当前精确模型"
         elif state != "有效":
             reason = state
         elif info.get("operator"):
@@ -235,7 +248,7 @@ def overview(q, inv, candidates, now):
         binding = "前缀匹配" if info.get("matched") else "待核对"
         if info.get("operator"):
             binding = "用户确认"
-        route = "1214" if gateway in ("omp", "go03") else "默认 / 1214"
+        route = model if model in catalog(slot) else "未绑定"
         rows.append(
             {
                 "slot": slot,
@@ -279,7 +292,7 @@ def select(q, inv, now, cost, priority):
             or not client.get("matches")
         ):
             continue
-        if key not in SLOTS or decision(item, client.get("model"), now, proof):
+        if item.get("model") not in catalog(key) or decision(item, client.get("model"), now, proof):
             continue
         if item["funding"] == "coding_plan":
             if window_check(item, cost) or item.get("week", 0) < cost + 8:

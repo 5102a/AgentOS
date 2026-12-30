@@ -239,22 +239,24 @@ class DevGate(unittest.TestCase):
         self.assertEqual(chosen["status"], "wait")
         self.assertFalse(chosen["selected"])
         self.assertEqual(chosen["shortfall"], 1)
-        self.assertIn("准入未通过", chosen["reason"])
-        self.assertIn("白名单", chosen["reason"])
-        denied = chosen["admission"]["denied"]
-        self.assertEqual([r["model"] for r in denied], ["kimi-k3.2-flash"])
+        # The per-slot catalog now rejects the offer before seat admission.
+        self.assertIn("kimi-k3.2-flash", chosen["blocked"])
+        self.assertFalse(chosen["admission"]["seats"])
         self.assertFalse(advice["ranked"])
         self.assertFalse(advice["alternatives"])
         self.assertEqual(advice["shortfall"], 1)
         self.assertEqual(advice["stage"], "recommended")
         self.assertFalse(advice["execution_allowed"])
-        self.assertIn("不换模、不补位、不付费回退", "".join(advice["conditions"]))
+        self.assertFalse(advice["automatic_substitution"])
 
-    def test_other_projects_are_untouched(self):
-        chosen, advice = self.plan(project=OTHER, model="kimi-k3.2-flash")
+    def test_other_projects_still_require_a_catalog_binding(self):
+        rejected, _ = self.plan(project=OTHER, model="kimi-k3.2-flash")
+        self.assertEqual(rejected["status"], "wait")
+        self.assertFalse(rejected["selected"])
+        chosen, advice = self.plan(project=OTHER, model="minimax-m4")
         self.assertNotIn("admission", chosen)
         self.assertEqual(
-            [p["parts"][0]["model"] for p in chosen["selected"]], ["kimi-k3.2-flash"]
+            [p["parts"][0]["model"] for p in chosen["selected"]], ["minimax-m4"]
         )
         self.assertNotIn("admission", advice)
         self.assertNotIn("stage", advice)

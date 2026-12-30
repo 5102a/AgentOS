@@ -208,7 +208,7 @@ def agy(raw):
                 b = buckets[prefix + "-" + kind]
                 if b["window"] != kind:
                     raise ValueError()
-                data[k] = round(100 * number(b["remaining_fraction"], 1), 4)
+                data[k] = 100 * number(b["remaining_fraction"], 1)
                 data[r] = stamp(b["reset_time"]) if b.get("reset_time") else None
             out[key] = data
         except (ValueError, KeyError, TypeError):

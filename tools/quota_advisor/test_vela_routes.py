@@ -109,7 +109,8 @@ class Vela(unittest.TestCase):
 
     def test_full_list_and_team(self):
         d = self.choose("--select", "top", "-n", "7")
-        self.assertEqual(len(d["selected"]), 7)
+        self.assertEqual(len(d["selected"]), 6)
+        self.assertEqual(d["shortfall"], 1)
         self.assertIn(d["selected"][0]["parts"][0]["pool"], hybrid.PRIMARY_POOLS)
         picks = self.choose(
             "--require",
@@ -117,16 +118,17 @@ class Vela(unittest.TestCase):
             "--select",
             "team",
             "-n",
-            "4",
+            "3",
             "--strategy",
             "independent",
         )["selected"][0]["parts"]
-        self.assertEqual(len({r["pool"] for r in picks}), 4)
+        self.assertEqual(len({r["pool"] for r in picks}), 3)
+        self.assertEqual(self.choose("--require", "vela", "--select", "team", "-n", "4", "--strategy", "independent")["status"], "wait")
         self.assertTrue(all(r["client"] == "vela" for r in picks))
         self.assertEqual(
             self.choose("--od-slot", "ultra", "--select", "team")["status"], "wait"
         )
-        self.assertEqual(self.choose("--select", "team", "-n", "7")["status"], "ok")
+        self.assertEqual(self.choose("--select", "team", "-n", "7")["status"], "wait")
 
     def test_reserve(self):
         self.q["codex"]["week"] = 10
@@ -217,9 +219,9 @@ class Vela(unittest.TestCase):
                 "workspace_tag": tag,
             }
             first = vr.refresh(self.root, {}, self.q, main.write)
-            self.assertEqual(len(first["go02"]), 3)
+            self.assertEqual(len(first["go02"]), 2)
             self.assertEqual(first, vr.refresh(self.root, {}, self.q))
-            self.assertEqual(preview.call_count, 3)
+            self.assertEqual(preview.call_count, 2)
             self.q["go02"]["workspace_tag"] = "other"
             self.assertFalse(vr.refresh(self.root, {}, self.q)["go02"])
 

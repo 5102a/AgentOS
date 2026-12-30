@@ -2,6 +2,14 @@
 
 Optional Python 3.11+ operator tool for an existing local Python workbench. It runs outside the Rust execution boundary. It cannot dispatch, enroll clients, change model bindings, or grant access. Its output never constitutes an execution receipt. No changes to the SDK, MCP surface or native command arguments are required.
 
+## Offline v3 continuation
+
+See [the simulated supervisor contract](../failover_supervisor/README.md) and
+[the v3 JSON Schema](contracts.schema.json). Run `python3 -IB tools/quota_advisor/main.py precheck --role worker --level L3 --priority P1 --initiator-pool agy --json`
+for the local read-only interface. Missing state produces a closed result.
+The rest of this guide describes the legacy observation interfaces. Their
+recommendations and historical receipts cannot enter the v3 consumption guard.
+
 ## Wiring
 
 The trusted operator installs main.py, project_route.py, policy.py, sources.py, opendesign_billing.py, panel.py, selection.py, proposals.py and display.py in a private quota-advisor directory adjacent to the local workbench script. Keep home.js alongside bridge.py when building the adapter. The bridge.patch function returns a modified copy of a supported workbench source and rejects incompatible templates. Keep a backup, review the diff and replace the script atomically. To disconnect, restore the backup after checking for intervening edits and regenerate the local dashboard. The runtime and its policy files do not need restoration.

@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentOS simulated quota and continuation v3",
+  "oneOf": [
+    {"$ref":"#/$defs/snapshot"},
+    {"$ref":"#/$defs/precheck"},
+    {"$ref":"#/$defs/receipt"},
+    {"$ref":"#/$defs/step"},
+    {"$ref":"#/$defs/wake"},
+    {"$ref":"#/$defs/ledger"}
+  ],
+  "$defs": {
+    "sampleWindow": {
+      "type": "object",
+      "properties": {
+        "left": {"oneOf":[{"type":"integer","minimum":0},{"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}]},
+        "reset": {"type":"integer","minimum":0},
+        "seq": {"type":"integer","minimum":0}
+      },
+      "required": ["left","reset","seq"],
+      "additionalProperties": false
+    },
+    "sample": {
+      "type": "object",
+      "properties": {
+        "pool": {"type":"string"},
+        "epoch": {"type":"integer","minimum":0},
+        "at": {"type":"integer","minimum":0},
+        "source": {"const":"subscription"},
+        "blocked": {"type":"boolean"},
+        "applicable": {
+          "type": "object",
+          "properties": {"week":{"const":"metered"},"short":{"enum":["metered","not_applicable"]}},
+          "required": ["week","short"],
+          "additionalProperties": false
+        },
+        "windows": {
+          "type": "object",
+          "properties": {"week":{"$ref":"#/$defs/sampleWindow"},"short":{"$ref":"#/$defs/sampleWindow"}},
+          "required": ["week"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["pool","epoch","at","source","blocked","applicable","windows"],
+      "additionalProperties": false
+    },
+    "snapshot": {
+      "type": "object",
+      "properties": {
+        "schema": {"const":"agentos.windows/v3"},
+        "simulated": {"const":true},
+        "pools": {"type":"object","additionalProperties":{"$ref":"#/$defs/sample"}},
+        "wallet_previews": {"type":"object","additionalProperties":{"type":"object","additionalProperties":{"type":"boolean"}}}
+      },
+      "required": ["schema","simulated","pools"],
+      "additionalProperties": false
+    },
+    "net": {
+      "type": "object",
+      "properties": {
+        "reported": {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"},
+        "reserved": {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"},
+        "net": {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"},
+        "reset": {"type":"integer","minimum":0},
+        "seq": {"type":"integer","minimum":0}
+      },
+      "required": ["reported","reserved","net","reset","seq"],
+      "additionalProperties": false
+    },
+    "pool": {
+      "type": "object",
+      "properties": {
+        "valid": {"type":"boolean"},
+        "windows": {"type":"object","additionalProperties":{"$ref":"#/$defs/net"}},
+        "minimum": {"oneOf":[{"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"},{"type":"null"}]},
+        "worker": {"type":"boolean"},
+        "bot": {"type":"boolean"},
+        "bot_only": {"type":"boolean"},
+        "band": {"enum":["normal","value","critical","bot_only","empty","unknown"]},
+        "epoch": {"type":"integer","minimum":0},
+        "reason": {"type":"string"}
+      },
+      "required": ["valid","windows","minimum","worker","bot","bot_only","band"],
+      "additionalProperties": false
+    },
+    "cell": {
+      "type": "object",
+      "properties": {
+        "slot": {"enum":["omp","go02","go03","go04","go05"]},
+        "model": {"enum":["deepseek-v4.1-flash-1214","glm-5.4","minimax-m4"]},
+        "kind": {"enum":["ultra_unlimited","go_standard"]},
+        "protected": {"type":"boolean"},
+        "risk_warning": {"enum":["","wallet_unknown","wallet_enabled","wallet_unverified"]},
+        "reason": {"type":"string"},
+        "deadline": {"type":"integer","minimum":0},
+        "outbound": {"type":"integer","minimum":0}
+      },
+      "required": ["slot","model","kind","protected","risk_warning","reason","deadline","outbound"],
+      "additionalProperties": false
+    },
+    "precheck": {
+      "type": "object",
+      "properties": {
+        "schema": {"const":"agentos.precheck/v3"},
+        "simulated": {"const":true},
+        "execution_mode": {"const":"simulated"},
+        "execution_allowed": {"const":false},
+        "at": {"type":"integer","minimum":0},
+        "role": {"enum":["bot","worker"]},
+        "level": {"enum":["L0","L1","L2","L3","L4","L5"]},
+        "priority": {"enum":["P0","P1","P2","P3","P4","P5"]},
+        "initiator_pool": {"type":"string"},
+        "initiator_pool_exhausted_but_detectable": {"type":"boolean"},
+        "action": {"enum":["refresh_evidence","checkpoint_and_reselect","revalidate_before_dispatch"]},
+        "ledger_available": {"type":"boolean"},
+        "risk_warning": {"type":"array","items":{"enum":["","wallet_unknown","wallet_enabled","wallet_unverified"]}},
+        "pools": {"type":"object","additionalProperties":{"$ref":"#/$defs/pool"}},
+        "dashboard": {
+          "type": "object",
+          "properties": {
+            "fleet": {"type":"array","items":{"$ref":"#/$defs/cell"},"minItems":15,"maxItems":15},
+            "distribution": {"type":"object","additionalProperties":{"type":"integer","minimum":0}},
+            "faults": {"type":"object","additionalProperties":{"type":"integer","minimum":0}},
+            "degraded": {"type":"integer","minimum":0},
+            "switches": {"type":"integer","minimum":0},
+            "wallet_blocks": {"type":"integer","minimum":0},
+            "backlog": {"type":"integer","minimum":0},
+            "unknown_egress": {"type":"integer","minimum":0},
+            "acceptance": {"type":"object","additionalProperties":{"type":"integer","minimum":0}}
+          },
+          "required": [
+            "fleet",
+            "distribution",
+            "faults",
+            "degraded",
+            "switches",
+            "wallet_blocks",
+            "backlog",
+            "unknown_egress",
+            "acceptance"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "schema",
+        "simulated",
+        "execution_mode",
+        "execution_allowed",
+        "at",
+        "role",
+        "level",
+        "priority",
+        "initiator_pool",
+        "initiator_pool_exhausted_but_detectable",
+        "action",
+        "ledger_available",
+        "risk_warning",
+        "pools",
+        "dashboard"
+      ],
+      "additionalProperties": false
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "model": {"type":"string"},
+        "client": {"type":"string"},
+        "pool": {"type":"string"},
+        "vendor": {"type":"string"},
+        "effort": {"type":"string"},
+        "frozen_sha": {"type":"string","pattern":"^[a-f0-9]{40}$"},
+        "consumer_role": {"enum":["bot","worker"]}
+      },
+      "required": ["model","client","pool","vendor","effort","frozen_sha","consumer_role"],
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "properties": {
+        "original_channel": {"type":"string"},
+        "reason": {"type":"string"},
+        "new_channel": {"type":"string"},
+        "execution_mode": {"const":"simulated"},
+        "continuation_receipt": {
+          "type": "object",
+          "properties": {
+            "result": {"type":"string"},
+            "generation": {"type":"integer","minimum":0},
+            "checkpoint_ref": {"type":"string"},
+            "target": {"$ref":"#/$defs/target"},
+            "accepted": {"const":true}
+          },
+          "required": ["result","generation","checkpoint_ref","target","accepted"],
+          "additionalProperties": false
+        },
+        "no_duplicate_outbound_proof": {
+          "type": "object",
+          "properties": {"independent_count":{"const":1},"dedup_key":{"type":"string"}},
+          "required": ["independent_count","dedup_key"],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "original_channel",
+        "reason",
+        "new_channel",
+        "execution_mode",
+        "continuation_receipt",
+        "no_duplicate_outbound_proof"
+      ],
+      "additionalProperties": false
+    },
+    "step": {
+      "type": "object",
+      "properties": {
+        "dedup_key": {"type":"string"},
+        "checkpoint_ref": {"type":"string"},
+        "frozen_sha": {"type":"string","pattern":"^[a-f0-9]{40}$"},
+        "scope": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+        "role": {"enum":["bot","worker"]},
+        "priority": {"enum":["P0","P1","P2","P3","P4","P5"]},
+        "session": {"type":"string"},
+        "created_at": {"type":"integer","minimum":0},
+        "state": {"enum":["WAIT","CLAIMED","RECONCILE","CANCELLED","DONE","HALTED"]},
+        "generation": {"type":"integer","minimum":0},
+        "reason": {"type":"string"},
+        "trigger": {"type":"string"},
+        "original_channel": {"type":"string"},
+        "heals": {"type":"integer","minimum":0,"maximum":2},
+        "max_self_heal": {"const":2},
+        "no_blind_replay": {"const":true},
+        "new_session": {"type":"boolean"},
+        "execution_mode": {"const":"simulated"},
+        "earliest_recovery": {"type":["integer","null"]},
+        "deadline": {"type":"integer","minimum":0},
+        "cancellation_requested": {"type":"boolean"},
+        "permit": {"type":"string"},
+        "lease_until": {"type":"integer","minimum":0},
+        "ack": {"type":"boolean"},
+        "target": {"$ref":"#/$defs/target"},
+        "slot": {"type":"string"},
+        "stamp": {"type":"string"},
+        "tier": {"enum":[1,2,3]},
+        "risk_warning": {"enum":["","wallet_unknown","wallet_enabled","wallet_unverified"]},
+        "egress_intent": {"type":"boolean"},
+        "confirmed_egress": {"type":"boolean"},
+        "switches": {"type":"integer","minimum":0},
+        "receipt": {"$ref":"#/$defs/receipt"}
+      },
+      "required": [
+        "dedup_key",
+        "checkpoint_ref",
+        "frozen_sha",
+        "scope",
+        "role",
+        "priority",
+        "session",
+        "created_at",
+        "state",
+        "generation",
+        "reason",
+        "trigger",
+        "original_channel",
+        "heals",
+        "max_self_heal",
+        "no_blind_replay",
+        "new_session",
+        "execution_mode",
+        "earliest_recovery"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {"if":{"properties":{"state":{"const":"DONE"}}},"then":{"required":["receipt","confirmed_egress"]}},
+        {
+          "if": {"properties":{"state":{"enum":["CLAIMED","RECONCILE"]}}},
+          "then": {"required":["target","lease_until","permit","ack"]}
+        }
+      ]
+    },
+    "wake": {
+      "type": "object",
+      "properties": {
+        "sha": {"type":"string","pattern":"^[a-f0-9]{40}$"},
+        "subitem": {"type":"string"},
+        "vendor": {"type":"string"},
+        "window": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "prefixItems": [{"type":"string"},{"enum":["week","short"]},{"type":"integer","minimum":0},{"type":"integer","minimum":0}]
+        },
+        "action": {"const":"reroute_only"},
+        "state": {"const":"pending"},
+        "execution_mode": {"const":"simulated"}
+      },
+      "required": ["sha","subitem","vendor","window","action","state","execution_mode"],
+      "additionalProperties": false
+    },
+    "ledger": {
+      "type": "object",
+      "properties": {
+        "version": {"const":3},
+        "simulated": {"const":true},
+        "steps": {"type":"object","additionalProperties":{"$ref":"#/$defs/step"}},
+        "wakes": {"type":"object","additionalProperties":{"$ref":"#/$defs/wake"}},
+        "reservations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "status": {"enum":["held","sent","unknown","settled","cancelled"]},
+              "role": {"enum":["bot","worker"]},
+              "costs": {"type":"object","additionalProperties":{"type":"object","additionalProperties":{"type":"object"}}},
+              "held_at": {"type":"integer","minimum":0}
+            },
+            "required": ["status","role","costs","held_at"],
+            "additionalProperties": true
+          }
+        },
+        "observed": {"type":"object","additionalProperties":{"$ref":"#/$defs/sample"}},
+        "unavailable": {"type":"array","items":{"type":"string"}},
+        "proofs": {"type":"array","items":{"type":"object"}},
+        "traffic": {"type":"array","items":{"type":"object"}},
+        "waiting": {"type":"object","additionalProperties":{"type":"object"}},
+        "credits": {"type":"object","additionalProperties":{"type":"object"}},
+        "counters": {"type":"object","additionalProperties":{"type":"integer","minimum":0}},
+        "faults": {"type":"object","additionalProperties":{"type":"object"}}
+      },
+      "required": [
+        "version",
+        "simulated",
+        "steps",
+        "wakes",
+        "reservations",
+        "observed",
+        "unavailable",
+        "proofs",
+        "traffic",
+        "waiting",
+        "credits",
+        "counters",
+        "faults"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

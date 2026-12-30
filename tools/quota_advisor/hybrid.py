@@ -12,7 +12,7 @@ import time
 import decision
 import outcomes
 import policy
-from receipts import allowed_efforts, bound_model
+from receipts import allowed_efforts, bound_model, same_binding
 from plan_only import UnlimitedProtection, POOL
 import ultra_gift
 import vela_routes
@@ -212,7 +212,7 @@ def pool_info(slot, x, now):
             return {"state": "窗口不全"}
         seconds = number(x[reset]) - now
         windows[field] = {
-            "left": round(number(x[field], 100), 4),
+            "left": number(x[field], 100),
             "minutes": round(seconds / 60, 1),
             "pace_target": round(min(100, seconds * 100 / span), 2),
         }
@@ -713,9 +713,11 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
             blocked[m] = rule.get("reason", "未授权")
             continue
         binding = inv["clients"][client]["model"]
-        if (
-            client == "omp" and not isinstance(model.get("bindings"), (list, tuple))
-        ) or binding not in model["bindings"]:
+        bindings = model.get("bindings")
+        if not isinstance(bindings, (list, tuple)) or not (
+            any(same_binding(binding, item) for item in bindings)
+            if client == "omp" else binding in bindings
+        ):
             blocked[m] = "客户端绑定未核实"
             continue
         if client == "omp":

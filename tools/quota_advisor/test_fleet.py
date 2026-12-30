@@ -27,15 +27,14 @@ class Fleet(unittest.TestCase):
         self.q = {}
         self.inv = {
             "clients": {
-                "omp": {"matches": True, "model": "astergate-local/" + fleet.MODEL}
+                "omp": {"matches": True, "model": "astergate-local/" + fleet.VARIANT}
             }
         }
         self.proofs = {}
         for i, s in enumerate(fleet.SLOTS):
             d = self.root if s == "omp" else self.root / s
             (d / "profile").mkdir(parents=True)
-            # Legacy monitor fixtures keep the shared default binding.
-            model = fleet.MODEL if s == "omp" else fleet.scoped_model(s)
+            model = fleet.scoped_model(s)
             main.write(
                 d / "target.json",
                 {"workspace": s, "model": model, "matched": True},
@@ -85,7 +84,7 @@ class Fleet(unittest.TestCase):
             self.root / "go02/target.json",
             {
                 "workspace": "go02",
-                "model": fleet.MODEL,
+                "model": fleet.VARIANT,
                 "enrollment": "device",
             },
         )
@@ -143,9 +142,9 @@ class Fleet(unittest.TestCase):
         self.assertEqual(
             [r["gateway"] for r in rows], ["—", "Go 02", "Go 03", "—", "多用途"]
         )
-        self.assertEqual(rows[2]["route"], "1214")
-        self.assertEqual(rows[2]["reason"], "非当前模型")
-        self.assertEqual(rows[1]["route"], "默认 / 1214")
+        self.assertEqual(rows[2]["route"], fleet.VARIANT)
+        self.assertEqual(rows[2]["reason"], "网关槽位错绑")
+        self.assertEqual(rows[1]["route"], fleet.VARIANT)
         self.assertNotIn(labels["go03"], fleet.table({"opendesign_accounts": rows}))
 
     def test_crossed_gateway_not_usable(self):
@@ -198,7 +197,7 @@ class Fleet(unittest.TestCase):
         self.assertEqual(routes, {})
         self.inv["od_protections"] = self.proofs
         self.inv["od_routes"] = self.views()[1]
-        self.assertNotIn("go03", self.inv["od_routes"])
+        self.assertIn("go03", self.inv["od_routes"])
 
         def pick():
             return policy.suggest("batch", self.inv, self.q, self.now, pin="omp").get(
@@ -207,6 +206,8 @@ class Fleet(unittest.TestCase):
 
         self.assertEqual(pick(), "go02")
         self.q["go02"]["short"] = 1
+        self.assertEqual(pick(), "go03")
+        self.q["go03"]["short"] = 1
         self.assertEqual(pick(), "go04")
         self.q["go04"]["wallet_enabled"] = True
         self.assertEqual(pick(), "go05")

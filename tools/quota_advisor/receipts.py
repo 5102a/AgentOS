@@ -50,6 +50,12 @@ def bound_model(value):
     return model
 
 
+def same_binding(actual, expected):
+    """Catalog comparison only. A gateway proof still pins the literal path."""
+    model = bound_model(actual)
+    return model in UNLIMITED and model == bound_model(expected)
+
+
 def allowed_efforts(spec, model):
     """Legal efforts of a bound model. Fail-closed unless the model is one of
     the OpenDesign unlimited three and the profile declares no effort at all."""
