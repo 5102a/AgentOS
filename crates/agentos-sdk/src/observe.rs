@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
 /// Payload keys that try to claim authority, a stronger tier or a final outcome.
-const SPOOF_FIELDS: [&str; 14] = [
+const SPOOF_FIELDS: [&str; 24] = [
     "kind",
     "status",
     "strong_audit",
@@ -17,10 +17,37 @@ const SPOOF_FIELDS: [&str; 14] = [
     "decision",
     "provenance",
     "outcome",
-    "tier",
+    "verdict",
+    "run_id",
     "run",
+    "correlation",
+    "approved",
+    "allow",
+    "bypass",
+    "trusted",
+    "tier",
     "broker_id",
     "broker_digest",
+    "permission",
+    "permission_decision",
+    "audit",
+];
+const SENSITIVE_LABELS: [&str; 6] = ["密钥", "口令", "凭据", "令牌", "私钥", "秘密"];
+const SENSITIVE_PATH_KEYS: [&str; 14] = [
+    "bearer",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "private_key",
+    "auth",
+    "cookie",
+    "session",
 ];
 
 /// Decisions are requests to the client, never proof that a native operation ran.
@@ -87,26 +114,96 @@ pub fn gate(db: &Store, space: &str, agent: &str, blocked: Option<Vec<String>>) 
 }
 
 fn spoof_fields(input: &Value) -> Vec<String> {
-    let mut found = BTreeSet::new();
-    let mut scan = |obj: Option<&serde_json::Map<String, Value>>| {
-        if let Some(map) = obj {
-            for key in map.keys() {
-                if SPOOF_FIELDS.contains(&key.as_str()) {
-                    found.insert(key.clone());
+    fn walk(value: &Value, depth: usize, found: &mut BTreeSet<String>) {
+        if depth > 8 || found.len() >= 32 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if found.len() >= 32 {
+                        break;
+                    }
+                    let lower = key.to_ascii_lowercase();
+                    if SPOOF_FIELDS.contains(&lower.as_str()) {
+                        found.insert(lower);
+                    }
+                    walk(child, depth + 1, found);
                 }
             }
+            Value::Array(items) => {
+                for child in items {
+                    if found.len() >= 32 {
+                        break;
+                    }
+                    walk(child, depth + 1, found);
+                }
+            }
+            _ => {}
         }
-    };
-    scan(input.as_object());
-    if let Some(call) = input["toolCall"].as_object() {
-        let meta = call
-            .iter()
-            .filter(|(k, _)| k.as_str() != "args")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        scan(Some(&meta));
     }
-    found.into_iter().collect()
+    let mut found = BTreeSet::new();
+    walk(input, 0, &mut found);
+    found.into_iter().take(32).collect()
+}
+
+fn non_empty(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn call_id(input: &Value) -> std::result::Result<Option<&str>, &'static str> {
+    let top = non_empty(input.get("tool_use_id"));
+    let nested = non_empty(input["toolCall"].get("id"));
+    match (top, nested) {
+        (Some(a), Some(b)) if a != b => Err("conflicting_call_id"),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn phase_of(input: &Value) -> std::result::Result<Option<&str>, &'static str> {
+    let a = non_empty(input.get("hook_event_name"));
+    let b = non_empty(input.get("hookEventName"));
+    match (a, b) {
+        (Some(a), Some(b)) if a != b => Err("conflicting_event_name"),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn tool_of(input: &Value) -> std::result::Result<&str, &'static str> {
+    let a = non_empty(input.get("tool_name"));
+    let b = non_empty(input.get("toolName"));
+    let c = non_empty(input["toolCall"].get("name"));
+    let mut chosen: Option<&str> = None;
+    for item in [a, b, c].into_iter().flatten() {
+        match chosen {
+            Some(prev) if prev != item => return Err("conflicting_tool_name"),
+            _ => chosen = Some(item),
+        }
+    }
+    Ok(chosen.and_then(|s| name(s).ok()).unwrap_or("other"))
+}
+
+fn safe_target(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.starts_with('~')
+        || raw.split(['/', '\\']).any(|seg| seg == "~")
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c == '=' || c.is_control())
+        || SENSITIVE_LABELS.iter().any(|label| raw.contains(label))
+    {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    !SENSITIVE_PATH_KEYS.iter().any(|key| lower.contains(key))
 }
 
 fn deny_requested_seen(db: &Store, run: &str) -> Result<bool> {
@@ -118,23 +215,44 @@ fn deny_requested_seen(db: &Store, run: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
-fn call_id(input: &Value) -> Option<&str> {
-    input["tool_use_id"]
-        .as_str()
-        .or(input["toolCall"]["id"].as_str())
-        .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
-}
-
 fn hook_run(space: &str, agent: &str, call: &str) -> String {
     digest(format!("hook\n{space}\n{agent}\n{call}"))[..32].to_string()
 }
 
-fn open_hook(db: &Store, run: &str) -> Result<()> {
+fn pending_of(db: &Store, run: &str) -> Result<Option<(i64, Option<String>)>> {
+    db.db
+        .query_row(
+            "SELECT a.seq, a.detail FROM open_runs x JOIN journal a ON a.seq=x.seq WHERE x.run=?",
+            params![run],
+            |row| {
+                let seq: i64 = row.get(0)?;
+                let detail: String = row.get(1)?;
+                let tool = serde_json::from_str::<Value>(&detail)
+                    .ok()
+                    .and_then(|v| v["tool"].as_str().map(str::to_string));
+                Ok((seq, tool))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn restore_pending(db: &Store, run: &str, seq: i64) -> Result<()> {
     db.db.execute(
-        "INSERT OR REPLACE INTO open_runs(run,seq) SELECT run,seq FROM journal WHERE run=? ORDER BY seq DESC LIMIT 1",
-        params![run],
+        "INSERT OR REPLACE INTO open_runs(run,seq) VALUES(?,?)",
+        params![run, seq],
     )?;
     Ok(())
+}
+
+fn last_seq(db: &Store) -> Result<i64> {
+    Ok(db
+        .db
+        .query_row("SELECT coalesce(max(seq),0) FROM journal", [], |r| r.get(0))?)
+}
+
+fn open_hook(db: &Store, run: &str) -> Result<()> {
+    restore_pending(db, run, last_seq(db)?)
 }
 
 fn run_seen(db: &Store, run: &str) -> Result<bool> {
@@ -146,15 +264,52 @@ fn run_seen(db: &Store, run: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
+fn emit_ambiguous(
+    db: &Store,
+    scope: &Scope,
+    mut detail: Value,
+    ambiguity: &str,
+) -> Result<HookDecision> {
+    detail["pair"] = json!("ambiguous");
+    detail["closure"] = json!("unknown");
+    detail["ambiguity"] = json!(ambiguity);
+    // No run is supplied: an ambiguous callback can never consume or open
+    // a pending span.
+    db.emit(scope, "observed", "tool", "unknown", detail, None)?;
+    Ok(HookDecision::Observe)
+}
+
 pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
     name(agent)?;
     if !crate::registry::enabled(db, agent)? {
         return Ok(HookDecision::Ignore);
     }
-    let phase = input
-        .get("hook_event_name")
-        .or_else(|| input.get("hookEventName"))
-        .and_then(Value::as_str);
+    let raw_marker = input.get("__agentos_duplicate_keys").is_some();
+    let phase = match phase_of(input) {
+        Ok(p) => p,
+        Err(code) => {
+            let dir = input["cwd"].as_str().and_then(|s| {
+                Path::new(s)
+                    .is_absolute()
+                    .then(|| Path::new(s).canonicalize().ok())
+                    .flatten()
+            });
+            let Some((space, policy)) = dir.and_then(|d| db.containing_space(&d).ok().flatten())
+            else {
+                return Ok(HookDecision::Ignore);
+            };
+            if !policy.agents.iter().any(|a| a == agent) {
+                return Ok(HookDecision::Ignore);
+            }
+            let scope = Scope::new(&space, agent, "client")?;
+            let mut detail = json!({"tool":"other","source":"client_hook","evidence_tier":"observed","strong_audit":false,"enforced":false});
+            let spoof = spoof_fields(input);
+            if !spoof.is_empty() {
+                detail["spoof_fields_ignored"] = json!(spoof);
+            }
+            return emit_ambiguous(db, &scope, detail, code);
+        }
+    };
     let status = match phase {
         Some("PreToolUse") => "requested",
         Some("PostToolUseFailure") => "failed",
@@ -179,16 +334,9 @@ pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
         return Ok(HookDecision::Ignore);
     }
     files::root_of(&policy)?;
-    let tool = input["tool_name"]
-        .as_str()
-        .or(input["toolCall"]["name"].as_str())
-        .and_then(|s| name(s).ok())
-        .unwrap_or("other");
-    let deny = status == "requested" && rules(db, &space, agent)?.iter().any(|s| s == tool);
-    // Every field below is derived server-side from the request and the
-    // operator gate. Client-supplied verdicts are ignored and only named.
+    let scope = Scope::new(&space, agent, "client")?;
     let mut detail = json!({
-        "tool": tool,
+        "tool": "other",
         "source": "client_hook",
         "evidence_tier": "observed",
         "strong_audit": false,
@@ -198,7 +346,18 @@ pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
     if !spoof.is_empty() {
         detail["spoof_fields_ignored"] = json!(spoof);
     }
-    let call = call_id(input);
+    if raw_marker {
+        return emit_ambiguous(db, &scope, detail, "duplicate_json_keys");
+    }
+    let tool = match tool_of(input) {
+        Ok(t) => t,
+        Err(code) => return emit_ambiguous(db, &scope, detail, code),
+    };
+    detail["tool"] = json!(tool);
+    let call = match call_id(input) {
+        Ok(c) => c,
+        Err(code) => return emit_ambiguous(db, &scope, detail, code),
+    };
     if let Some(call) = call {
         detail["correlation"] = json!(&digest(format!("{space}\n{agent}\n{call}"))[..24]);
     }
@@ -206,143 +365,138 @@ pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
         .get("tool_input")
         .unwrap_or(&input["toolCall"]["args"]);
     for key in ["file_path", "path", "TargetFile", "AbsolutePath"] {
-        if let Some(v) = args[key]
-            .as_str()
-            .filter(|s| s.len() <= 1024 && !s.is_empty())
-        {
-            let candidate = dir.join(v);
-            if let Some(path) = candidate
-                .strip_prefix(&policy.root)
-                .ok()
-                .and_then(Path::to_str)
-                && let Ok(target) = files::relpath(path)
-            {
-                detail["target"] = json!(target);
+        if let Some(v) = args[key].as_str() {
+            if safe_target(v) {
+                let candidate = dir.join(v);
+                if let Some(path) = candidate
+                    .strip_prefix(&policy.root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    && let Ok(target) = files::relpath(path)
+                {
+                    detail["target"] = json!(target);
+                }
+            } else {
+                detail["target_redacted"] = json!(true);
             }
             break;
         }
     }
-    let scope = Scope::new(&space, agent, "client")?;
     let run = call.map(|c| hook_run(&space, agent, c));
-    if status == "requested" {
-        if deny {
-            detail["decision"] = json!("deny_requested");
-            detail["pair"] = json!(if run.is_some() {
-                "deny_requested"
+    let deny = status == "requested" && rules(db, &space, agent)?.iter().any(|s| s == tool);
+    // One BEGIN IMMEDIATE transaction serializes pending checks, journal
+    // append and open_runs maintenance across connections and threads.
+    db.transaction(|| {
+        if status == "requested" {
+            if deny {
+                detail["decision"] = json!("deny_requested");
+                detail["pair"] = json!(if run.is_some() {
+                    "deny_requested"
+                } else {
+                    "uncorrelated"
+                });
+                detail["closure"] = json!("deny_requested");
+                let prior = match &run {
+                    Some(r) => pending_of(db, r)?,
+                    None => None,
+                };
+                db.emit(
+                    &scope,
+                    "observed",
+                    "tool",
+                    "deny_requested",
+                    detail,
+                    run.as_deref(),
+                )?;
+                // The terminal append fires close_run. Keep any span that
+                // was already pending before this deny request.
+                if let (Some(r), Some((seq, _))) = (&run, prior) {
+                    restore_pending(db, r, seq)?;
+                }
+                return Ok(HookDecision::Deny);
+            }
+            let opened = match &run {
+                Some(r) => {
+                    if pending_of(db, r)?.is_some() {
+                        detail["pair"] = json!("duplicate");
+                        false
+                    } else if deny_requested_seen(db, r)? {
+                        detail["pair"] = json!("after_deny_requested");
+                        false
+                    } else if run_seen(db, r)? {
+                        detail["pair"] = json!("out_of_order");
+                        false
+                    } else {
+                        detail["pair"] = json!("open");
+                        true
+                    }
+                }
+                None => {
+                    detail["pair"] = json!("uncorrelated");
+                    false
+                }
+            };
+            let prior = match &run {
+                Some(r) => pending_of(db, r)?,
+                None => None,
+            };
+            let status = if opened || run.is_none() {
+                "requested"
             } else {
-                "uncorrelated"
-            });
-            detail["closure"] = json!("deny_requested");
-            // A deny request is a request to the client. It never proves the
-            // server enforced anything and must not read as `denied`.
+                "unknown"
+            };
+            detail["closure"] = json!(if opened { "pending" } else { "unknown" });
+            db.emit(&scope, "observed", "tool", status, detail, run.as_deref())?;
+            if opened && let Some(r) = &run {
+                open_hook(db, r)?;
+            } else if let (Some(r), Some((seq, _))) = (&run, prior) {
+                // A duplicate or late start must not clobber the original span.
+                restore_pending(db, r, seq)?;
+            }
+            return Ok(HookDecision::Observe);
+        }
+        let pair = match &run {
+            Some(r) => match pending_of(db, r)? {
+                Some((_, orig_tool)) if orig_tool.as_deref().is_some_and(|t| t != tool) => {
+                    detail["pair"] = json!("tool_mismatch");
+                    detail["closure"] = json!("tool_mismatch");
+                    detail["ambiguity"] = json!("tool_mismatch");
+                    "tool_mismatch"
+                }
+                Some(_) => "closed",
+                None if deny_requested_seen(db, r)? => "after_deny_requested",
+                None if run_seen(db, r)? => "duplicate",
+                None => "orphan",
+            },
+            None => "uncorrelated",
+        };
+        if pair == "tool_mismatch" {
+            let orig = match &run {
+                Some(r) => pending_of(db, r)?,
+                None => None,
+            };
             db.emit(
                 &scope,
                 "observed",
                 "tool",
-                "deny_requested",
+                "unknown",
                 detail,
                 run.as_deref(),
             )?;
-            return Ok(HookDecision::Deny);
+            if let (Some(r), Some((seq, _))) = (&run, orig) {
+                restore_pending(db, r, seq)?;
+            }
+            return Ok(HookDecision::Observe);
         }
-        let opened = match &run {
-            Some(r) => {
-                let already = db
-                    .db
-                    .query_row(
-                        "SELECT 1 FROM open_runs WHERE run=?",
-                        params![r],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-                if already {
-                    detail["pair"] = json!("duplicate");
-                    false
-                } else if deny_requested_seen(db, r)? {
-                    detail["pair"] = json!("after_deny_requested");
-                    false
-                } else if run_seen(db, r)? {
-                    detail["pair"] = json!("out_of_order");
-                    false
-                } else {
-                    detail["pair"] = json!("open");
-                    true
-                }
-            }
-            None => {
-                detail["pair"] = json!("uncorrelated");
-                false
-            }
-        };
-        // A start that arrives after its completion, or twice, cannot be
-        // trusted as an open span. Record it as unknown, never as pending.
-        let status = if opened || run.is_none() {
-            "requested"
-        } else {
-            "unknown"
-        };
-        detail["closure"] = json!(if opened { "pending" } else { "unknown" });
-        let duplicate = detail["pair"] == "duplicate";
-        let emitted = db.emit(&scope, "observed", "tool", status, detail, run.as_deref())?;
-        if opened {
-            // Keep the start visible through `pending()` until a paired
-            // completion closes this run. No store schema change is needed.
-            open_hook(db, &emitted)?;
-        } else if duplicate && let Some(r) = &run {
-            // The duplicate's non-start status closed the original span via
-            // the store trigger. Re-anchor the pending row to the first start.
-            let first: Option<i64> = db
-                .db
-                .query_row(
-                    "SELECT seq FROM journal WHERE run=? AND status='requested' ORDER BY seq LIMIT 1",
-                    params![r],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(seq) = first {
-                db.db.execute(
-                    "INSERT OR REPLACE INTO open_runs(run,seq) VALUES(?,?)",
-                    params![r, seq],
-                )?;
-            }
-        }
-        return Ok(HookDecision::Observe);
-    }
-    let pair = match &run {
-        Some(r) => {
-            let open = db
-                .db
-                .query_row(
-                    "SELECT 1 FROM open_runs WHERE run=?",
-                    params![r],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if open {
-                "closed"
-            } else if deny_requested_seen(db, r)? {
-                "after_deny_requested"
-            } else if run_seen(db, r)? {
-                "duplicate"
-            } else {
-                "orphan"
-            }
-        }
-        None => "uncorrelated",
-    };
-    detail["pair"] = json!(pair);
-    // Only a completion that closes an open span can claim `returned` or
-    // `failed`. Orphans, duplicates and uncorrelated callbacks stay unknown.
-    let status = if pair == "closed" { status } else { "unknown" };
-    detail["closure"] = json!(if pair == "closed" {
-        "closed"
-    } else {
-        "unknown"
-    });
-    db.emit(&scope, "observed", "tool", status, detail, run.as_deref())?;
-    Ok(HookDecision::Observe)
+        detail["pair"] = json!(pair);
+        // Only a completion that closes an open span can claim `returned` or
+        // `failed`. Orphans, duplicates and uncorrelated callbacks stay unknown.
+        let closed = pair == "closed";
+        let status = if closed { status } else { "unknown" };
+        detail["closure"] = json!(if closed { "closed" } else { "unknown" });
+        db.emit(&scope, "observed", "tool", status, detail, run.as_deref())?;
+        Ok(HookDecision::Observe)
+    })
 }
 
 /// The host can acknowledge an orphaned start. It never fabricates a successful exit.

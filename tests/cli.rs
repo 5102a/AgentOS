@@ -209,7 +209,11 @@ fn hook_requests_are_scoped_and_speak_each_protocol() {
             1
         );
         let mut after = payload.clone();
-        after["hook_event_name"] = json!("PostToolUse");
+        if agent == "agy" {
+            after["hookEventName"] = json!("PostToolUse");
+        } else {
+            after["hook_event_name"] = json!("PostToolUse");
+        }
         assert_eq!(
             os.intercept(agent, &after).unwrap(),
             agentos_sdk::HookDecision::Observe
