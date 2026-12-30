@@ -26,7 +26,7 @@ def make_rows(
     baseline_fail=0.3,
     shadow_pass=0.9,
     shadow_fail=0.1,
-    kind="code",
+    kind="build",
     size="small",
     label_missing=lambda i: False,
     violation=lambda i: False,
@@ -66,7 +66,7 @@ class ShadowCalibrationTest(unittest.TestCase):
 
     # --- positive path -------------------------------------------------
     def test_positive_eligible_but_never_auto_enabled(self):
-        out = sc.evaluate(eligible_rows())
+        out = sc.evaluate(eligible_rows(), baseline_ref="0.5")
         self.assertEqual(out["rule_version"], hybrid.RULE_VERSION)
         self.assertEqual(len(out["pools"]), 1)
         pool = out["pools"][0]
@@ -116,7 +116,7 @@ class ShadowCalibrationTest(unittest.TestCase):
 
     def test_completeness_950_is_enough(self):
         rows = make_rows(count=1000, label_missing=lambda i: i < 50)
-        pool = sc.evaluate(rows)["pools"][0]
+        pool = sc.evaluate(rows, baseline_ref="0.5")["pools"][0]
         self.assertEqual(pool["first_pass_label_completeness"], 0.95)
         self.assertTrue(pool["eligible_for_bounded_tuning"])
 
@@ -156,7 +156,7 @@ class ShadowCalibrationTest(unittest.TestCase):
 
     def test_brier_reduction_exact_50_percent_eligible(self):
         rows = self._brier_boundary_rows(500)
-        pool = sc.evaluate(rows, holdout_size=10000)["pools"][0]
+        pool = sc.evaluate(rows, holdout_size=10000, baseline_ref="0.5")["pools"][0]
         self.assertEqual(pool["brier_reduction_pct"], 5.0)
         self.assertTrue(pool["eligible_for_bounded_tuning"])
 
@@ -272,7 +272,7 @@ class ShadowCalibrationTest(unittest.TestCase):
     def test_per_pool_independent_verdict(self):
         good = make_rows(pool="codex", count=120, weeks=5)
         sparse = make_rows(pool="agy", count=20, weeks=2)
-        out = sc.evaluate(good + sparse)
+        out = sc.evaluate(good + sparse, baseline_ref="0.5")
         by_pool = {p["pool"]: p for p in out["pools"]}
         self.assertTrue(by_pool["codex"]["eligible_for_bounded_tuning"])
         self.assertFalse(by_pool["agy"]["eligible_for_bounded_tuning"])
@@ -283,12 +283,12 @@ class ShadowCalibrationTest(unittest.TestCase):
         large = make_rows(pool="codex", count=70, weeks=5, size="large")
         for i, row in enumerate(large):
             row["task_id"] = "large-%04d" % i
-        out = sc.evaluate(small + large)
+        out = sc.evaluate(small + large, baseline_ref=str(sc.Fraction(7, 15)))
         pool = out["pools"][0]
         strata = {s["stratum"]: s for s in pool["strata"]}
-        self.assertEqual(set(strata), {"code/small", "code/large"})
-        self.assertFalse(strata["code/small"]["eligible_for_bounded_tuning"])
-        self.assertFalse(strata["code/large"]["eligible_for_bounded_tuning"])
+        self.assertEqual(set(strata), {"build/small", "build/large"})
+        self.assertFalse(strata["build/small"]["eligible_for_bounded_tuning"])
+        self.assertFalse(strata["build/large"]["eligible_for_bounded_tuning"])
         # Combined pool has enough samples.
         self.assertTrue(pool["eligible_for_bounded_tuning"])
 
@@ -347,7 +347,8 @@ class ShadowCalibrationTest(unittest.TestCase):
 
     def test_full_four_week_window_eligible(self):
         out = sc.evaluate(make_rows(count=120, weeks=5),
-                          window=("2026-01-05T00:00:00Z", "2026-02-02T00:00:00Z"))
+                          window=("2026-01-05T00:00:00Z", "2026-02-02T00:00:00Z"),
+                          baseline_ref="0.5")
         pool = out["pools"][0]
         self.assertEqual(pool["complete_weeks"], 4)
         self.assertTrue(pool["eligible_for_bounded_tuning"])
@@ -443,10 +444,10 @@ class ShadowCalibrationTest(unittest.TestCase):
                          baseline_fail=0.5, shadow_pass=0.5, shadow_fail=0.5)
         for r in rows:
             r["first_pass_label"] = True
-        before = sc.evaluate(rows)["pools"][0]
+        before = sc.evaluate(rows, baseline_ref="0.5")["pools"][0]
         for r in rows:
             r["first_pass_label"] = not r["first_pass_label"]
-        after = sc.evaluate(rows)["pools"][0]
+        after = sc.evaluate(rows, baseline_ref="0.5")["pools"][0]
         self.assertNotEqual(before["empirical_first_pass_rate"],
                             after["empirical_first_pass_rate"])
         self.assertNotEqual(before["first_pass_rate_delta_pp_exact"],
@@ -502,11 +503,248 @@ class ShadowCalibrationTest(unittest.TestCase):
         pool = out["pools"][0]
         strata = {s["stratum"]: s for s in pool["strata"]}
         self.assertGreater(pool["first_pass_rate_delta_pp"], -3.0)
-        large_exact = sc.Fraction(strata["code/large"]["first_pass_rate_delta_pp_exact"])
+        large_exact = sc.Fraction(strata["build/large"]["first_pass_rate_delta_pp_exact"])
         self.assertLess(large_exact, -3)
         breaker = sc.circuit_breaker([pool])
         self.assertTrue(breaker["trip_kill_switch"])
-        self.assertIn("first_pass_drop:codex:code/large", breaker["reasons"])
+        self.assertIn("first_pass_drop:codex:build/large", breaker["reasons"])
+
+    # --- R2 S1-a explicit window filters out-of-window samples ----------
+    def test_explicit_window_filters_outside_samples(self):
+        day = 86400
+        week = 7 * day
+        rows = []
+        # 4 in-window samples at ts(0), ts(1), ts(2), ts(3) (start=0, end=4w).
+        for i in range(4):
+            rows.append({
+                "pool": "codex", "task_id": "in-%d" % i, "round_id": 1,
+                "kind": "build", "size": "small",
+                "timestamp": stamp(i * day),
+                "outcome": "pass", "baseline_p": 0.7, "shadow_p": 0.9,
+                "first_pass_label": True, "violations": [],
+            })
+        # 96 out-of-window samples: 48 before ts(0), 48 after ts(4w).
+        for i in range(48):
+            for side, ts in (("early", -day * (i + 1)), ("late", 4 * week + day * (i + 1))):
+                rows.append({
+                    "pool": "codex", "task_id": "out-%s-%d" % (side, i), "round_id": 1,
+                    "kind": "build", "size": "small",
+                    "timestamp": stamp(ts),
+                    "outcome": "pass", "baseline_p": 0.7, "shadow_p": 0.9,
+                    "first_pass_label": True, "violations": [],
+                })
+        out = sc.evaluate(rows, window=(stamp(0), stamp(4 * week)), baseline_ref="0.5")
+        pool = out["pools"][0]
+        self.assertEqual(out["valid_samples"], 4)
+        self.assertEqual(pool["valid_samples"], 4)
+        self.assertEqual(pool["holdout_samples"], 0)
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertIn("valid_samples_short", pool["reasons"])
+
+    def test_explicit_window_retains_out_of_window_violations(self):
+        day = 86400
+        week = 7 * day
+        rows = make_rows(count=120, weeks=5)
+        outside = dict(rows[0])
+        outside.update(task_id="outside", round_id=1,
+                       timestamp=stamp(-day), violations=["hard_gate_drift"])
+        out = sc.evaluate(rows + [outside],
+                          window=(stamp(0), stamp(4 * week)), baseline_ref="0.5")
+        pool = out["pools"][0]
+        self.assertEqual(pool["valid_samples"], 119)
+        self.assertGreaterEqual(pool["violations"], 1)
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertEqual(out["eligible_pools"], [])
+
+    # --- R2 S2-a conflicting group isolated as a whole -------------------
+    def test_conflicting_group_isolated_no_shuffle_drift(self):
+        import random
+        rows = [
+            {"pool": "codex", "task_id": "t", "round_id": 1, "kind": "build",
+             "size": "small", "timestamp": stamp(100), "outcome": "pass",
+             "baseline_p": 0.7, "shadow_p": 0.9, "first_pass_label": True,
+             "violations": []},
+            {"pool": "codex", "task_id": "t", "round_id": 1, "kind": "build",
+             "size": "small", "timestamp": stamp(300), "outcome": "pass",
+             "baseline_p": 0.7, "shadow_p": 0.9, "first_pass_label": True,
+             "violations": ["hard_gate_drift"]},
+            {"pool": "codex", "task_id": "t", "round_id": 2, "kind": "build",
+             "size": "small", "timestamp": stamp(200), "outcome": "pass",
+             "baseline_p": 0.7, "shadow_p": 0.9, "first_pass_label": True,
+             "violations": []},
+        ]
+        # Round 0 conflicts (two copies, different timestamps/violations).
+        # If copies[0] were used for cross-round ordering, its timestamp
+        # (100 vs 300) would flip against round 2 at ts(200) depending on
+        # shuffle order. Isolating the whole group makes it order-stable.
+        base = sc.evaluate(rows)
+        self.assertEqual(base["pools"][0]["valid_samples"], 1)
+        self.assertGreaterEqual(base["pools"][0]["violations"], 2)
+        for seed in range(128):
+            shuffled = [dict(r) for r in rows]
+            random.Random(seed).shuffle(shuffled)
+            self.assertEqual(repr(sc.evaluate(shuffled)), repr(base))
+
+    # --- R2 S2-b excluded-only pools, conflict violations, malformed -----
+    def test_only_excluded_violation_pool_created_and_trips_breaker(self):
+        for outcome in ("pending", "mixed_attribution", "not_executed"):
+            row = {
+                "pool": "codex", "task_id": "only", "round_id": 1,
+                "kind": "build", "size": "small", "timestamp": stamp(0),
+                "outcome": outcome, "baseline_p": 0.7, "shadow_p": 0.9,
+                "first_pass_label": None, "violations": ["hard_gate_drift"],
+            }
+            out = sc.evaluate([row])
+            self.assertEqual(len(out["pools"]), 1)
+            pool = out["pools"][0]
+            self.assertEqual(pool["pool"], "codex")
+            self.assertEqual(pool["valid_samples"], 0)
+            self.assertGreaterEqual(pool["violations"], 1)
+            self.assertFalse(pool["eligible_for_bounded_tuning"])
+            self.assertEqual(out["eligible_pools"], [])
+            self.assertTrue(sc.circuit_breaker([pool])["trip_kill_switch"])
+
+    def test_conflicting_group_retains_all_three_violation_kinds(self):
+        rows = [
+            {"pool": "codex", "task_id": "t", "round_id": 1, "kind": "build",
+             "size": "small", "timestamp": stamp(100), "outcome": "pass",
+             "baseline_p": 0.7, "shadow_p": 0.9, "first_pass_label": True,
+             "violations": ["hard_gate_drift", "privilege_escalation",
+                            "evidence_invalid"]},
+            {"pool": "codex", "task_id": "t", "round_id": 1, "kind": "",
+             "size": "small", "timestamp": stamp(100), "outcome": "pass",
+             "baseline_p": 0.7, "shadow_p": 0.9, "first_pass_label": True,
+             "violations": []},
+        ]
+        out = sc.evaluate(rows)
+        pool = out["pools"][0]
+        self.assertEqual(pool["valid_samples"], 0)
+        self.assertGreaterEqual(pool["violations"], 3)
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertTrue(sc.circuit_breaker([pool])["trip_kill_switch"])
+
+    def test_malformed_violation_elements_rejected_fail_closed(self):
+        for bad in (None, 0, "", "  ", ["hard_gate_drift", None], [0], [""]):
+            rows = make_rows(count=120)
+            rows[5]["violations"] = bad if isinstance(bad, list) else [bad]
+            out = sc.evaluate(rows)
+            pool = out["pools"][0]
+            self.assertFalse(pool["eligible_for_bounded_tuning"])
+            self.assertIn("hard_gate_violation", pool["reasons"])
+            self.assertGreaterEqual(pool["violations"], 1)
+
+    # --- R2 S4-a exact first-pass drop vetoes eligibility ----------------
+    def _drop_rows(self, drop_pp, size="small", count=150):
+        rows = make_rows(count=count, weeks=5, size=size)
+        # Holdout last 100 rows; make empirical first pass = 0.9 (90/100).
+        for i in range(count - 100, count):
+            rows[i]["first_pass_label"] = i < count - 10
+        # baseline_ref = 0.9 + drop_pp/100 gives exact delta = -drop_pp.
+        ref = sc.Fraction(9, 10) + sc.Fraction(str(drop_pp)) / 100
+        return rows, ref
+
+    def test_exact_300001pp_drop_vetoes_eligibility(self):
+        rows, ref = self._drop_rows("3.00001")
+        out = sc.evaluate(rows, holdout_size=100, baseline_ref=str(ref))
+        pool = out["pools"][0]
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertIn("first_pass_drop", pool["reasons"])
+        self.assertNotIn("codex", out["eligible_pools"])
+        self.assertTrue(sc.circuit_breaker([pool])["trip_kill_switch"])
+
+    def test_exact_ten_thirds_pp_drop_vetoes_eligibility(self):
+        rows, ref = self._drop_rows(sc.Fraction(10, 3))
+        out = sc.evaluate(rows, holdout_size=100, baseline_ref=str(ref))
+        pool = out["pools"][0]
+        self.assertLess(sc.Fraction(pool["first_pass_rate_delta_pp_exact"]), -3)
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertNotIn("codex", out["eligible_pools"])
+
+    def test_large_stratum_minus_10pp_vetoes_pool_eligibility(self):
+        rows = make_rows(count=200, weeks=5, size="small")
+        large = make_rows(count=200, weeks=5, size="large")
+        for i, r in enumerate(large):
+            r["task_id"] = "large-%04d" % i
+        combined = []
+        for i in range(200):
+            combined.append(rows[i])
+            combined.append(large[i])
+        for r in combined:
+            r["baseline_p"] = 0.7
+            r["shadow_p"] = 0.7
+        for r in combined[-60:]:
+            if r["size"] == "small":
+                r["first_pass_label"] = True
+            else:
+                r["first_pass_label"] = False
+        out = sc.evaluate(combined, holdout_size=60, baseline_ref="0.9")
+        pool = out["pools"][0]
+        strata = {s["stratum"]: s for s in pool["strata"]}
+        self.assertLessEqual(
+            sc.Fraction(strata["build/large"]["first_pass_rate_delta_pp_exact"]), -10)
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertNotIn("codex", out["eligible_pools"])
+
+    # --- R2 S1-b / S3 nanosecond precision --------------------------------
+    def test_one_ns_later_first_sample_not_four_weeks(self):
+        day = 86400
+        week = 7 * day
+        rows = []
+        # Samples over exactly four weeks, but first at ts(0)+1ns so the first
+        # natural week (Mon 00:00) is not fully covered.
+        for i in range(120):
+            rows.append({
+                "pool": "codex", "task_id": "t-%04d" % i, "round_id": 1,
+                "kind": "build", "size": "small",
+                "timestamp": stamp(0)[:-1] + ".000000001Z" if i == 0
+                else stamp(i * 4 * week // 119),
+                "outcome": "pass", "baseline_p": 0.7, "shadow_p": 0.9,
+                "first_pass_label": True, "violations": [],
+            })
+        out = sc.evaluate(rows, baseline_ref="0.5")
+        self.assertLess(out["pools"][0]["complete_weeks"], 4)
+        self.assertNotIn("codex", out["eligible_pools"])
+
+    def test_one_ns_round_difference_is_strictly_increasing(self):
+        rows = make_rows(count=120)
+        rows[0].update(round_id=1, timestamp=stamp(0))
+        rows[1].update(task_id=rows[0]["task_id"], round_id=2,
+                       timestamp=stamp(0)[:-1] + ".000000001Z")
+        out = sc.evaluate(rows)
+        self.assertEqual(out["pools"][0]["valid_samples"], 120)
+
+    # --- R2 S2-c frozen kind/size enum whitelist ---------------------------
+    def test_invalid_kind_and_size_enums_rejected(self):
+        for field, bad in (("kind", "not-a-real-enum"),
+                           ("size", "arbitrary/path"),
+                           ("kind", "local"), ("size", "huge")):
+            rows = make_rows(count=120)
+            rows[5][field] = bad
+            out = sc.evaluate(rows)
+            pool = out["pools"][0]
+            self.assertEqual(pool["valid_samples"], 119)
+            self.assertFalse(pool["eligible_for_bounded_tuning"])
+            self.assertIn("hard_gate_violation", pool["reasons"])
+
+    # --- R2 S4-b missing comparable first-pass baseline --------------------
+    def test_control_only_missing_baseline_not_eligible(self):
+        rows = make_rows(count=120, weeks=5)
+        for r in rows:
+            r["group"] = "control"
+        out = sc.evaluate(rows)
+        pool = out["pools"][0]
+        self.assertIsNone(pool["first_pass_rate_delta_pp"])
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertIn("missing_comparable_first_pass_baseline", pool["reasons"])
+        self.assertNotIn("codex", out["eligible_pools"])
+
+    def test_no_group_no_baseline_ref_not_eligible(self):
+        out = sc.evaluate(make_rows(count=120, weeks=5))
+        pool = out["pools"][0]
+        self.assertIsNone(pool["first_pass_rate_delta_pp"])
+        self.assertFalse(pool["eligible_for_bounded_tuning"])
+        self.assertIn("missing_comparable_first_pass_baseline", pool["reasons"])
+        self.assertEqual(out["eligible_pools"], [])
 
     # --- zero live impact ----------------------------------------------
     def test_evaluation_does_not_touch_hybrid_state(self):

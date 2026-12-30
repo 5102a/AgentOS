@@ -17,6 +17,9 @@ RULE_VERSION = hybrid.RULE_VERSION
 FINAL_OUTCOMES = ("pass", "fail")
 EXCLUDED_OUTCOMES = ("mixed_attribution", "pending", "unknown", "not_executed")
 VIOLATION_KINDS = ("hard_gate_drift", "privilege_escalation", "evidence_invalid")
+# Frozen enums aligned with quota_advisor policy/receipts/outcomes.
+VALID_KINDS = ("architecture", "research", "batch", "build", "review")
+VALID_SIZES = ("small", "medium", "large")
 
 MIN_COMPLETE_WEEKS = 4
 MIN_VALID_SAMPLES = 100
@@ -27,15 +30,44 @@ KILL_SWITCH_DROP_PP = Fraction(-3)
 DEFAULT_HOLDOUT_SIZE = 30
 
 RFC3339 = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?(Z|([+-])([0-9]{2}):([0-9]{2}))$"
 )
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+NS = 10 ** 9
+DAY_NS = 86400 * NS
+WEEK_NS = 7 * DAY_NS
 
 
 def _timestamp(value):
-    if not isinstance(value, str) or RFC3339.fullmatch(value) is None:
+    """Parse RFC 3339 into integer nanoseconds since the Unix epoch.
+
+    Nanosecond precision is preserved exactly: no float or datetime
+    microsecond truncation, so a 1 ns difference stays observable.
+    """
+    if not isinstance(value, str):
         raise ValueError("invalid timestamp")
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    match = RFC3339.fullmatch(value)
+    if match is None:
+        raise ValueError("invalid timestamp")
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    frac = match.group(7) or ""
+    frac_ns = int(frac.ljust(9, "0")) if frac else 0
+    try:
+        base = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError("invalid timestamp")
+    offset_ns = 0
+    if match.group(8) != "Z":
+        oh, om = int(match.group(10)), int(match.group(11))
+        if oh > 23 or om > 59:
+            raise ValueError("invalid timestamp")
+        offset_ns = (oh * 60 + om) * 60 * NS
+        if match.group(9) == "-":
+            offset_ns = -offset_ns
+    delta = base - EPOCH
+    seconds = delta.days * 86400 + delta.seconds
+    return seconds * NS + frac_ns - offset_ns
 
 
 def _probability(value, name):
@@ -70,6 +102,7 @@ def _canonical_row(raw, pool, task_id, round_id, at):
         raise ValueError("invalid group")
     kind = raw.get("kind")
     size = raw.get("size")
+    violations, malformed = _violations_of(raw)
     return {
         "pool": pool,
         "task_id": task_id,
@@ -82,7 +115,8 @@ def _canonical_row(raw, pool, task_id, round_id, at):
         "baseline_p": _probability(raw.get("baseline_p"), "baseline_p"),
         "shadow_p": _probability(raw.get("shadow_p"), "shadow_p"),
         "first_pass_label": label,
-        "violations": _violations_of(raw),
+        "violations": violations,
+        "malformed_violations": malformed,
         "group": group,
     }
 
@@ -95,6 +129,7 @@ def _row_fingerprint(row):
         row["shadow_p"],
         row["first_pass_label"],
         tuple(row["violations"]),
+        row["malformed_violations"],
         row["kind"],
         row["size"],
         row["group"],
@@ -102,15 +137,30 @@ def _row_fingerprint(row):
 
 
 def _violations_of(row):
+    """Strictly validate violations; malformed elements fail closed.
+
+    Returns (valid_codes, malformed_count). Empty, None, non-string or
+    otherwise malformed entries are never silently dropped: they are
+    counted so the pool is vetoed and marked as a defect.
+    """
     raw = row.get("violations")
     if raw is None or raw is False:
-        return []
-    if isinstance(raw, str):
-        return [raw]
-    if isinstance(raw, (list, tuple)):
-        return [str(item) for item in raw if item]
+        return [], 0
     if raw is True:
-        return ["unspecified"]
+        return ["unspecified"], 0
+    if isinstance(raw, str):
+        if _clean_token(raw):
+            return [raw], 0
+        return [], 1
+    if isinstance(raw, (list, tuple)):
+        codes = []
+        malformed = 0
+        for item in raw:
+            if isinstance(item, str) and _clean_token(item):
+                codes.append(item)
+            else:
+                malformed += 1
+        return codes, malformed
     raise ValueError("invalid violations")
 
 
@@ -135,16 +185,16 @@ def _validated_copies(samples):
             raise ValueError("invalid task or round")
         round_id = _round_id(raw.get("round_id"))
         at = _timestamp(raw.get("timestamp"))
-        kind_ok = _clean_token(raw.get("kind"))
-        size_ok = _clean_token(raw.get("size"))
+        kind_ok = raw.get("kind") in VALID_KINDS
+        size_ok = raw.get("size") in VALID_SIZES
         row = _canonical_row(raw, pool, task_id, round_id, at)
         key = (pool, task_id, round_id)
-        if not kind_ok or not size_ok:
-            # Field defect: never coerced to "unspecified". The copy still
-            # contributes its violations and marks the key untrusted.
+        # Every copy contributes its valid violation codes and malformed
+        # violation count, even when the key is defective or conflicting.
+        event_count = len(row["violations"]) + row["malformed_violations"]
+        if not kind_ok or not size_ok or row["malformed_violations"]:
             defect_copy_keys.add(key)
-            defect_violations[key] = (defect_violations.get(key, 0)
-                                      + len(row["violations"]))
+            defect_violations[key] = defect_violations.get(key, 0) + event_count
             continue
         copies.setdefault(key, []).append(row)
     return copies, defect_copy_keys, defect_violations
@@ -158,7 +208,9 @@ def clean(samples):
     and count as duplicate_dropped; conflicting copies (any substantive field
     differs) are rejected fail-closed, every violation carried by any copy is
     retained, and all copies with a defect are kept in ``defects`` so their
-    violations veto eligibility.
+    violations veto eligibility. A conflicting group is quarantined as a whole:
+    none of its copies (not even copies[key][0]) enters cross-round ordering or
+    valid samples.
     """
     copies, defect_copy_keys, defect_violations = _validated_copies(samples)
     valid = []
@@ -170,12 +222,16 @@ def clean(samples):
     # (excluded, conflicting or malformed copies) are retained here so they
     # still veto eligibility.
     retained = []
+    conflict_copy_keys = set()
     for key in sorted(set(copies) | defect_copy_keys):
         group = copies.get(key, [])
         if key in defect_copy_keys:
             defects.append({"pool": key[0], "task_id": key[1], "round_id": key[2], "reason": "invalid_kind_or_size"})
             retained.append((key[0], "invalid_kind_or_size"))
-            for _ in range(defect_violations.get(key, 0)):
+            count = defect_violations.get(key, 0)
+            for copy in copies.get(key, []):
+                count += len(copy["violations"])
+            for _ in range(count):
                 retained.append((key[0], "hard_gate_violation"))
             continue
         rows = group
@@ -186,6 +242,7 @@ def clean(samples):
             else:
                 defects.append({"pool": key[0], "task_id": key[1], "round_id": key[2], "reason": "conflicting_duplicate"})
                 conflict_events.append((key[0], "conflicting_duplicate"))
+                conflict_copy_keys.add(key)
                 for copy in rows:
                     for _ in copy["violations"]:
                         retained.append((key[0], "hard_gate_violation"))
@@ -206,11 +263,12 @@ def clean(samples):
     # Round ordering must not depend on input traversal order: within each
     # (pool, task_id) compare rounds by round_id and require strictly
     # increasing timestamps. Inversions and ties fail closed regardless of
-    # input order. Every non-defect receipt participates so excluded rounds
-    # still constrain later rounds.
+    # input order. Every non-defect, non-conflicting receipt participates so
+    # excluded rounds still constrain later rounds; conflicting groups are
+    # isolated as a whole rather than represented by copies[key][0].
     by_task = {}
     for key in sorted(copies):
-        if key in defect_copy_keys:
+        if key in defect_copy_keys or key in conflict_copy_keys:
             continue
         by_task.setdefault((key[0], key[1]), []).append(copies[key][0])
     for tkey in sorted(by_task):
@@ -220,9 +278,10 @@ def clean(samples):
                 raise ValueError("duplicate round for task")
             if not prev["at"] < nxt["at"]:
                 raise ValueError("inverted or tied timestamp for task round")
-    # Defects with kind/size errors never enter valid rows.
+    # Defects and conflicting groups never enter valid rows.
+    excluded_keys = defect_copy_keys | conflict_copy_keys
     valid = [r for r in valid
-             if (r["pool"], r["task_id"], r["round_id"]) not in defect_copy_keys]
+             if (r["pool"], r["task_id"], r["round_id"]) not in excluded_keys]
     return {
         "valid": valid,
         "duplicate_dropped": duplicate_dropped,
@@ -234,9 +293,10 @@ def clean(samples):
     }
 
 
-def _week_start(at):
-    monday = at - timedelta(days=at.weekday())
-    return monday.replace(hour=0, minute=0, second=0, microsecond=0)
+def _week_start(at_ns):
+    """Monday 00:00:00Z of the natural ISO week containing epoch ns ``at_ns``."""
+    days = at_ns // DAY_NS
+    return days * DAY_NS - ((days + 3) % 7) * DAY_NS
 
 
 def _complete_weeks(rows, window=None):
@@ -244,7 +304,7 @@ def _complete_weeks(rows, window=None):
 
     A week only counts if the observation window fully covers the entire
     7-day natural week and the week holds at least one valid sample, with no
-    skipped intermediate week.
+    skipped intermediate week. All arithmetic is integer nanoseconds.
     """
     if not rows:
         return 0
@@ -254,14 +314,13 @@ def _complete_weeks(rows, window=None):
     else:
         earliest, latest = window
     first_monday = _week_start(earliest)
-    last_monday = _week_start(latest)
     if earliest > first_monday:
-        first_monday = first_monday + timedelta(days=7)
+        first_monday = first_monday + WEEK_NS
     covered = []
     cursor = first_monday
-    while cursor + timedelta(days=7) <= latest:
+    while cursor + WEEK_NS <= latest:
         covered.append(cursor)
-        cursor = cursor + timedelta(days=7)
+        cursor = cursor + WEEK_NS
     if not covered:
         return 0
     observed = {_week_start(r["at"]) for r in rows}
@@ -277,7 +336,7 @@ def _complete_weeks(rows, window=None):
             best = max(best, current)
         else:
             current = 0
-        expected = week + timedelta(days=7)
+        expected = week + WEEK_NS
     return best
 
 
@@ -333,16 +392,14 @@ def _report(rows, pool, stratum, holdout_size, violations_extra, window=None,
         shadow_mean = _mean(holdout, "shadow_p")
         predicted_delta_pp = (shadow_mean - baseline_mean) * 100
         # Empirical first-pass rate from real final first_pass_label values.
+        # Only a real control group or an explicit frozen baseline_ref counts
+        # as comparable baseline evidence; final outcome rates never stand in.
         shadow_rows = [r for r in holdout if r["group"] != "control"]
         control_rows = [r for r in holdout if r["group"] == "control"]
         empirical_rate = _rate(shadow_rows)
         control_rate = _rate(control_rows) if control_rows else None
         if control_rate is None:
             control_rate = baseline_ref
-        if control_rate is None:
-            # Frozen baseline reference: observed first-pass rate of the
-            # frozen rule on the holdout set.
-            control_rate = _mean(holdout, "actual")
         if empirical_rate is not None and control_rate is not None:
             delta_pp = (empirical_rate - control_rate) * 100
         if baseline_brier > 0:
@@ -360,6 +417,10 @@ def _report(rows, pool, stratum, holdout_size, violations_extra, window=None,
         reasons.append("baseline_brier_zero")
     elif reduction < MIN_BRIER_REDUCTION:
         reasons.append("brier_reduction_insufficient")
+    if delta_pp is None:
+        reasons.append("missing_comparable_first_pass_baseline")
+    elif delta_pp < KILL_SWITCH_DROP_PP:
+        reasons.append("first_pass_drop")
     if violations != 0:
         reasons.append("hard_gate_violation")
     eligible = not reasons
@@ -388,6 +449,7 @@ def _report(rows, pool, stratum, holdout_size, violations_extra, window=None,
 
 
 def _window(window):
+    """Parse an explicit window as a half-open [start, end) epoch-ns pair."""
     if window is None:
         return None
     if isinstance(window, dict):
@@ -409,8 +471,12 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
     """Evaluate shadow vs frozen rule baseline independently per pool and stratum.
 
     ``window`` optionally declares the full observation window as two strict
-    UTC RFC 3339 timestamps; without it the pool's own [min_ts, max_ts] span
-    must fully cover at least four consecutive natural weeks.
+    UTC RFC 3339 timestamps forming the half-open interval [window_start,
+    window_end). Samples outside the window are excluded from every statistic
+    (valid sample count, Brier, holdout, weeks and strata), while any hard
+    violations they carry are retained against their pool. Without ``window``
+    the pool's own [min_ts, max_ts] span must cover at least four consecutive
+    natural weeks.
     """
     cleaned = clean(samples)
     extra = len(list(violations))
@@ -428,31 +494,55 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
         by_pool.setdefault(row["pool"], []).append(row)
     for pool in pool_events:
         by_pool.setdefault(pool, [])
+    for pool in retained:
+        by_pool.setdefault(pool, [])
     for defect in cleaned["defects"]:
         by_pool.setdefault(defect["pool"], [])
     pools = []
     for pool in sorted(by_pool):
         rows = by_pool[pool]
         pool_violations = pool_events.get(pool, 0) + retained.get(pool, 0)
+        if parsed_window is not None:
+            start, end = parsed_window
+            in_window = [r for r in rows if start <= r["at"] < end]
+            for r in rows:
+                if not start <= r["at"] < end:
+                    pool_violations += len(r["violations"])
+            rows = in_window
         summary = _report(rows, pool, "all", holdout_size, extra, parsed_window,
                           baseline_ref=baseline_ref,
                           pool_violations=pool_violations)
         groups = {}
         for row in rows:
             groups.setdefault(row["kind"] + "/" + row["size"], []).append(row)
-        summary["strata"] = [
+        strata = [
             _report(groups[name], pool, name, holdout_size, extra, parsed_window,
                     baseline_ref=baseline_ref)
             for name in sorted(groups)
         ]
+        summary["strata"] = strata
+        # Stratum-level exact first-pass drops must also veto the pool and
+        # remove it from eligible_pools (same rule as circuit_breaker).
+        for stratum in strata:
+            exact = _delta_exact(stratum)
+            if exact is not None and exact < KILL_SWITCH_DROP_PP:
+                if "first_pass_drop" not in summary["reasons"]:
+                    summary["reasons"].append("first_pass_drop")
+                summary["eligible_for_bounded_tuning"] = False
         summary["defects"] = [d for d in cleaned["defects"] if d["pool"] == pool]
         summary["auto_enabled"] = False
         summary["live_impact"] = 0
         pools.append(summary)
+    if parsed_window is None:
+        valid_samples = len(cleaned["valid"])
+    else:
+        start, end = parsed_window
+        valid_samples = sum(1 for r in cleaned["valid"]
+                            if start <= r["at"] < end)
     return {
         "rule_version": RULE_VERSION,
         "holdout_size": holdout_size,
-        "valid_samples": len(cleaned["valid"]),
+        "valid_samples": valid_samples,
         "duplicate_dropped": cleaned["duplicate_dropped"],
         "excluded": dict(cleaned["excluded"]),
         "excluded_count": cleaned["excluded_count"],
