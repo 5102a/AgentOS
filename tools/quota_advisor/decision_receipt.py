@@ -24,17 +24,21 @@ RFC3339 = re.compile(
     r"(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
 )
 UNSAFE_PATTERNS = (
-    re.compile(r"(?:^|[^A-Za-z0-9._~-])/(Users|users|home|private|var|tmp|opt|etc|srv|Volumes|volumes)/"),
-    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"),
+    # Any POSIX absolute path, not only a fixed prefix list.
+    re.compile(r"(?<![A-Za-z0-9._~-])/[A-Za-z0-9._~-]+"),
     re.compile(r"~/"),
     re.compile(r"file://", re.IGNORECASE),
+    # UNC paths (\\host\share or //host/share) and Windows drive paths.
+    re.compile(r"\\\\[A-Za-z0-9._-]+\\"),
+    re.compile(r"(?<![A-Za-z0-9:])//[A-Za-z0-9._-]+"),
+    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"),
     re.compile(
-        r"[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]"
+        r"[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn][=:]|[Ss][Ee][Cc][Rr][Ee][Tt][=:]"
         r"|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]"
-        r"|[Bb][Ee][Aa][Rr][Ee][Rr]|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]"
+        r"|[Bb][Ee][Aa][Rr][Ee][Rr]\s|[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]"
     ),
     re.compile(
-        r"BEGIN [A-Z ]*PRIVATE KEY|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{8,}"
+        r"BEGIN [A-Z ]*PRIVATE KEY|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}"
         r"|(?<![A-Za-z0-9_-])ghp_[A-Za-z0-9]{8,}"
         r"|(?<![A-Za-z0-9_-])xoxb-[A-Za-z0-9-]{8,}"
         r"|(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}"
@@ -57,11 +61,24 @@ TOP_KEYS = (
 )
 
 
+def _has_surrogate(value):
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def unsafe_string(value):
+    """True when a string leaks a path/credential or holds a lone surrogate."""
+    if not isinstance(value, str):
+        return False
+    if _has_surrogate(value):
+        return True
+    return any(p.search(value) for p in UNSAFE_PATTERNS)
+
+
 def safe_text(value):
     """Return value when it satisfies the contract safe_text rules, else None."""
     if not isinstance(value, str) or not 1 <= len(value) <= 200:
         return None
-    if any(p.search(value) for p in UNSAFE_PATTERNS):
+    if unsafe_string(value):
         return None
     return value
 
@@ -72,9 +89,41 @@ def _checked_text(value, name, *, optional=False):
         return None
     if not isinstance(value, str) or not 1 <= len(value) <= 200:
         raise ValueError("invalid " + name)
-    if any(p.search(value) for p in UNSAFE_PATTERNS):
+    if unsafe_string(value):
         raise ValueError("privacy leak in " + name)
     return value
+
+
+def _scan(value, name, depth=0):
+    """Recursive fail-closed privacy scan over every input field."""
+    if depth > 16:
+        raise ValueError("invalid " + name)
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("invalid " + name)
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, str):
+        if _has_surrogate(value):
+            raise ValueError("invalid " + name)
+        if unsafe_string(value):
+            raise ValueError("privacy leak in " + name)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _scan(item, name, depth + 1)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("invalid " + name)
+            _scan(key, name, depth + 1)
+            _scan(item, name, depth + 1)
+        return
+    raise ValueError("invalid " + name)
 
 
 def _strict_bool(value, name):
@@ -149,6 +198,25 @@ def build(
     issuer=ISSUER,
 ):
     """Build one closed decision-receipt/v1 object. execution_allowed is always False."""
+    _scan(
+        {
+            "project_id": project_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "dispatch_id": dispatch_id,
+            "issued_at": issued_at,
+            "expires_at": expires_at,
+            "refusal_detail": refusal_detail,
+            "execution_blockers": list(execution_blockers)
+            if isinstance(execution_blockers, (list, tuple))
+            else execution_blockers,
+            "rule_version": rule_version,
+            "issuer": issuer,
+            "parent_receipt_id": parent_receipt_id,
+            "parent_digest": parent_digest,
+        },
+        "input",
+    )
     if recommendation_status not in RECOMMENDATION_STATUS:
         raise ValueError("invalid recommendation_status")
     if recommendation_basis not in RECOMMENDATION_BASIS:
@@ -157,6 +225,8 @@ def build(
         raise ValueError("invalid admission_status")
     if isinstance(shortfall, bool) or not isinstance(shortfall, int) or not 0 <= shortfall <= 8:
         raise ValueError("invalid shortfall")
+    if admission_status == "admitted" and shortfall != 0:
+        raise ValueError("admitted receipt cannot carry a shortfall")
     if _valid_time(issued_at) is None or _valid_time(expires_at) is None:
         raise ValueError("invalid timestamp")
     if _valid_time(expires_at) <= _valid_time(issued_at):
@@ -188,11 +258,21 @@ def build(
         clean = _checked_text(item, "execution_blockers")
         if clean not in blockers:
             blockers.append(clean)
-    for marker in (
+    expected = (
         f"rule_version={ref}",
         f"kill_switch={'on' if kill_switch else 'off'}",
         f"deterministic_only={'true' if deterministic or kill_switch else 'false'}",
-    ):
+    )
+    # Reject contradictory marker sets (e.g. kill_switch=on with kill_switch=False).
+    for clean in blockers:
+        for key, value in (
+            ("kill_switch", expected[1].split("=", 1)[1]),
+            ("deterministic_only", expected[2].split("=", 1)[1]),
+            ("rule_version", ref),
+        ):
+            if clean.startswith(key + "=") and clean != f"{key}={value}":
+                raise ValueError("conflicting " + key + " marker")
+    for marker in expected:
         clean = _checked_text(marker, "execution_blockers")
         if clean not in blockers:
             blockers.append(clean)
@@ -251,32 +331,63 @@ def build(
     rid = "rcpt-" + hashlib.sha256(canonical(seed).encode("utf-8")).hexdigest()[:20]
     receipt["receipt_id"] = rid
     receipt["digest"] = digest(receipt)
+    _scan(receipt, "receipt")
     return receipt
 
 
 def _int_shortfall(value, default):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """Strict shortfall parse: bool, non-int, non-finite or out-of-range fails closed."""
+    if value is None:
         return default
-    if isinstance(value, float) and (not value == value or value in (float("inf"), float("-inf"))):
-        return default
-    return max(0, min(8, int(value)))
+    if isinstance(value, bool):
+        raise ValueError("invalid shortfall")
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("invalid shortfall")
+        if value != int(value):
+            raise ValueError("invalid shortfall")
+        value = int(value)
+    if not isinstance(value, int) or not 0 <= value <= 8:
+        raise ValueError("invalid shortfall")
+    return value
 
 
 def _route_markers(result):
-    """Resolve rule_version/deterministic/kill_switch from route state or live state."""
+    """Resolve rule_version/deterministic/kill_switch from snapshots or live state.
+
+    Snapshot markers recorded with the decision win over live state so closing
+    the kill switch later never rewrites history. Contradictory snapshots fail
+    closed.
+    """
     active = hybrid.kill_switch_active()
-    kill = result.get("kill_switch")
-    kill = _strict_bool(kill, "kill_switch") if kill is not None else active
-    kill = kill or active
-    det = result.get("deterministic")
-    det = _strict_bool(det, "deterministic") if det is not None else kill
-    det = det or kill
     version = result.get("rule_version")
     if version is None:
         version = hybrid.RULE_VERSION
     if isinstance(version, bool) or not isinstance(version, str):
         raise ValueError("invalid rule_version")
     _checked_text(version, "rule_version")
+    kill = result.get("kill_switch")
+    det = result.get("deterministic")
+    det_only = result.get("deterministic_only")
+    if kill is not None:
+        kill = _strict_bool(kill, "kill_switch")
+    if det is not None:
+        det = _strict_bool(det, "deterministic")
+    if det_only is not None:
+        det_only = _strict_bool(det_only, "deterministic_only")
+    if det is not None and det_only is not None and det != det_only:
+        raise ValueError("conflicting deterministic markers")
+    if kill is not None and kill and det is False:
+        raise ValueError("conflicting kill_switch/deterministic markers")
+    if kill is not None and kill and det_only is False:
+        raise ValueError("conflicting kill_switch/deterministic markers")
+    if kill is None and det_only is True and det is False:
+        raise ValueError("conflicting deterministic markers")
+    snapshot = det if det is not None else det_only
+    if snapshot is None:
+        snapshot = active
+    kill = active if kill is None else kill
+    det = snapshot or kill
     return version, det, kill
 
 
@@ -286,31 +397,66 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
     nested = source.get("selection")
     if isinstance(nested, dict):
         merged = {**source, **nested}
-        for key in ("rule_version", "deterministic", "kill_switch"):
+        for key in (
+            "rule_version",
+            "deterministic",
+            "deterministic_only",
+            "kill_switch",
+            "snapshot",
+        ):
             if merged.get(key) is None and source.get(key) is not None:
                 merged[key] = source[key]
         result = merged
     else:
         result = source
-    plans = result.get("plans") or result.get("candidates") or []
+    # Snapshot nested markers are the authoritative record of decision state.
+    snapshot = result.get("snapshot")
+    if isinstance(snapshot, dict):
+        for key in ("rule_version", "deterministic", "kill_switch"):
+            if result.get(key) is None and snapshot.get(key) is not None:
+                result[key] = snapshot[key]
+    raw_plans = result.get("plans") or result.get("candidates") or []
+    if not isinstance(raw_plans, list):
+        raise ValueError("invalid candidates")
+    plans = raw_plans
     selected = result.get("selected")
+    if selected is not None and not isinstance(selected, list):
+        raise ValueError("invalid selected")
+    selected = selected or []
     status = result.get("status")
     first = result.get("first")
     declared = result.get("shortfall")
+    plan_ids = {p.get("id") for p in plans if isinstance(p, dict)}
+    selected_ids = [
+        p.get("id") if isinstance(p, dict) else p for p in selected
+    ]
+    for ident in selected_ids:
+        if ident not in plan_ids:
+            raise ValueError("selected id not in candidates")
+    if first is not None and first not in plan_ids:
+        raise ValueError("first id not in candidates")
     if status == "wait":
         admission = "wait"
     elif status in ("partial", "incompatible", "rejected"):
         admission = "rejected"
     elif status in (None, "ok"):
-        if selected is not None:
-            admitted = bool(selected)
+        if selected:
+            admitted = True
         else:
             admitted = bool(first)
         admission = "admitted" if admitted and plans else "rejected"
     else:
         admission = "rejected"
-    if admission == "admitted" and _int_shortfall(declared, 0):
-        admission = "rejected"
+    if admission == "admitted":
+        missing = _int_shortfall(declared, 0)
+        if missing:
+            admission = "rejected"
+        else:
+            missing = 0
+    else:
+        missing = _int_shortfall(declared, 0)
+        if not missing:
+            missing = 1
     if admission == "admitted":
         recommendation = "recommended" if first or selected else "conditional"
         basis = "screened" if recommendation == "recommended" else "conditional"
@@ -318,13 +464,12 @@ def from_route(result, *, project_id, run_id, task_id, dispatch_id, issued_at, e
     else:
         recommendation = "hold"
         basis = "none"
-        missing = _int_shortfall(declared, 0)
-        if not missing:
-            missing = 1
         shortfall = missing
         code = "wait" if admission == "wait" else "admission_shortfall"
         detail = result.get("reason")
         detail = detail if isinstance(detail, str) else None
+        if detail is not None and unsafe_string(detail):
+            detail = None
     version, deterministic, kill = _route_markers(result)
     kw.pop("rule_version", None)
     kw.pop("deterministic", None)

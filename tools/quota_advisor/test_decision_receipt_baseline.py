@@ -553,6 +553,284 @@ class Adversarial(unittest.TestCase):
             hybrid.fingerprint(a, self.q), hybrid.fingerprint(b, self.q)
         )
 
+    def test_b1a_epoch_atomicity_four_races(self):
+        # Race 1: kill switch toggled during cache-hit recheck drops the score.
+        state, deadline = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+        )
+        key = hybrid.fingerprint(state, self.q)
+        cache = {key: {"at": self.now, "scores": {"p1": 60, "p2": 35, "wait": 5}}}
+        source, scores = hybrid.score(
+            state, deadline, cache, self.now, Path("."), True, True, self.q
+        )
+        self.assertEqual(scores, {"p1": 60, "p2": 35, "wait": 5})
+        # Race 2: epoch bumped while the scorer is running: old score dropped.
+        calls = []
+
+        def bump(root, snap, until):
+            calls.append(1)
+            hybrid.reset_rule_cache(cache)
+            return {"p1": 60, "p2": 35, "wait": 5}
+
+        with patch.object(hybrid.decision, "request", side_effect=bump):
+            source, scores = hybrid.score(
+                state, deadline, {}, self.now, Path("."), True, True, self.q
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(scores, {})
+        self.assertNotIn("缓存", source)
+        # Race 3: kill switch turned on then off during scoring: epoch still moved.
+        def toggle(root, snap, until):
+            hybrid.set_kill_switch(True)
+            hybrid.set_kill_switch(False)
+            return {"p1": 60, "p2": 35, "wait": 5}
+
+        fresh = {}
+        with patch.object(hybrid.decision, "request", side_effect=toggle):
+            source, scores = hybrid.score(
+                state, deadline, fresh, self.now, Path("."), True, True, self.q
+            )
+        self.assertEqual(scores, {})
+        self.assertEqual(fresh, {})
+        # Race 4: kill switch enabled between miss and external scorer call.
+        calls = []
+
+        def kill_then_call(root, snap, until):
+            calls.append(1)
+            return {"p1": 60, "p2": 35, "wait": 5}
+
+        cache3 = {}
+        with (
+            patch.object(
+                hybrid,
+                "_read_cache_locked",
+                side_effect=lambda *a, **k: hybrid.set_kill_switch(True) and None,
+            ),
+            patch.object(hybrid.decision, "request", side_effect=kill_then_call),
+        ):
+            source, scores = hybrid.score(
+                state, deadline, cache3, self.now, Path("."), True, True, self.q
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual(scores, {})
+        self.assertEqual(cache3, {})
+        hybrid.set_kill_switch(False)
+
+    def test_b1b_anonymous_text_isolation(self):
+        state_a, _ = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现功能甲"
+        )
+        state_b, _ = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现功能乙"
+        )
+        self.assertNotEqual(
+            hybrid.fingerprint(state_a, self.q), hybrid.fingerprint(state_b, self.q)
+        )
+
+    def test_b2a_persistent_history_shuffle_stable(self):
+        rows = []
+        for i in range(31):
+            rows.append(
+                {
+                    "kind": "build",
+                    "size": "medium",
+                    "model": hybrid.ASTRA,
+                    "pool": "codex",
+                    "effort": "persistent",
+                    "result": "pass",
+                    "reworks": i % 3,
+                    "end": 100,
+                    "active_seconds": 900 + i,
+                    "pool_draw_pp": 20 + (i % 7),
+                    "week_pp": 6 + (i % 4),
+                    "short_pp": 10 + (i % 4),
+                    "task": f"p{i:02d}",
+                }
+            )
+        forward = hybrid.persistent_prior(rows, "medium", 4.0)
+        backward = hybrid.persistent_prior(list(reversed(rows)), "medium", 4.0)
+        self.assertEqual(forward, backward)
+        import random
+
+        rng = random.Random(7)
+        for _ in range(128):
+            shuffled = list(rows)
+            rng.shuffle(shuffled)
+            self.assertEqual(hybrid.persistent_prior(shuffled, "medium", 4.0), forward)
+
+    def test_b2b_rule_budget_none_does_not_drift_with_history(self):
+        self.q["codex"]["short"] = 12
+        self.profile["outcomes"] = self.history_rows()
+        for row in self.profile["outcomes"]:
+            row["short_pp"] = 0
+        base, _ = hybrid.build(
+            self.screen, self.inv, self.q, self.now, self.profile, "实现常规功能"
+        )
+        base_parts = [
+            p["parts"][0]
+            for p in base["options"]
+            if p["parts"][0]["model"] == hybrid.ASTRA
+        ]
+        self.assertTrue(base_parts)
+        drifted = copy.deepcopy(self.profile)
+        for row in drifted["outcomes"]:
+            row["short_pp"] = 5
+        other, _ = hybrid.build(
+            self.screen, self.inv, self.q, self.now, drifted, "实现常规功能"
+        )
+        other_parts = [
+            p["parts"][0]
+            for p in other["options"]
+            if p["parts"][0]["model"] == hybrid.ASTRA
+        ]
+        self.assertEqual(
+            [r["rule_base_points"] for r in base_parts],
+            [r["rule_base_points"] for r in other_parts],
+        )
+        # Pure rule budget below threshold: history short_pp must not rescue it.
+        self.q["codex"]["short"] = 9
+        starved, _ = hybrid.build(
+            self.screen, self.inv, self.q, self.now, drifted, "实现常规功能"
+        )
+        self.assertFalse(
+            starved
+            and any(
+                p["parts"][0]["model"] == hybrid.ASTRA
+                and p["parts"][0]["scope"] == "full"
+                for p in starved["options"]
+            )
+        )
+
+    def test_b3a_strict_shortfall_and_selected_consistency(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        plans = self.compare()["plans"]
+        for bad in (
+            True, False, None, "2", "false", [], {}, 0.9, -1, float("nan"), float("inf")
+        ):
+            with self.subTest(shortfall=bad):
+                with self.assertRaises(ValueError):
+                    dr.build(**base, admission_status="rejected", shortfall=bad)
+        with self.assertRaises(ValueError):
+            dr.build(**base, admission_status="admitted", shortfall=2)
+        with self.assertRaises(ValueError):
+            dr.from_route(
+                {"selection": {"status": "ok", "selected": "false", "candidates": plans}},
+                **base,
+            )
+        with self.assertRaises(ValueError):
+            dr.from_route(
+                {
+                    "selection": {
+                        "status": "ok",
+                        "shortfall": 0,
+                        "selected": [{"id": "p999"}],
+                        "candidates": plans,
+                    }
+                },
+                **base,
+            )
+
+    def test_b3b_snapshot_markers_survive_kill_switch_toggle(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        snapshot = {
+            "status": "wait",
+            "candidates": [],
+            "rule_version": hybrid.RULE_VERSION,
+            "deterministic_only": True,
+            "kill_switch": True,
+        }
+        # Closing the kill switch later must not rewrite recorded history.
+        receipt = dr.from_route({"selection": snapshot}, **base)
+        blockers = " ".join(receipt["decision"]["execution_blockers"])
+        self.assertIn("kill_switch=on", blockers)
+        self.assertIn("deterministic_only=true", blockers)
+        row = route_log.record(
+            {"kind": "build", "selection": snapshot}, {}, None, self.q, self.now, 1, "request"
+        )
+        self.assertTrue(row["kill_switch"])
+        self.assertTrue(row["deterministic"])
+        with self.assertRaises(ValueError):
+            dr.build(
+                **base,
+                deterministic=True,
+                kill_switch=False,
+                execution_blockers=["kill_switch=on"],
+            )
+        with self.assertRaises(ValueError):
+            dr.from_route(
+                {
+                    "selection": {
+                        "status": "wait",
+                        "candidates": [],
+                        "deterministic": False,
+                        "deterministic_only": True,
+                    }
+                },
+                **base,
+            )
+
+    def test_b3c_recursive_paths_credentials_surrogates_and_route_log(self):
+        base = dict(
+            project_id="proj-synthetic-alpha",
+            run_id="run-synthetic-0001",
+            task_id="task-synthetic-0001",
+            dispatch_id="dispatch-synthetic-0001",
+            issued_at="2027-01-15T11:00:00Z",
+            expires_at="2027-01-15T13:00:00Z",
+        )
+        for leak in (
+            "/mnt/private/notes.md",
+            "/data/exports/raw.csv",
+            r"\\host\share\file.txt",
+            "//host/share/file.txt",
+            "sk-proj-abcdefgh12345678",
+            "sk-ant-abcdefgh12345678",
+            "ghp_abcdefgh12345678",
+            "C:\\Users\\demo\\a.txt",
+            "\ud800",
+        ):
+            with self.subTest(leak=leak):
+                with self.assertRaises(ValueError):
+                    dr.build(**base, refusal_detail=leak)
+        with self.assertRaises(ValueError):
+            dr.build(**{**base, "issued_at": "2027-01-15T11:00:00+99:99"})
+        row = route_log.record(
+            {
+                "kind": "build",
+                "selection": {
+                    "status": "wait",
+                    "candidates": [],
+                    "reason": "/mnt/private/notes.md",
+                    "planning": {"ranked": [{"note": "sk-proj-abcdefgh12345678"}]},
+                },
+            },
+            {},
+            None,
+            self.q,
+            self.now,
+            1,
+            "request",
+        )
+        self.assertIsNone(row.get("reason"))
+        self.assertIsNone(row["planning"]["ranked"][0]["note"])
+        self.assertFalse(
+            any(dr.unsafe_string(v) for _, v in dr._strings(row) if isinstance(v, str))
+        )
+
     def test_b2_persistent_floor_short_window_and_rule_baseline(self):
         self.q["codex"]["short"] = 24
         self.q["codex"]["short_reset"] = self.now + 8000
@@ -843,14 +1121,27 @@ for raw in json.loads(sys.stdin.read()):
     out.append({"main": main_errors, "draft": schema_errors, "verify": verify})
 print(json.dumps(out))
 '''
+        import os
         import subprocess
 
-        repo = Path(__file__).resolve().parents[2]
+        # Local self-check always runs, even in a git archive export.
+        for receipt in receipts:
+            self.assertEqual(dr.errors(receipt), [])
+            self.assertFalse(receipt["decision"]["execution_allowed"])
+        repo = Path(
+            os.environ.get("AGENTOS_MAIN_REPO")
+            or str(Path(__file__).resolve().parents[2])
+        )
         files = (
             "tests/contracts/decision_receipt/validator.py",
             "docs/contracts/common/correlation-v1.schema.json",
             "docs/contracts/decision-receipt/v1/decision-receipt.v1.schema.json",
         )
+        has_git = (repo / ".git").exists()
+        if not has_git and not os.environ.get("AGENTOS_MAIN_REPO"):
+            return
+        if not has_git:
+            self.skipTest("main repo checkout missing for cross-validation")
         with tempfile.TemporaryDirectory() as tmp:
             check_root = Path(tmp)
             for rel in files:

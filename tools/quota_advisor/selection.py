@@ -385,6 +385,9 @@ def recommend(
         "generator": "本地",
         "judge": "未请求",
         "shortfall": request["count"],
+        "rule_version": hybrid.RULE_VERSION,
+        "deterministic_only": hybrid.deterministic_state(None),
+        "kill_switch": hybrid.kill_switch_active(),
     }
 
     def stop(reason):

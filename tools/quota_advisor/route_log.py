@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from statistics import median
 
+import decision_receipt as dr
 import hybrid
 import outcomes
 import planning
@@ -93,6 +94,27 @@ def arguments(parser):
     parser.add_argument("--status", choices=STATUS)
 
 
+ROW_FIELDS = (
+    "at", "origin", "version", "kind", "size", "priority", "mode", "status",
+    "selected", "options", "baseline", "judge", "reason", "duration_ms", "tags",
+    "axes", "blocked", "rule_version", "deterministic", "kill_switch", "quota",
+    "task_key", "count", "strategy", "generator", "proposed_axes", "shortfall",
+    "alternate", "solo_after_loss", "wait", "generation_note", "panel",
+    "planning",
+)
+
+
+def _scrub(value):
+    """Recursive privacy review for every persisted string."""
+    if isinstance(value, str):
+        return None if dr.unsafe_string(value) else value
+    if isinstance(value, list):
+        return [_scrub(v) for v in value if not isinstance(v, str) or not dr.unsafe_string(v)]
+    if isinstance(value, dict):
+        return {str(k): _scrub(v) for k, v in value.items()}
+    return value
+
+
 def compact(obj, keys):
     return {k: obj[k] for k in keys if obj.get(k) is not None}
 
@@ -119,25 +141,41 @@ def parse_label(label):
 
 
 def rule_markers(snapshot, selection_result, hybrid_result):
-    """Always record rule version and deterministic/kill-switch state."""
-    sources = (snapshot, selection_result, hybrid_result)
+    """Record rule version and deterministic/kill-switch state from snapshots.
+
+    Selection snapshots are written at decision time; a later kill-switch
+    toggle must not rewrite history. Contradictory snapshots fail closed.
+    """
+    sources = (selection_result, hybrid_result, snapshot)
     found = {}
     for source in sources:
         if not isinstance(source, dict):
             continue
-        for key in ("rule_version", "deterministic", "kill_switch"):
+        for key in ("rule_version", "deterministic", "deterministic_only", "kill_switch"):
             if key not in found and source.get(key) is not None:
                 found[key] = source[key]
-    active = hybrid.kill_switch_active()
-    kill = found.get("kill_switch")
-    kill = kill if isinstance(kill, bool) else active
-    kill = kill or active
-    det = found.get("deterministic")
-    det = det if isinstance(det, bool) else kill
-    det = det or kill
     version = found.get("rule_version")
-    if not isinstance(version, str) or not version:
+    if version is None:
         version = hybrid.RULE_VERSION
+    if isinstance(version, bool) or not isinstance(version, str) or not version:
+        raise ValueError("invalid rule_version")
+    kill = found.get("kill_switch")
+    det = found.get("deterministic")
+    det_only = found.get("deterministic_only")
+    if kill is not None and not isinstance(kill, bool):
+        raise ValueError("invalid kill_switch")
+    if det is not None and not isinstance(det, bool):
+        raise ValueError("invalid deterministic")
+    if det_only is not None and not isinstance(det_only, bool):
+        raise ValueError("invalid deterministic_only")
+    if det is not None and det_only is not None and det != det_only:
+        raise ValueError("conflicting deterministic markers")
+    if kill is True and (det is False or det_only is False):
+        raise ValueError("conflicting kill_switch/deterministic markers")
+    active = hybrid.kill_switch_active()
+    snapshot_det = det if det is not None else det_only
+    kill = active if kill is None else kill
+    det = (snapshot_det if snapshot_det is not None else active) or kill
     return {
         "rule_version": version,
         "deterministic": det,
@@ -228,7 +266,8 @@ def record(result, task, args, q, at, elapsed, origin):
     }
     if task.get("id") and task.get("project"):
         row["task_key"] = outcomes.key(task)
-    return row
+    # Explicit whitelist projection plus recursive privacy/path/credential scan.
+    return _scrub({k: row[k] for k in ROW_FIELDS if k in row})
 
 
 def selected(row):

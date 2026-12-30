@@ -1,5 +1,6 @@
 """Shadow routing. This module has no dispatch or execution interface."""
 
+import collections
 import hashlib
 import json
 import math
@@ -23,7 +24,9 @@ RULE_VERSION = "quota-advisor-rules/1"
 _CACHE_LOCK = threading.RLock()
 _KILL_SWITCH = {"enabled": False}
 _CACHE_EPOCH = {"value": 0}
-_CACHES = []
+# Bounded registry of recently used score caches (dicts are not weakref-able).
+_CACHES = collections.OrderedDict()
+_CACHE_LIMIT = 16
 
 
 def cache_epoch():
@@ -32,8 +35,21 @@ def cache_epoch():
 
 
 def _register_cache(cache):
-    if isinstance(cache, dict) and not any(c is cache for c in _CACHES):
-        _CACHES.append(cache)
+    if isinstance(cache, dict):
+        ident = id(cache)
+        _CACHES[ident] = cache
+        _CACHES.move_to_end(ident)
+        while len(_CACHES) > _CACHE_LIMIT:
+            _CACHES.popitem(last=False)
+
+
+def _bump_and_clear():
+    """Caller must hold _CACHE_LOCK: invalidate epoch and every known cache."""
+    _CACHE_EPOCH["value"] += 1
+    for known in list(_CACHES.values()):
+        if isinstance(known, dict):
+            known.clear()
+    _CACHES.clear()
 
 
 def reset_rule_cache(cache):
@@ -42,9 +58,7 @@ def reset_rule_cache(cache):
         dropped = len(cache) if isinstance(cache, dict) else 0
         if isinstance(cache, dict):
             cache.clear()
-        for known in _CACHES:
-            if isinstance(known, dict):
-                known.clear()
+        _bump_and_clear()
         return dropped
 
 
@@ -52,12 +66,9 @@ def set_kill_switch(enabled, cache=None):
     """Toggle the one-key rollback switch; every toggle bumps cache epoch."""
     with _CACHE_LOCK:
         _KILL_SWITCH["enabled"] = bool(enabled)
-        _CACHE_EPOCH["value"] += 1
         if isinstance(cache, dict):
             cache.clear()
-        for known in _CACHES:
-            if isinstance(known, dict):
-                known.clear()
+        _bump_and_clear()
         return _KILL_SWITCH["enabled"]
 
 
@@ -219,12 +230,20 @@ def budget(info, client, cost, priority, short_cost=None, *, flex=False):
     return {"projected": left, "pace_margin": round(pace, 2)}
 
 
+def _row_order(r):
+    """Full deterministic secondary key: equal-end rows never depend on input order."""
+    return (
+        r.get("end") or 0,
+        json.dumps(r, sort_keys=True, ensure_ascii=False, default=str),
+    )
+
+
 def persistent_prior(rows, size, base, tags=()):
     # Window movement may include other activity. It can raise a reserve,
     # never establish task spend or reduce the uncalibrated floor.
     draws = [
         number(r["pool_draw_pp"], 100)
-        for r in sorted(rows, key=lambda x: x.get("end") or 0, reverse=True)
+        for r in sorted(rows, key=_row_order, reverse=True)
         if r.get("size") == size
         and outcomes.same_focus(r, tags)
         and r.get("model") == ASTRA
@@ -259,11 +278,14 @@ def can_sustain(info, projected):
 
 
 def finite_score(value):
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    """Finite bounded number; huge ints never raise OverflowError."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= 10**12
+    if isinstance(value, float):
+        return math.isfinite(value) and abs(value) <= 1e12
+    return False
 
 
 def fit_for(model, axes):
@@ -273,7 +295,10 @@ def fit_for(model, axes):
     values = [model["scores"][a] for a in axes]
     if not all(finite_score(v) for v in values):
         return None
-    return sum(values) / len(values)
+    total = sum(values)
+    if not math.isfinite(total):
+        return None
+    return total / len(values)
 
 
 def local_points(fit, margin, delta=0, *, sustained=False, continuity=False):
@@ -805,11 +830,9 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
                     rule_cost * 2 if "short" in pools[k] else None,
                     flex=flexible,
                 )
-                rule_margin = (
-                    rule_budget["pace_margin"]
-                    if rule_budget
-                    else b["pace_margin"]
-                )
+                # Never fall back to history-calibrated margin when the pure
+                # rule budget fails: that would leak history into base points.
+                rule_margin = rule_budget["pace_margin"] if rule_budget else -100.0
                 comps = rule_components(
                     fit,
                     rule_margin,
@@ -1001,6 +1024,9 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
             "project": screen.get("project"),
             "task": screen.get("task"),
             "id": screen.get("id"),
+            "anonymous_text": hashlib.sha256(
+                " ".join((text or "").split()).encode("utf-8", "replace")
+            ).hexdigest(),
         },
     )
     if screen.get("assessment"):
@@ -1023,18 +1049,30 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
     return state, deadline
 
 
+def task_identity(state):
+    """Normalized explicit task identity; anonymous tasks isolate by text hash."""
+    ident = getattr(state, "task_identity", None) or {}
+    task = state.get("task") or {}
+    project = ident.get("project") or task.get("project")
+    task_id = ident.get("task") or task.get("task") or ident.get("id") or task.get("id")
+    if project or task_id:
+        return (project, task_id)
+    text_hash = ident.get("anonymous_text")
+    if text_hash:
+        return ("anonymous", text_hash)
+    return ("anonymous", _canonical_json(task))
+
+
 def fingerprint(state, q):
     # The binding, eligibility and all windows are rechecked on every cache hit.
+    ident = task_identity(state)
     task = state["task"]
-    ident = getattr(state, "task_identity", None) or {}
     key = [
         state.get("rule_version", RULE_VERSION),
         cache_epoch(),
         bool(state.get("deterministic")),
         kill_switch_active(),
-        ident.get("project", task.get("project")),
-        ident.get("task", task.get("task")),
-        ident.get("id", task.get("id")),
+        ident if ident is not None else ["anonymous", _canonical_json(task)],
         "vela-planning-v2"
         if any(r["client"] == "vela" for p in state["options"] for r in p["parts"])
         else "strong-first-v1",
@@ -1073,32 +1111,61 @@ def fingerprint(state, q):
         ],
     ]
     return hashlib.sha256(
-        json.dumps(key, sort_keys=True, allow_nan=False).encode()
+        _canonical_json(key).encode("utf-8")
     ).hexdigest()
 
 
-def _cached_scores(cache, key, now, ids):
-    """Return a defensive copy of a valid cache entry, or None."""
-    with _CACHE_LOCK:
-        if not isinstance(cache, dict):
+def _canonical_json(value):
+    """Deterministic JSON safe for huge ints, non-finite floats and odd types."""
+    try:
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+    except (ValueError, TypeError, OverflowError):
+        return json.dumps(
+            _sanitize_for_json(value), sort_keys=True, allow_nan=False
+        )
+
+
+def _sanitize_for_json(value, depth=0):
+    if depth > 12:
+        return "<depth>"
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, (int, float)):
+        return value if finite_score(value) else repr(value)
+    if isinstance(value, dict):
+        return {
+            str(k): _sanitize_for_json(v, depth + 1) for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_sanitize_for_json(v, depth + 1) for v in value]
+    return repr(value)
+
+
+def _valid_scores(raw, ids):
+    if not isinstance(raw, dict) or set(raw) != ids:
+        return None
+    scores = {}
+    for name, value in raw.items():
+        if not finite_score(value) or not 0 <= value <= 100:
             return None
-        hit = cache.get(key)
-        if not isinstance(hit, dict):
-            return None
-        at = hit.get("at")
-        if not finite_score(at) or not 0 <= now - at < 600:
-            return None
-        raw = hit.get("scores")
-        if not isinstance(raw, dict) or set(raw) != ids:
-            return None
-        scores = {}
-        for name, value in raw.items():
-            if not finite_score(value) or not 0 <= value <= 100:
-                return None
-            scores[name] = value
-        if abs(sum(scores.values()) - 100) >= 1:
-            return None
-        return dict(scores)
+        scores[name] = value
+    total = sum(scores.values())
+    if not math.isfinite(total) or abs(total - 100) >= 1:
+        return None
+    return dict(scores)
+
+
+def _read_cache_locked(cache, key, now, ids):
+    """Caller holds _CACHE_LOCK. Return a defensive copy of a valid entry."""
+    if not isinstance(cache, dict):
+        return None
+    hit = cache.get(key)
+    if not isinstance(hit, dict):
+        return None
+    at = hit.get("at")
+    if not finite_score(at) or not 0 <= now - at < 600:
+        return None
+    return _valid_scores(hit.get("scores"), ids)
 
 
 def _cache_at(cache, key):
@@ -1111,23 +1178,35 @@ def _cache_at(cache, key):
         return None
 
 
-def _store_scores(cache, key, entry, start_epoch):
-    """Write back only while still non-deterministic and on the same epoch."""
-    with _CACHE_LOCK:
-        if kill_switch_active() or _CACHE_EPOCH["value"] != start_epoch:
-            return False
-        if isinstance(cache, dict):
-            _register_cache(cache)
-            cache[key] = entry
-        return True
+def _epoch_current_locked(start_epoch, state):
+    """Caller holds _CACHE_LOCK: still non-deterministic on the same epoch."""
+    return (
+        not _KILL_SWITCH["enabled"]
+        and not state.get("deterministic")
+        and _CACHE_EPOCH["value"] == start_epoch
+    )
 
 
 def score(state, deadline, cache, now, root, allow, force, q):
-    if state.get("deterministic") or kill_switch_active():
-        # Deterministic and kill-switch states never read, write or trust the
-        # score cache and never call the external scorer.
-        return "确定性规则 · 未评分", {}
     options = state["options"]
+    ids = {p["id"] for p in options} | {"wait"}
+    # Anonymous tasks are isolated by normalized task-text hash in fingerprint().
+    key = fingerprint(state, q)
+    with _CACHE_LOCK:
+        start_epoch = _CACHE_EPOCH["value"]
+        if state.get("deterministic") or _KILL_SWITCH["enabled"]:
+            # Deterministic and kill-switch states never read, write or trust
+            # the score cache and never call the external scorer.
+            return "确定性规则 · 未评分", {}
+        cached = _read_cache_locked(cache, key, now, ids)
+        if cached is not None and not _epoch_current_locked(start_epoch, state):
+            cached = None
+    if cached is not None:
+        # Re-verify under lock after copying the snapshot before publishing.
+        with _CACHE_LOCK:
+            if not _epoch_current_locked(start_epoch, state):
+                return "确定性规则 · 未评分", {}
+        return "D1.3 Ultra · 缓存", cached
     ranks = sorted([x["local"] for x in options], reverse=True)
     close = len(ranks) > 1 and round(ranks[0] - ranks[1], 2) <= 2
     # Request an independent ranking when budgets or experience overturn
@@ -1151,26 +1230,28 @@ def score(state, deadline, cache, now, root, allow, force, q):
             & set(state["task"]["tags"])
         )
     ) or any(len(p["parts"]) > 1 for p in options)
-    key = fingerprint(state, q)
-    ids = {p["id"] for p in options} | {"wait"}
-    cached = _cached_scores(cache, key, now, ids)
-    if cached is not None:
-        return "D1.3 Ultra · 缓存", cached
     if len(options) < 2 or not (force or close or complex_task or conflict):
         return "本地快速判断", {}
     if not allow:
         return "本地预估 · 可请求评分", {}
     if deadline - now < 12:
         return "快照将到期 · 未请求评分", {}
-    start_epoch = cache_epoch()
+    with _CACHE_LOCK:
+        if not _epoch_current_locked(start_epoch, state):
+            return "确定性规则 · 未评分", {}
     try:
         scores = decision.request(root, state, deadline)
         if time.time() >= deadline:
             return "评分到达时快照已失效", {}
-        if kill_switch_active() or state.get("deterministic"):
-            return "确定性规则 · 未评分", {}
-        if not _store_scores(cache, key, {"at": now, "scores": scores}, start_epoch):
-            return "确定性规则 · 未评分", {}
+        with _CACHE_LOCK:
+            if not _epoch_current_locked(start_epoch, state):
+                return "确定性规则 · 未评分", {}
+            if (
+                isinstance(cache, dict)
+                and _valid_scores(scores, ids) is not None
+            ):
+                _register_cache(cache)
+                cache[key] = {"at": now, "scores": dict(scores)}
         return "D1.3 Ultra", scores
     except Exception:  # noqa: BLE001 - never surface gateway payloads or credentials
         return "评分不可用 · 本地预估", {}
