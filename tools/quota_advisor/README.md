@@ -562,3 +562,48 @@ to perform that action or access the project. Require per-seat authorization,
 isolated copies, no shared history, validated subscription limits, no paid
 fallback or retries. Missing visual proof excludes visual work. Do not
 treat a method seat as visual. Do not count same-vendor seats as extra votes.
+
+### Scoped strong-first recommendations
+
+The five projects in `plan_only.PROJECTS` use `strong_first_then_unlimited`
+on the native route path, except for panels. Ranking stays local even with
+`--decide`. The existing role, task, exact model, effort, recusal and budget
+checks apply. Full Codex and AGY subscription choices rank ahead of eligible
+Ultra choices. Go window observations never grant a seat. Explicit Vela
+requests cannot substitute for a verified OMP seat in this scope.
+
+The optional top-level object in the private routing profile looks like this.
+The example fixes the round for replay and quarantines one model.
+
+```json
+{
+  "strong_first_then_unlimited": {
+    "order": ["deepseek-v4.1-flash-1214", "minimax-m4", "glm-5.4"],
+    "round": 0,
+    "health": {"minimax-m4": "sse_error"}
+  }
+}
+```
+
+The order must be a permutation of the three IDs. The start advances by
+`round % 3` positions before filtering. Omit the nonnegative integer round
+to use UTC epoch seconds divided into 120-second intervals. An absent health
+entry means no local hold. Use `disabled`, `degraded`, `circuit_open`,
+`backoff`, `sse_error` or an object with one integer `cooldown_until`
+(Unix seconds). Clear a hold with `healthy` after verification. Unknown
+states block the model. No polling or automatic recovery probe occurs.
+
+A trusted runtime can advertise additional concurrently bound exact OMP
+identifiers in `binding.alternate_models`. Without this list only the active
+binding can qualify. Each additional binding needs its own profile match,
+current pin, billing contract and exhaustive route proof. The active binding
+must pass local enrollment and both proofs first. Account, workspace,
+credential generation, endpoint, pool and policy version must match across
+the round. No adapter is installed by this policy. Neither the profile nor a
+cached preview can mint a proof.
+
+Inspect `degradation_tier`, `degradation_reasons`, `go_windows`,
+`go_pool_status`, `unlimited_order` and `unlimited_skipped` in both selection
+and planning. The order lists independently admissible choices for a new
+recommendation. Never replay a request or change a live binding from this
+list. Execution stays disabled.

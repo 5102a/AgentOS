@@ -2,6 +2,7 @@
 
 import re
 
+import degradation
 import hybrid
 import jury
 import plan_only
@@ -193,16 +194,18 @@ def advice(
         "admission_status": chosen["status"],
         "admission_shortfall": chosen["shortfall"],
     }
+    chain = chosen.get("degradation_policy") == degradation.POLICY
+    if chain:
+        p.update({k: chosen[k] for k in degradation.empty()})
     if packet_result is not None:
         p["packet"] = packet_result
         seeds = packet_result["seats"]
     else:
         seeds = [r for plan in chosen["selected"] for r in plan["parts"]]
     project = task.get("project") or args.project
-    # Development seats of the five OpenDesign projects are admitted through
-    # plan_only's closed set. Independent review seats and isolated packets keep
-    # their own cross-vendor rules and are never gated by the dev whitelist.
-    dev = (
+    # The scoped chain also rechecks screen-approved review seats. Panels
+    # and isolated packets use the existing independent vendor policy.
+    dev = chain or (
         plan_only.scoped(project)
         and not panel
         and packet_result is None
@@ -211,7 +214,8 @@ def advice(
     if dev:
         admitted, seats = [], []
         for r in seeds:
-            row = project_route.admit_seat(project, r, inv, q, now)
+            check = degradation.admit if chain else project_route.admit_seat
+            row = check(project, r, inv, q, now)
             seats.append(row)
             if row["stage"] == "admitted":
                 admitted.append(r)

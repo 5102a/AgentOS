@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cost_meter
+import degradation
 import gemini_meter
 import hybrid
 import jury
@@ -101,6 +102,11 @@ def inventory(config, root, *, source=None):
         clients[name] = {
             "model": model,
             "effort": binding.get("effort"),
+            **(
+                {"alternate_models": binding.get("alternate_models", [])}
+                if name == "omp"
+                else {}
+            ),
             **(
                 {"channel": binding["channel"]}
                 if name == "omp" and "channel" in binding
@@ -741,7 +747,8 @@ def calculate(args, root, conf, *, source=None):
         online = args.decide and not (
             args.cached or args.local_only or args.no_score or args.model == "unlisted"
         )
-        if any(b != "通用估算，未检查具体项目" for b in screen["blockers"]):
+        chain = degradation.enabled(advisory, request)
+        if chain or any(b != "通用估算，未检查具体项目" for b in screen["blockers"]):
             online = False
         failure = {
             **request,
@@ -753,8 +760,17 @@ def calculate(args, root, conf, *, source=None):
             "reason": "输入、权限或评分校验失败",
             "execution_allowed": False,
         }
+        if chain:
+            failure.update(degradation.empty())
         try:
             if not profile and request["mode"] != "panel":
+                raise ValueError()
+            if (
+                chain
+                and screen["kind"] == "review"
+                and not jury.author_vendor(args.author, inv)
+            ):
+                failure["reason"] = "原作者厂商无法核实"
                 raise ValueError()
             if request["mode"] == "panel" and request["isolated"]:
                 advisory = jury.blind_fit(advisory, inv, args, q, now)
@@ -866,7 +882,19 @@ def calculate(args, root, conf, *, source=None):
                 root,
                 packet_result,
             )
+            if chain and chosen["selected"]:
+                expected = [r["model"] for p in chosen["selected"] for r in p["parts"]]
+                final = int(time.time())
+                if (
+                    final >= chosen["until"]
+                    or expected != [r["model"] for r in chosen["planning"]["ranked"]]
+                    or not degradation.current(chosen, inv, live, root, profile, final)
+                ):
+                    failure["reason"] = "候选绑定、健康状态或证明已变更"
+                    raise ValueError()
         except Exception:  # noqa: BLE001 - a bad snapshot cannot confer eligibility
+            if chain:
+                chosen = failure
             chosen["planning"] = planning.advice(
                 args,
                 request,

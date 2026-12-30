@@ -3,6 +3,7 @@
 import itertools
 import time
 
+import degradation
 import hybrid
 import jury
 import plan_only
@@ -396,6 +397,14 @@ def recommend(
         report["execution_allowed"] = False
         report["od_errors"] = dict(inv.get("od_errors", {}))
 
+    chain = degradation.enabled(screen, request) and (
+        "od_index" in inv or inv.get("error")
+    )
+    if chain:
+        report.update(degradation.empty())
+        online = False
+        screen = {**screen, "vela_allowed": False}
+
     def stop(reason):
         return {**report, "reason": reason}
 
@@ -410,14 +419,22 @@ def recommend(
     report["features"] = {k: state["task"][k] for k in ("tags", "axes")}
     report["blocked"] = state["blocked"]
     report["until"] = deadline
-    state["options"] = rank(options(state, request), request, {})[:12]
+    if chain:
+        degradation.prepare(state, screen, inv, q, now, profile, text, focus, report)
+        deadline = report["until"]
+    ranked_options = rank(options(state, request), request, {})
+    if chain:
+        ranked_options.sort(key=lambda plan: degradation.order_key(plan, report))
+    state["options"] = ranked_options[:12]
     plans = state["options"]
     project = screen.get("project")
-    # Development seats of the five OpenDesign projects pass plan_only's closed
-    # admission. A denied seat is dropped, never substituted, filled or paid
-    # for. Independent review seats keep their own cross-vendor rules.
-    if plan_only.scoped(project) and screen.get("kind") != "review":
-        plans, seats = project_route.admit_plans(project, plans, inv, q, now)
+    # Native subscription seats have already passed screening and budgeting.
+    # Each OMP seat still needs its own complete plan_only admission.
+    if chain or (plan_only.scoped(project) and screen.get("kind") != "review"):
+        if chain:
+            plans, seats = degradation.admit_plans(project, plans, inv, q, now)
+        else:
+            plans, seats = project_route.admit_plans(project, plans, inv, q, now)
         state["options"] = plans
         report["admission"] = {
             "project": project,
@@ -513,17 +530,24 @@ def recommend(
         request,
         scores,
     )
+    if chain:
+        ranked.sort(key=lambda plan: degradation.order_key(plan, report))
     for plan in ranked:
         plan["preference"] = scores.get(plan["id"])
     if "admission" in report:
-        valid, seats = project_route.admit_plans(
-            project, ranked, inv, q, int(time.time())
-        )
+        check = degradation.admit_plans if chain else project_route.admit_plans
+        valid, seats = check(project, ranked, inv, q, int(time.time()))
         if len(valid) != len(ranked):
             denied = [r for r in seats if r["stage"] == "denied"]
             report["admission"].update(seats=seats, denied=denied)
             return stop("准入复核失败 · " + denied[0]["reason"])
     selected, reason = choose(ranked, request, scores)
+    if chain and selected:
+        report["degradation_tier"] = (
+            "unlimited_fallback"
+            if selected[0]["parts"][0]["client"] == "omp"
+            else "strong"
+        )
     count = (
         sum(len(p["parts"]) for p in selected)
         if request["mode"] == "team"

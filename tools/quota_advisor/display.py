@@ -95,6 +95,19 @@ def summary(data):
         lines.append(
             f"{data['label']} · {MODES[x['mode']]} · {STRATEGIES[x['strategy']]} · {x['reason']}"
         )
+        if "degradation_tier" in x:
+            lines.append(
+                "路由层级 · "
+                + x["degradation_tier"]
+                + " · Go 窗口 "
+                + x["go_pool_status"]
+            )
+            for slot, reason in x["degradation_reasons"].items():
+                lines.append(f"{slot} · {reason}")
+            if x["unlimited_order"]:
+                lines.append(
+                    "无限池候选顺序（仅推荐） · " + " → ".join(x["unlimited_order"])
+                )
         for seat in x.get("admission", {}).get("seats", []):
             if seat.get("source"):
                 lines.append(

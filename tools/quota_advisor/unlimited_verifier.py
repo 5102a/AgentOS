@@ -166,7 +166,7 @@ def verify_route(pin, route, now):
     return len(paths)
 
 
-def issue(source, model, now):
+def _issue(source, model, now):
     require(source is not None, "缺计费证明与路由证明")
 
     def read():
@@ -210,23 +210,32 @@ def issue(source, model, now):
     )
     reason = decision(row, proof.model, now, proof)
     require(not reason, reason)
-    return row, proof, route["channel"]
+    # Never splice another account, generation, policy or endpoint into a round.
+    cohort = digest({k: pin[k] for k in TARGET - {"client_binding", "exact_model"}})
+    return row, proof, route["channel"], cohort
+
+
+def issue(source, model, now):
+    """Preserve the single-binding verifier interface."""
+    return _issue(source, model, now)[:3]
 
 
 def attach(inv, source, now):
     """Index all models independently. Expose only the exact active binding."""
     client = inv["clients"].get("omp", {})
     index, errors = {}, {}
+    inv["od_cohorts"] = {}
     inv.update(od_index=index, od_errors=errors, od_routes={})
     for model in UNLIMITED:
         try:
-            row, proof, channel = issue(source, model, now)
+            row, proof, channel, cohort = _issue(source, model, now)
         except Denied as exc:
             errors[model] = str(exc)
             continue
         except Exception:
             errors[model] = "受信证明读取或格式异常"
             continue
+        inv["od_cohorts"][model] = cohort
         index["omp", model, proof.policy_version] = (row, proof)
         if client.get("matches") is True and client.get("model") == proof.model:
             if "channel" in client and (
