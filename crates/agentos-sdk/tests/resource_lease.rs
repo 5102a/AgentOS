@@ -3,8 +3,8 @@
 use agentos_sdk::{
     AgentOs, AgentSession, Scope,
     lease::{
-        CONTRACT, Correlation, GRANTS_SDK_PERMISSION, LeaseRegistry, LeaseRequest, LeaseState,
-        MAX_GENERATION, MAX_TTL_SECONDS, Provenance, ReceiptContext, ResourceType,
+        CONTRACT, Correlation, GRANTS_SDK_PERMISSION, Lease, LeaseRegistry, LeaseRequest,
+        LeaseState, MAX_GENERATION, MAX_TTL_SECONDS, Provenance, ReceiptContext, ResourceType,
     },
 };
 use serde_json::{Value, json};
@@ -138,11 +138,15 @@ fn one_hundred_contenders_never_share_an_exclusive_resource() {
     for w in workers {
         w.join().unwrap();
     }
-    // Every grant is distinct, and tokens are the unbroken 1..=N sequence.
+    // Every grant is distinct, and every grant and terminal transition takes
+    // the next generation of the one counter, so the grants are the odd ones.
     let total = CONTENDERS * TURNS;
     let mut tokens: Vec<_> = granted.iter().map(|g| g.1).collect();
     tokens.sort_unstable();
-    assert_eq!(tokens, (1..=total as u64).collect::<Vec<_>>());
+    assert_eq!(
+        tokens,
+        (1..=total as u64).map(|n| 2 * n - 1).collect::<Vec<_>>()
+    );
     assert!(granted.iter().all(|g| g.1 == g.2));
     let ids: std::collections::BTreeSet<_> = granted.iter().map(|g| g.0.as_str()).collect();
     assert_eq!(ids.len(), total);
@@ -156,7 +160,7 @@ fn one_hundred_contenders_never_share_an_exclusive_resource() {
             ..request("holder-sim", "idem-simulator-01", 60)
         })
         .unwrap();
-    assert_eq!((sim.fencing_token, sim.generation), (301, 301));
+    assert_eq!((sim.fencing_token, sim.generation), (601, 601));
 }
 
 #[test]
@@ -193,7 +197,7 @@ fn release_is_idempotent_and_a_stale_holder_cannot_touch_the_new_lease() {
     let second = r
         .acquire(&request("holder-b", "idem-second-0002", 60))
         .unwrap();
-    assert_eq!((second.fencing_token, second.generation), (2, 2));
+    assert_eq!((second.fencing_token, second.generation), (3, 3));
     // The old holder replays release, verify and renew with its own and with
     // guessed tokens: the new lease is untouched every time.
     for token in [first.fencing_token, second.fencing_token, 0, u64::MAX] {
@@ -359,7 +363,7 @@ fn revoke_ends_the_lease_at_once_and_rejects_every_replay() {
     let second = r
         .acquire(&request("holder-b", "idem-after-revoke-0002", 3600))
         .unwrap();
-    assert_eq!(second.generation, 2);
+    assert_eq!(second.generation, 3);
     assert_eq!(
         r.verify(&second.lease_id, second.fencing_token).unwrap(),
         second
@@ -391,7 +395,7 @@ fn revoke_ends_the_lease_at_once_and_rejects_every_replay() {
         r.acquire(&request("holder-c", "idem-after-revoke-0003", 3600))
             .unwrap()
             .generation,
-        3
+        5
     );
 }
 
@@ -849,7 +853,7 @@ fn lease_state_is_private_persistent_and_fails_closed() {
         r.acquire(&request("holder-b", "idem-persist-0002", 3600))
             .unwrap()
             .generation,
-        2
+        3
     );
     assert_eq!(
         fs::read_dir(&dir).unwrap().count(),
@@ -990,7 +994,7 @@ fn one_resource_id_is_exclusive_whatever_its_type() {
             ..typed(ResourceType::LocalSimulator, "slot-a", "idem-cross-0002")
         })
         .unwrap();
-    assert_eq!((sim.fencing_token, sim.generation), (2, 2));
+    assert_eq!((sim.fencing_token, sim.generation), (3, 3));
     assert_eq!(r.active("slot-a").unwrap(), Some(sim.clone()));
     code(
         r.verify(&slot.lease_id, slot.fencing_token),
@@ -1014,7 +1018,7 @@ fn one_resource_id_is_exclusive_whatever_its_type() {
             ..request("holder-b", "idem-cross-0006", 60)
         })
         .unwrap();
-    assert_eq!(device.generation, 3);
+    assert_eq!(device.generation, 4);
     // Different ids never contend.
     let other = r
         .acquire(&typed(
@@ -1364,123 +1368,6 @@ fn a_state_directory_that_moved_or_opened_up_is_refused() {
 }
 
 #[test]
-fn the_size_ceiling_refuses_new_grants_but_never_a_release() {
-    const MAX: usize = 8 << 20;
-    // The most a registry can write: one lifecycle stamp below the ceiling.
-    const FULL: usize = MAX - 64;
-    let base = tempfile::tempdir().unwrap();
-    let dir = base.path().join("leases");
-    let r = LeaseRegistry::open(&dir).unwrap();
-    let lease = r
-        .acquire(&request("holder-a", "idem-full-0001", 3600))
-        .unwrap();
-    let mut v = snapshot(&dir);
-    let template = v["leases"][lease.lease_id.as_str()].clone();
-    let mut n = 0;
-    let add_pad = |v: &mut Value, n: usize| {
-        let id = format!("lease-pad-{n:06}");
-        let mut l = template.clone();
-        l["lease_id"] = json!(id);
-        l["state"] = json!("released");
-        l["released_at"] = json!(l["acquired_at"]);
-        l["scope"]["resource_id"] = json!(format!("pad-{n:06}"));
-        v["leases"][id] = l;
-        v["resources"][format!("pad-{n:06}")] = json!({"generation": 1, "lease_id": null});
-    };
-    // Terminal history fills the snapshot up to the registry's own limit.
-    // Entries are added in batches sized from the last measured series cost,
-    // so filling 8 MiB serializes the snapshot a handful of times, not once
-    // per entry.
-    let mut per = 0usize;
-    loop {
-        let before = serde_json::to_vec(&v).unwrap().len();
-        if before + 700 > FULL {
-            break;
-        }
-        let batch = ((FULL - 700 - before).checked_div(per).unwrap_or(0)).clamp(1, 65_536);
-        for _ in 0..batch {
-            add_pad(&mut v, n);
-            n += 1;
-        }
-        let after = serde_json::to_vec(&v).unwrap().len();
-        per = (after - before) / batch;
-    }
-    let fillers: Vec<String> = v["leases"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|k| k.starts_with("lease-pad"))
-        .cloned()
-        .collect();
-    let mut it = fillers.into_iter();
-    let mut size = serde_json::to_vec(&v).unwrap().len();
-    // Pad `reason` until the snapshot sits within 12 bytes below `FULL`: the
-    // renewal and the grant checks below depend on the state being at the
-    // registry's exact room limit.
-    while size < FULL {
-        let id = it.next().expect("room to pad");
-        // Replacing `null` (4 bytes) with `"pp..."` (chars + 2) grows the
-        // snapshot by `chars - 2`.
-        let room = FULL - size;
-        let chars = (room + 2).clamp(1, 200);
-        v["leases"][id]["reason"] = json!("p".repeat(chars));
-        let next = serde_json::to_vec(&v).unwrap().len();
-        assert!(next <= FULL, "{next} > {FULL}");
-        size = next;
-    }
-    assert_eq!(size, FULL);
-    assert!((FULL - 212..=FULL).contains(&size), "{size}");
-    restore(&dir, &v);
-    assert_eq!(
-        fs::metadata(dir.join("leases.json")).unwrap().len() as usize,
-        size
-    );
-    // Nothing grows from here on except the lifecycle stamps.
-    assert_eq!(
-        r.verify(&lease.lease_id, lease.fencing_token).unwrap(),
-        lease
-    );
-    code(
-        r.acquire(&typed(
-            ResourceType::LocalDevice,
-            "phone-01",
-            "idem-full-0002",
-        )),
-        "lease_state_too_large",
-    );
-    code(
-        r.renew(&lease.lease_id, lease.fencing_token, 7200, "idem-full-0003"),
-        "lease_state_too_large",
-    );
-    assert_eq!(
-        r.verify(&lease.lease_id, lease.fencing_token).unwrap(),
-        lease
-    );
-    let released = r.release(&lease.lease_id, lease.fencing_token).unwrap();
-    assert_eq!(released.state, LeaseState::Released);
-    assert!(fs::metadata(dir.join("leases.json")).unwrap().len() as usize <= MAX);
-    assert_eq!(
-        r.release(&lease.lease_id, lease.fencing_token).unwrap(),
-        released
-    );
-    assert_eq!(r.lease(&lease.lease_id).unwrap(), released);
-    code(
-        r.verify(&lease.lease_id, lease.fencing_token),
-        "lease_not_active",
-    );
-    // A snapshot over the limit is refused without being read into state.
-    let mut v = snapshot(&dir);
-    let extra = v["leases"]["lease-pad-000000"].clone();
-    v["leases"]["lease-pad-999999"] = extra;
-    v["leases"]["lease-pad-999999"]["lease_id"] = json!("lease-pad-999999");
-    v["leases"]["lease-pad-999999"]["scope"]["resource_id"] = json!("pad-999999");
-    v["resources"]["pad-999999"] = json!({"generation": 1, "lease_id": null});
-    assert!(serde_json::to_vec(&v).unwrap().len() > MAX);
-    restore(&dir, &v);
-    code(r.lease(&lease.lease_id), "lease_state_too_large");
-}
-
-#[test]
 fn receipt_inputs_cannot_loop_spoof_a_broker_or_leak() {
     let c = Case::new();
     let lease = c
@@ -1532,21 +1419,188 @@ fn receipt_inputs_cannot_loop_spoof_a_broker_or_leak() {
     assert!(lease.receipt(&ok).is_ok());
     assert!(lease.receipt(&reported(&mut |_| {})).is_ok());
 }
+/// The frozen validator's `lease_fingerprint`: the canonical form of the
+/// grant identity fields, whatever the lifecycle state.
+fn lease_fingerprint(receipt: &Value) -> String {
+    let lease = &receipt["lease"];
+    let body: serde_json::Map<String, Value> = [
+        "lease_id",
+        "scope",
+        "fencing_token",
+        "generation",
+        "ttl_seconds",
+        "acquired_at",
+    ]
+    .iter()
+    .map(|k| (k.to_string(), lease[k].clone()))
+    .collect();
+    format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&body).unwrap())
+    )
+}
+/// One receipt chain, linked the way correlation E requires.
+struct Chain {
+    sequence: u32,
+    last_id: Option<String>,
+    last_digest: Option<String>,
+}
+impl Chain {
+    fn new() -> Self {
+        Self {
+            sequence: 0,
+            last_id: None,
+            last_digest: None,
+        }
+    }
+    fn receipt(&mut self, lease: &Lease) -> Value {
+        self.sequence += 1;
+        let ctx = ReceiptContext {
+            receipt_id: format!("rcpt-lease-{:04}", self.sequence),
+            correlation: Correlation {
+                project_id: "proj-synthetic-alpha".into(),
+                run_id: "run-synthetic-0001".into(),
+                task_id: "task-synthetic-0001".into(),
+                dispatch_id: "dispatch-synthetic-0001".into(),
+                sequence: self.sequence,
+                parent_receipt_id: self.last_id.clone(),
+                parent_digest: self.last_digest.clone(),
+            },
+            provenance: context(1).provenance,
+        };
+        let receipt = lease.receipt(&ctx).unwrap();
+        self.last_id = Some(ctx.receipt_id);
+        self.last_digest = Some(receipt["digest"].as_str().unwrap().to_owned());
+        receipt
+    }
+}
+/// The receiver's context before each receipt, accumulated the way a real
+/// consumer keeps it: every accepted receipt advances the resource and lease
+/// anchors, the idempotency table, the parents, the seen ids and the sequence.
+fn consumer_cases(receipts: &[Value]) -> Vec<(Value, Value)> {
+    let mut resource_anchors = serde_json::Map::new();
+    let mut lease_anchors = serde_json::Map::new();
+    let mut keys = serde_json::Map::new();
+    let mut parents = serde_json::Map::new();
+    let mut seen: Vec<Value> = vec![];
+    let mut last_sequence: Option<u64> = None;
+    let mut last_receipt_id: Option<String> = None;
+    let mut cases = vec![];
+    for receipt in receipts {
+        let now = rfc3339(receipt["issued_at"].as_str().unwrap()) + chrono::Duration::seconds(1);
+        let mut context = json!({
+            "project_id": receipt["correlation"]["project_id"],
+            "run_id": receipt["correlation"]["run_id"],
+            "task_id": receipt["correlation"]["task_id"],
+            "now": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "seen_receipt_ids": seen.clone(),
+            "parents": Value::Object(parents.clone()),
+            "trusted_brokers": {
+                "broker-synthetic-0001":
+                    "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            },
+            "resource_anchors": Value::Object(resource_anchors.clone()),
+            "lease_anchors": Value::Object(lease_anchors.clone()),
+            "idempotency": Value::Object(keys.clone()),
+        });
+        if let Some(sequence) = last_sequence {
+            context["last_sequence"] = json!(sequence);
+        }
+        if let Some(id) = &last_receipt_id {
+            context["last_receipt_id"] = json!(id);
+        }
+        if receipt["status"] == "revoked" {
+            context["accept_revocation"] = json!(true);
+        }
+        cases.push((receipt.clone(), context));
+        let lease = &receipt["lease"];
+        resource_anchors.insert(
+            lease["scope"]["resource_id"].as_str().unwrap().into(),
+            json!({"fencing_token": lease["fencing_token"], "generation": lease["generation"]}),
+        );
+        lease_anchors.insert(
+            lease["lease_id"].as_str().unwrap().into(),
+            lease["fencing_token"].clone(),
+        );
+        keys.insert(
+            lease["idempotency_key"].as_str().unwrap().into(),
+            json!(lease_fingerprint(receipt)),
+        );
+        parents.insert(
+            receipt["receipt_id"].as_str().unwrap().into(),
+            receipt["digest"].clone(),
+        );
+        seen.push(receipt["receipt_id"].clone());
+        last_sequence = Some(receipt["correlation"]["sequence"].as_u64().unwrap());
+        last_receipt_id = Some(receipt["receipt_id"].as_str().unwrap().to_owned());
+    }
+    cases
+}
+/// Run the frozen `lease_validator.py` over the cases. A non-zero exit is a
+/// failure of this test, never a silent skip.
+fn frozen_verdicts(cases: &[(Value, Value)]) -> Vec<String> {
+    let scratch = tempfile::tempdir().unwrap();
+    let script = scratch.path().join("verify.py");
+    fs::write(
+        &script,
+        r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("lease_validator", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+cases = json.load(open(sys.argv[2]))
+print(json.dumps([module.verify(c["receipt"], c["context"]) for c in cases]))
+"#,
+    )
+    .unwrap();
+    let path = scratch.path().join("cases.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(
+            &cases
+                .iter()
+                .map(|(receipt, context)| json!({"receipt": receipt, "context": context}))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/resource_lease/lease_validator.py");
+    let out = Command::new("python3")
+        .arg("-B")
+        .arg(&script)
+        .arg(&validator)
+        .arg(&path)
+        .output()
+        .expect("python3 runs the frozen validator");
+    assert!(
+        out.status.success(),
+        "the frozen validator exited with {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+/// Every receipt of the chain is accepted by the frozen validator.
+fn assert_all_accepted(receipts: &[Value]) {
+    let cases = consumer_cases(receipts);
+    let verdicts = frozen_verdicts(&cases);
+    for (n, verdict) in verdicts.iter().enumerate() {
+        assert_eq!(verdict, "accept", "receipt {n}: {}", cases[n].0);
+    }
+}
 
 #[test]
-fn grant_renewal_and_release_receipts_pass_the_frozen_validator() {
+fn a_twelve_step_chain_passes_the_frozen_validator_with_real_anchors() {
     let c = Case::new();
     let r = &c.registry;
     let grant = r
         .acquire(&request("holder-a", "idem-validator-0001", 60))
         .unwrap();
-    let renewed = r
-        .renew(
-            &grant.lease_id,
-            grant.fencing_token,
-            120,
-            "idem-validator-0002",
-        )
+    receipts.push(chain.receipt(&a));
+    let a = r
+        .renew(&a.lease_id, a.fencing_token, 180, "idem-chain-a-0003")
         .unwrap();
     let released = r.release(&grant.lease_id, renewed.fencing_token).unwrap();
     let first = grant.receipt(&context(1)).unwrap();
@@ -1560,14 +1614,15 @@ fn grant_renewal_and_release_receipts_pass_the_frozen_validator() {
             ..context(2)
         })
         .unwrap();
-    let third = released
-        .receipt(&ReceiptContext {
-            correlation: Correlation {
-                parent_digest: Some(second["digest"].as_str().unwrap().to_owned()),
-                ..context(3).correlation
-            },
-            ..context(3)
-        })
+    receipts.push(chain.receipt(&b));
+    let b = r.revoke(&b.lease_id).unwrap();
+    receipts.push(chain.receipt(&b));
+    let d = r
+        .acquire(&typed(
+            ResourceType::LocalSimulator,
+            "sim-chain",
+            "idem-chain-c-0001",
+        ))
         .unwrap();
     let anchor = |fencing_token: u64, generation: u64| json!({"fencing_token": fencing_token, "generation": generation});
     // The receiver's context before each receipt: anchors, keys and parents

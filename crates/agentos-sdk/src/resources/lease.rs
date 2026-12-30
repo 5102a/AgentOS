@@ -37,7 +37,7 @@ const MAX_STATE_BYTES: usize = 8 << 20;
 /// operation, so the later `released_at` / `revoked_at` stamp of that lease
 /// can always be persisted: `verify`, `release` and `revoke` never deadlock
 /// on the capacity ceiling.
-const STATE_HEADROOM: usize = 64;
+const STATE_HEADROOM: usize = 512;
 /// Years the frozen contract accepts in an RFC 3339 instant.
 const MIN_YEAR: i32 = 1;
 const MAX_YEAR: i32 = 9999;
@@ -115,6 +115,17 @@ pub struct Lease {
     pub decision_receipt_id: String,
     grants_sdk_permission: bool,
     pub reason: Option<String>,
+    /// Every idempotency key this lease ever bound, oldest first: the grant
+    /// key, then each renewal key. The last one is `idempotency_key`. A key
+    /// is never released, so a replay of any of them can be told apart from
+    /// a fresh request.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// The fencing token the holder held before a terminal transition
+    /// (`release` / `revoke`) advanced the record. `None` while the lease has
+    /// never been terminated.
+    #[serde(default)]
+    pub prior_token: Option<u64>,
 }
 impl Lease {
     /// Constant `false`: holding a lease authorizes nothing beyond occupancy.
@@ -157,6 +168,25 @@ impl Lease {
         check(
             self.grants_sdk_permission == GRANTS_SDK_PERMISSION,
             "sdk_permission_claim",
+        )?;
+        // The key history is the reverse half of the `idempotency` table: an
+        // emptied or trimmed table is a corrupt snapshot, not a free key.
+        let unique: BTreeSet<_> = self.keys.iter().collect();
+        check(
+            !self.keys.is_empty()
+                && unique.len() == self.keys.len()
+                && self.keys.last() == Some(&self.idempotency_key)
+                && self.keys.iter().all(|k| valid_idempotency_key(k)),
+            "invalid_lease_state",
+        )?;
+        // Only a terminated lease remembers the token its holder presented.
+        let terminated = matches!(self.state, LeaseState::Released | LeaseState::Revoked);
+        check(
+            self.prior_token.is_some() == terminated
+                && self
+                    .prior_token
+                    .is_none_or(|p| p >= 1 && p <= self.fencing_token),
+            "invalid_lease_state",
         )?;
         if let Some(text) = &self.reason {
             check(safe_text(text), "invalid_lease_state")?;
@@ -296,9 +326,15 @@ impl ReceiptContext {
         if let Some(v) = &p.policy_ref {
             receipt_identifier(v)?;
         }
-        // Only the broker tier carries a broker identity.
+        // Only the broker tier carries a broker identity, and the broker tier
+        // carries both halves of it: a receipt the frozen validator would call
+        // `broker_spoof` is never produced here.
         check(
             p.tier == "broker" || (p.broker_id.is_none() && p.broker_digest.is_none()),
+            "invalid_receipt_context",
+        )?;
+        check(
+            p.tier != "broker" || (p.broker_id.is_some() && p.broker_digest.is_some()),
             "invalid_receipt_context",
         )?;
         if let Some(v) = &p.broker_id {
@@ -353,11 +389,36 @@ struct Anchor {
     /// The live holder, if any.
     lease_id: Option<String>,
 }
+/// One bound idempotency key. The fingerprint is recomputed from the lease
+/// record and `ttl_seconds` on every load, so a snapshot that repoints a key
+/// at another resource or another grant is refused instead of replayed.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     fingerprint: String,
     lease_id: String,
+    /// The generation the key was bound at. A replay of a key bound at an
+    /// earlier generation is `stale_generation`, never a new grant.
+    generation: u64,
+    /// The `ttl_seconds` the key was used with.
+    ttl_seconds: u64,
+    /// `true` for the key of the original grant, `false` for a renewal key.
+    grant: bool,
+}
+/// The fingerprint `acquire` binds to a grant key.
+fn grant_fingerprint(l: &Lease, ttl_seconds: u64) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&json!([
+        l.scope.holder,
+        l.scope.resource_type,
+        l.scope.resource_id,
+        ttl_seconds,
+        l.decision_receipt_id,
+        l.reason
+    ]))?))
+}
+/// The fingerprint `renew` binds to a renewal key.
+fn renewal_fingerprint(lease_id: &str, ttl_seconds: u64) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&json!([lease_id, ttl_seconds]))?))
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -435,12 +496,36 @@ impl State {
                 )?;
             }
         }
+        // Forward: every binding names a lease that exists, owns this key, and
+        // still hashes to the fingerprint the key was bound with. A snapshot
+        // that repoints `K1` at another resource cannot survive this.
+        let mut grants: BTreeMap<&str, usize> = BTreeMap::new();
         for (key, b) in &self.idempotency {
             let l = self
                 .leases
                 .get(&b.lease_id)
                 .ok_or(Error("invalid_lease_state"))?;
             check(l.idempotency_key == *key, "invalid_lease_state")?;
+        }
+        // Reverse: every key a lease declares is still in the table and points
+        // back at it, so an emptied or trimmed `idempotency` fails closed.
+        let mut bound: BTreeMap<&str, usize> = BTreeMap::new();
+        for b in self.idempotency.values() {
+            *bound.entry(b.lease_id.as_str()).or_default() += 1;
+        }
+        for (id, l) in &self.leases {
+            check(
+                bound.get(id.as_str()) == Some(&l.keys.len()),
+                "invalid_lease_state",
+            )?;
+            check(grants.get(id.as_str()) == Some(&1), "invalid_lease_state")?;
+            for key in &l.keys {
+                let b = self
+                    .idempotency
+                    .get(key)
+                    .ok_or(Error("invalid_lease_state"))?;
+                check(&b.lease_id == id, "invalid_lease_state")?;
+            }
         }
         Ok(())
     }
@@ -544,6 +629,47 @@ fn skip_space(bytes: &[u8]) -> &[u8] {
         .count();
     &bytes[n..]
 }
+/// The only symlinks a state path may cross: the fixed root aliases macOS
+/// installs. Nothing else, whatever `TMPDIR` says, and never a link the
+/// caller or another user put in the middle of the path.
+const SYSTEM_ALIASES: [(&str, &str); 3] = [
+    ("/var", "/private/var"),
+    ("/tmp", "/private/tmp"),
+    ("/etc", "/private/etc"),
+];
+/// Check one level of a state path. Returns the path to continue from when a
+/// fixed system alias was crossed, and refuses every other symlink.
+fn walk_component(walked: &Path, create: bool) -> Result<Option<PathBuf>> {
+    let meta = match fs::symlink_metadata(walked) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
+            match fs::DirBuilder::new().mode(0o700).create(walked) {
+                Ok(()) => {}
+                // Another process created this level first: the ownership,
+                // mode and type checks below still decide whether it is ours.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            fs::symlink_metadata(walked).map_err(Error::from)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        let (_, to) = SYSTEM_ALIASES
+            .iter()
+            .find(|(from, _)| Path::new(from) == walked)
+            .ok_or(Error("unsafe_state_directory"))?;
+        let target = PathBuf::from(to);
+        check(
+            fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir())
+                && walked.canonicalize().is_ok_and(|c| c == target),
+            "unsafe_state_directory",
+        )?;
+        return Ok(Some(target));
+    }
+    check(meta.is_dir(), "unsafe_state_directory")?;
+    Ok(None)
+}
 /// The private state directory, held by descriptor. Every file is opened
 /// relative to this descriptor (`openat`, `O_NOFOLLOW`), and the path is
 /// re-checked against the descriptor's `(dev, ino)` before each use.
@@ -578,36 +704,13 @@ impl StateDir {
             }
         }
         check(path.has_root(), "unsafe_state_directory")?;
-        // A system alias such as `/var` on macOS is allowed only while it
-        // resolves inside the system temporary directory.
-        let temp = std::env::temp_dir()
-            .canonicalize()
-            .map_err(|_| Error("unsafe_state_directory"))?;
+        // Every level of the path is checked on its own; the only symlink that
+        // may be crossed is a fixed root alias of the operating system.
         let mut walked = PathBuf::new();
-        let mut created = vec![];
         for component in path.components() {
             walked.push(component);
-            match fs::symlink_metadata(&walked) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    let target = walked.canonicalize()?;
-                    // Only a system alias resolving to an ancestor of the
-                    // temporary tree (`/var` -> `/private/var`) may be crossed.
-                    check(
-                        temp.starts_with(&target) && target != temp,
-                        "unsafe_state_directory",
-                    )?;
-                    check(
-                        !created.iter().any(|p: &PathBuf| walked.starts_with(p)),
-                        "unsafe_state_directory",
-                    )?;
-                    walked = target;
-                }
-                Ok(meta) => check(meta.is_dir(), "unsafe_state_directory")?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    fs::DirBuilder::new().mode(0o700).create(&walked)?;
-                    created.push(walked.clone());
-                }
-                Err(e) => return Err(e.into()),
+            if let Some(target) = walk_component(&walked, true)? {
+                walked = target;
             }
         }
         let c_path = CString::new(path.as_os_str().as_bytes())
@@ -642,7 +745,17 @@ impl StateDir {
     /// Refuse the directory once anything about it changed since `open`: the
     /// path replaced or turned into a symlink, the owner or the mode.
     fn recheck(&self) -> Result<()> {
-        let meta = fs::symlink_metadata(&self.path)?;
+        // The whole chain is walked again under the lock: a parent moved away
+        // and replaced by a symlink back to the same inode is refused here,
+        // not only a change to the final component.
+        let mut walked = PathBuf::new();
+        for component in self.path.components() {
+            walked.push(component);
+            if let Some(target) = walk_component(&walked, false)? {
+                walked = target;
+            }
+        }
+        let meta = fs::symlink_metadata(&walked)?;
         let held = self.file.metadata()?;
         check(
             meta.is_dir()
@@ -850,6 +963,7 @@ impl LeaseRegistry {
                     .get(&b.lease_id)
                     .ok_or(Error("invalid_lease_state"))?;
                 check(lease.live(at)?, "lease_not_active")?;
+                check(b.generation == lease.generation, "stale_generation")?;
                 return Ok(lease.clone());
             }
             let anchor = state.resources.entry(r.resource_id.into()).or_default();
@@ -875,6 +989,8 @@ impl LeaseRegistry {
                 decision_receipt_id: r.decision_receipt_id.into(),
                 grants_sdk_permission: GRANTS_SDK_PERMISSION,
                 reason: r.reason.map(str::to_owned),
+                keys: vec![r.idempotency_key.into()],
+                prior_token: None,
             };
             anchor.generation = generation;
             anchor.lease_id = Some(lease.lease_id.clone());
@@ -883,6 +999,9 @@ impl LeaseRegistry {
                 Binding {
                     fingerprint,
                     lease_id: lease.lease_id.clone(),
+                    generation,
+                    ttl_seconds: r.ttl_seconds,
+                    grant: true,
                 },
             );
             state.leases.insert(lease.lease_id.clone(), lease.clone());
@@ -890,17 +1009,96 @@ impl LeaseRegistry {
             Ok(lease)
         })
     }
-    /// Holder check for `(lease_id, fencing_token)`: the record must exist and
-    /// the token must be its own, so a stale holder is always rejected.
+    /// A terminated lease keeps only the token its holder presented before the
+    /// terminal transition; the advanced token belongs to the record, not to
+    /// the holder, so a later replay with it is stale.
     fn holder<'a>(state: &'a State, lease_id: &str, fencing_token: u64) -> Result<&'a Lease> {
         let lease = state
             .leases
             .get(lease_id)
             .ok_or(Error("stale_generation"))?;
-        check(lease.fencing_token == fencing_token, "stale_generation")?;
+        let held = match lease.prior_token {
+            Some(prior) => prior == fencing_token,
+            None => lease.fencing_token == fencing_token,
+        };
+        check(held, "stale_generation")?;
         Ok(lease)
     }
-    /// Confirm the holder still owns a live lease.
+    /// End a live lease, advancing the resource and the record by one
+    /// generation so the lifecycle receipt is a new event for a consumer that
+    /// tracks the highest anchor it has seen. At the contract ceiling the
+    /// record keeps its token: no higher generation exists.
+    fn terminate(
+        state: &mut State,
+        lease_id: &str,
+        at: DateTime<Utc>,
+        revoked: bool,
+    ) -> Result<Lease> {
+        let resource_id = state
+            .leases
+            .get(lease_id)
+            .ok_or(Error("unknown_lease"))?
+            .scope
+            .resource_id
+            .clone();
+        let anchor = state
+            .resources
+            .get_mut(&resource_id)
+            .ok_or(Error("invalid_lease_state"))?;
+        let advanced = if anchor.generation < MAX_GENERATION {
+            anchor.generation += 1;
+            anchor.generation
+        } else {
+            anchor.generation
+        };
+        anchor.lease_id = None;
+        let lease = state
+            .leases
+            .get_mut(lease_id)
+            .ok_or(Error("unknown_lease"))?;
+        let prior = lease.fencing_token;
+        // The lifecycle receipt is a new event with its own idempotency key,
+        // as the frozen `positive-released` fixture shows: a consumer that
+        // records every key it accepts would otherwise see the advanced
+        // generation under an already recorded key and call it a conflict.
+        let suffix = if revoked { "revoked" } else { "released" };
+        let mut key = format!("{}-{suffix}", lease.idempotency_key);
+        key.truncate(128);
+        check(
+            !state.idempotency.contains_key(&key),
+            "idempotency_conflict",
+        )?;
+        let fingerprint = renewal_fingerprint(lease_id, lease.ttl_seconds)?;
+        lease.state = if revoked {
+            LeaseState::Revoked
+        } else {
+            LeaseState::Released
+        };
+        if revoked {
+            lease.revoked_at = Some(stamp(at));
+        } else {
+            lease.released_at = Some(stamp(at));
+        }
+        lease.prior_token = Some(prior);
+        lease.generation = advanced;
+        lease.fencing_token = advanced;
+        lease.idempotency_key = key.clone();
+        lease.keys.push(key.clone());
+        state.idempotency.insert(
+            key,
+            Binding {
+                fingerprint,
+                lease_id: lease_id.into(),
+                generation: advanced,
+                ttl_seconds: lease.ttl_seconds,
+                grant: false,
+            },
+        );
+        Ok(lease.clone())
+    }
+    /// Confirm the holder still owns a live lease. This is a read of the
+    /// current record, not a new lifecycle event: it replays the receipt the
+    /// holder already has, so a consumer must not advance its anchors on it.
     pub fn verify(&self, lease_id: &str, fencing_token: u64) -> Result<Lease> {
         self.with(0, |state, at| {
             let lease = Self::holder(state, lease_id, fencing_token)?;
@@ -924,16 +1122,7 @@ impl LeaseRegistry {
                 return Ok(lease.clone());
             }
             check(lease.live(at)?, "lease_not_active")?;
-            let released = {
-                let lease = state
-                    .leases
-                    .get_mut(lease_id)
-                    .ok_or(Error("stale_generation"))?;
-                lease.state = LeaseState::Released;
-                lease.released_at = Some(stamp(at));
-                lease.clone()
-            };
-            state.free(&resource_id, lease_id)?;
+            let released = Self::terminate(state, lease_id, at, false)?;
             state.dirty = true;
             Ok(released)
         })
@@ -942,7 +1131,8 @@ impl LeaseRegistry {
     /// acquisition and must exceed the current one. Only the holder may
     /// renew. The renewal is a new grant under the contract: it advances
     /// `generation` and `fencing_token` of the same `lease_id` and binds
-    /// `idempotency_key`, a key no earlier grant or renewal used.
+    /// `idempotency_key`, a key no earlier grant or renewal used. Earlier
+    /// keys stay bound to the lease for good.
     pub fn renew(
         &self,
         lease_id: &str,
@@ -958,26 +1148,41 @@ impl LeaseRegistry {
             valid_idempotency_key(idempotency_key),
             "invalid_idempotency_key",
         )?;
-        let fingerprint = digest(serde_json::to_vec(&json!([lease_id, ttl_seconds]))?);
+        let fingerprint = renewal_fingerprint(lease_id, ttl_seconds)?;
         self.with(STATE_HEADROOM, |state, at| {
             // A replay returns the original renewal whatever token it names;
             // the same key with other parameters is always a conflict.
             if let Some(b) = state.idempotency.get(idempotency_key) {
+                // A bound key is never a new grant: the parameters must be the
+                // ones it was bound with, the lease must still be live, and it
+                // must still be at the generation the key was bound at.
                 check(b.fingerprint == fingerprint, "idempotency_conflict")?;
-                return Ok(state
+                let lease = state
                     .leases
                     .get(&b.lease_id)
-                    .ok_or(Error("invalid_lease_state"))?
-                    .clone());
+                    .ok_or(Error("invalid_lease_state"))?;
+                check(lease.live(at)?, "lease_not_active")?;
+                check(b.generation == lease.generation, "stale_generation")?;
+                return Ok(lease.clone());
             }
-            let (resource_id, previous_key) = {
+            let resource_id = {
                 let lease = Self::holder(state, lease_id, fencing_token)?;
                 check(lease.live(at)?, "lease_not_active")?;
                 check(ttl_seconds > lease.ttl_seconds, "invalid_ttl")?;
-                (
-                    lease.scope.resource_id.clone(),
-                    lease.idempotency_key.clone(),
-                )
+                // The new expiry is computed and bounded exactly as on load
+                // and in `receipt`, before anything is written: a renewal that
+                // would leave year 9999 is refused and leaves the lease alone.
+                let seconds = i64::try_from(ttl_seconds).map_err(|_| Error("invalid_ttl"))?;
+                let ttl = TimeDelta::try_seconds(seconds).ok_or(Error("invalid_ttl"))?;
+                let end = instant(&lease.acquired_at)?
+                    .checked_add_signed(ttl)
+                    .ok_or(Error("invalid_lease_state"))?;
+                check(
+                    (MIN_YEAR..=MAX_YEAR).contains(&end.year()),
+                    "invalid_lease_state",
+                )?;
+                instant(&stamp(end))?;
+                lease.scope.resource_id.clone()
             };
             let generation = {
                 let anchor = state
@@ -988,7 +1193,6 @@ impl LeaseRegistry {
                 anchor.generation = generation;
                 generation
             };
-            state.idempotency.remove(&previous_key);
             let lease = state
                 .leases
                 .get_mut(lease_id)
@@ -997,11 +1201,17 @@ impl LeaseRegistry {
             lease.generation = generation;
             lease.fencing_token = generation;
             lease.idempotency_key = idempotency_key.into();
+            // Every earlier key stays bound: a later reuse of any of them is a
+            // conflict or a stale generation, never a fresh grant.
+            lease.keys.push(idempotency_key.into());
             state.idempotency.insert(
                 idempotency_key.into(),
                 Binding {
                     fingerprint,
                     lease_id: lease_id.into(),
+                    generation,
+                    ttl_seconds,
+                    grant: false,
                 },
             );
             state.dirty = true;
@@ -1014,17 +1224,7 @@ impl LeaseRegistry {
         self.with(0, |state, at| {
             let lease = state.leases.get(lease_id).ok_or(Error("unknown_lease"))?;
             check(lease.live(at)?, "lease_not_active")?;
-            let resource_id = lease.scope.resource_id.clone();
-            let revoked = {
-                let lease = state
-                    .leases
-                    .get_mut(lease_id)
-                    .ok_or(Error("unknown_lease"))?;
-                lease.state = LeaseState::Revoked;
-                lease.revoked_at = Some(stamp(at));
-                lease.clone()
-            };
-            state.free(&resource_id, lease_id)?;
+            let revoked = Self::terminate(state, lease_id, at, true)?;
             state.dirty = true;
             Ok(revoked)
         })
@@ -1072,10 +1272,17 @@ fn valid_idempotency_key(key: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._:-".contains(c))
 }
-/// The contract `safe_text` anti-leak patterns: absolute paths, home paths,
-/// `file:` URLs and credential prefixes.
+/// The contract `safe_text` anti-leak patterns and a little more: absolute,
+/// home and UNC paths, `file:` URLs, Windows drives, the credential words and
+/// every credential prefix the frozen schema names. The prefixes are matched
+/// with a shorter minimum length than the schema, so a truncated secret in a
+/// reason or an identifier is refused too.
 fn leak(text: &str) -> bool {
     sensitive(text)
+        || text.contains("~/")
+        || text.contains("file://")
+        || text.contains("\\\\")
+        || text.starts_with('/')
         || [
             "/Users/",
             "/users/",
@@ -1083,10 +1290,10 @@ fn leak(text: &str) -> bool {
             "/private/",
             "/var/",
             "/tmp/",
-            "file://",
-            "~/",
-            "C:\\",
-            "c:\\",
+            "/opt/",
+            "/etc/",
+            "/Volumes/",
+            "/volumes/",
         ]
         .iter()
         .any(|p| text.contains(p))
@@ -1094,17 +1301,31 @@ fn leak(text: &str) -> bool {
             let lower = text.to_ascii_lowercase();
             [
                 "apikey",
+                "api-key",
+                "api_key",
                 "token",
                 "secret",
                 "password",
+                "passwd",
                 "credential",
                 "bearer",
                 "authorization",
+                "private key",
             ]
             .iter()
             .any(|w| lower.contains(w))
         }
+        || windows_drive(text)
         || credential_token(text)
+}
+/// A drive letter followed by a separator, as in `C:\build` or `C:/build`.
+fn windows_drive(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (0..bytes.len().saturating_sub(1)).any(|at| {
+        bytes[at].is_ascii_alphabetic()
+            && bytes[at + 1] == b':'
+            && matches!(bytes.get(at + 2), Some(b'\\' | b'/'))
+    })
 }
 /// Credential-shaped tokens exactly where the frozen `safe_text` pattern
 /// places them: at the start or after a character that is not part of an
@@ -1125,14 +1346,17 @@ fn credential_token(text: &str) -> bool {
         })
     };
     let alnum = |b: u8| b.is_ascii_alphanumeric();
-    tail("sk-", 8, &alnum)
-        || tail("ghp_", 8, &alnum)
-        || tail("ghp-", 8, &alnum)
-        || tail("xoxb-", 8, &|b: u8| alnum(b) || b == b'-')
-        || tail("AKIA", 16, &|b: u8| {
+    // Six characters instead of the schema's eight: a shorter run of the same
+    // shape is still a secret, and nothing legitimate starts this way.
+    at("passwd=")
+        || text.contains("PRIVATE KEY")
+        || tail("sk-", 6, &alnum)
+        || tail("ghp_", 6, &alnum)
+        || tail("ghp-", 6, &alnum)
+        || tail("xoxb-", 6, &|b: u8| alnum(b) || b == b'-')
+        || tail("AKIA", 6, &|b: u8| {
             b.is_ascii_uppercase() || b.is_ascii_digit()
         })
-        || at("passwd=")
 }
 fn identifier<'a>(text: &'a str, code: &'static str) -> Result<&'a str> {
     check(
@@ -1148,22 +1372,10 @@ fn identifier<'a>(text: &'a str, code: &'static str) -> Result<&'a str> {
 /// Contract `safe_text`: 1..=200 chars, no path separators or control
 /// characters, and none of the key, credential or authorization words.
 fn safe_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
     (1..=200).contains(&text.chars().count())
         && !text.contains(['/', '\\'])
         && !text.chars().any(char::is_control)
-        && !sensitive(text)
-        && ![
-            "apikey",
-            "token",
-            "secret",
-            "password",
-            "credential",
-            "bearer",
-            "authorization",
-        ]
-        .iter()
-        .any(|w| lower.contains(w))
+        && !leak(text)
 }
 fn sha256(text: &str) -> Result<()> {
     let hex = text.strip_prefix("sha256:").unwrap_or_default();
