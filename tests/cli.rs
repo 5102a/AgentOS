@@ -209,7 +209,11 @@ fn hook_requests_are_scoped_and_speak_each_protocol() {
             1
         );
         let mut after = payload.clone();
-        after["hook_event_name"] = json!("PostToolUse");
+        if agent == "agy" {
+            after["hookEventName"] = json!("PostToolUse");
+        } else {
+            after["hook_event_name"] = json!("PostToolUse");
+        }
         assert_eq!(
             os.intercept(agent, &after).unwrap(),
             agentos_sdk::HookDecision::Observe
@@ -230,7 +234,7 @@ fn hook_requests_are_scoped_and_speak_each_protocol() {
             )
             .unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1]["status"], "denied");
+        assert_eq!(entries[1]["status"], "deny_requested");
         assert_eq!(
             entries[0]["detail"]["correlation"],
             entries[1]["detail"]["correlation"]
@@ -330,7 +334,7 @@ fn generated_hooks_stay_bound_to_the_selected_private_home() {
     assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
     assert_eq!(
         os.events(Filter::default(), 1).unwrap()[0]["status"],
-        "denied"
+        "deny_requested"
     );
     assert!(!fallback.exists());
     for agent in ["omp", "pi"] {
