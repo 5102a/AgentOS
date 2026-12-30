@@ -823,6 +823,75 @@ class ShadowCalibrationTest(unittest.TestCase):
             self.assertFalse(pool["eligible_for_bounded_tuning"])
             self.assertIn("hard_gate_violation", pool["reasons"])
 
+    # --- R4 closures ----------------------------------------------------
+    def test_breaker_empty_violation_string_and_missing_pool_fail_closed(self):
+        self.assertTrue(
+            sc.circuit_breaker([], violations=[""])["trip_kill_switch"])
+        self.assertIn(
+            "malformed_breaker_input",
+            sc.circuit_breaker([], violations=[""])["reasons"])
+        self.assertTrue(
+            sc.circuit_breaker([], violations=["  "])["trip_kill_switch"])
+        for report in ({}, {"violations": 0}, {"pool": ""}):
+            out = sc.circuit_breaker([report])
+            self.assertTrue(out["trip_kill_switch"], report)
+            self.assertIn("malformed_breaker_input", out["reasons"])
+
+    def test_breaker_cyclic_strata_fails_closed_without_hang(self):
+        cyc = {"pool": "codex"}
+        cyc["strata"] = [cyc]
+        out = sc.circuit_breaker([cyc])
+        self.assertTrue(out["trip_kill_switch"])
+        self.assertIn("malformed_breaker_input", out["reasons"])
+
+    def test_breaker_contradictory_exact_and_display_delta_fails_closed(self):
+        report = {
+            "pool": "codex", "stratum": "all",
+            "first_pass_rate_delta_pp_exact": "0",
+            "first_pass_rate_delta_pp": -10,
+        }
+        out = sc.circuit_breaker([report])
+        self.assertTrue(out["trip_kill_switch"])
+        self.assertIn("malformed_breaker_input", out["reasons"])
+        # Consistent rounding within 0.01pp stays accepted.
+        ok = {"pool": "codex", "stratum": "all",
+              "first_pass_rate_delta_pp_exact": "-3.00001",
+              "first_pass_rate_delta_pp": -3.0}
+        self.assertTrue(sc.circuit_breaker([ok])["trip_kill_switch"])
+
+    def test_evaluate_violations_container_strict_validation(self):
+        for bad in (None, 123, "privilege_escalation", {"a": 1}, [""],
+                    ["  "], [None], [0], ["hard_gate_drift", None]):
+            out = sc.evaluate([], violations=bad)
+            global_pools = [p for p in out["pools"] if p["pool"] == "__global__"]
+            self.assertEqual(len(global_pools), 1, bad)
+            g = global_pools[0]
+            self.assertGreaterEqual(g["violations"], 1)
+            self.assertGreaterEqual(g["malformed_violations"], 1)
+            self.assertFalse(g["eligible_for_bounded_tuning"])
+            self.assertTrue(out["circuit_breaker"]["trip_kill_switch"])
+            self.assertTrue(sc.circuit_breaker(out["pools"])["trip_kill_switch"])
+        # Unset default keeps clean report untouched.
+        clean = sc.evaluate([])
+        self.assertEqual(clean["global_violations"], [])
+        self.assertEqual(clean["global_malformed_violations"], 0)
+
+    def test_huge_fraction_brier_exact_str_limit_does_not_raise(self):
+        tiny = str(sc.Fraction(1, 10 ** 2200))
+        rows = make_rows(count=31, baseline_pass=tiny, baseline_fail=tiny)
+        for r in rows:
+            r["outcome"] = "fail"
+            r["first_pass_label"] = False
+        out = sc.evaluate(rows, baseline_ref="1",
+                          violations=["privilege_escalation"])
+        pool = out["pools"][0]
+        self.assertIsNone(pool["brier_reduction_pct"])
+        self.assertTrue(pool["brier_reduction_pct_overflow"])
+        self.assertEqual(pool["brier_reduction_pct_exact"],
+                         "<exact-fraction-digits-limit>")
+        self.assertTrue(out["circuit_breaker"]["trip_kill_switch"])
+        self.assertTrue(sc.circuit_breaker(out["pools"])["trip_kill_switch"])
+
     # --- zero live impact ----------------------------------------------
     def test_evaluation_does_not_touch_hybrid_state(self):
         before = dict(hybrid._KILL_SWITCH)

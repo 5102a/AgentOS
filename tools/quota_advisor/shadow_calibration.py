@@ -6,6 +6,7 @@ live_impact=0; eligibility only permits a later human-approved bounded tuning
 slice, never automatic enablement.
 """
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
@@ -28,6 +29,7 @@ MIN_HOLDOUT_SAMPLES = 30
 MIN_BRIER_REDUCTION = Fraction(5, 100)
 KILL_SWITCH_DROP_PP = Fraction(-3)
 DEFAULT_HOLDOUT_SIZE = 30
+_UNSET = object()
 
 RFC3339 = re.compile(
     r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
@@ -458,6 +460,16 @@ def _report(rows, pool, stratum, holdout_size, violations_extra, window=None,
     except (OverflowError, ValueError):
         reduction_pct_display = None
         reduction_pct_overflow = reduction_pct is not None
+    if reduction_pct is not None:
+        try:
+            reduction_pct_exact = str(reduction_pct)
+        except ValueError:
+            # Python int-to-str digit limit on huge non-IEEE-754 fractions.
+            reduction_pct_exact = "<exact-fraction-digits-limit>"
+            reduction_pct_display = None
+            reduction_pct_overflow = True
+    else:
+        reduction_pct_exact = None
     return {
         "rule_version": RULE_VERSION,
         "pool": pool,
@@ -470,11 +482,11 @@ def _report(rows, pool, stratum, holdout_size, violations_extra, window=None,
         "baseline_brier": _safe_float(baseline_brier, 6),
         "shadow_brier": _safe_float(shadow_brier, 6),
         "brier_reduction_pct": reduction_pct_display,
-        "brier_reduction_pct_exact": (str(reduction_pct)
-                                      if reduction_pct is not None else None),
+        "brier_reduction_pct_exact": reduction_pct_exact,
         "brier_reduction_pct_overflow": reduction_pct_overflow,
         "first_pass_rate_delta_pp": _safe_float(delta_pp, 4),
-        "first_pass_rate_delta_pp_exact": str(delta_pp) if delta_pp is not None else None,
+        "first_pass_rate_delta_pp_exact": (str(delta_pp)
+                                           if delta_pp is not None else None),
         "empirical_first_pass_rate": _safe_float(empirical_rate, 6),
         "predicted_prob_delta_pp": _safe_float(predicted_delta_pp, 4),
         "violations": violations,
@@ -503,7 +515,7 @@ def _window(window):
     return start, end
 
 
-def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
+def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=_UNSET,
              window=None, baseline_ref=None):
     """Evaluate shadow vs frozen rule baseline independently per pool and stratum.
 
@@ -516,8 +528,18 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
     natural weeks.
     """
     cleaned = clean(samples)
-    extra_events = list(violations)
-    extra = len(extra_events)
+    extra_events = []
+    malformed_extra = 0
+    if violations is not _UNSET:
+        if isinstance(violations, (list, tuple)):
+            for event in violations:
+                if isinstance(event, str) and _clean_token(event):
+                    extra_events.append(event)
+                else:
+                    malformed_extra += 1
+        else:
+            malformed_extra = 1
+    extra = len(extra_events) + malformed_extra
     parsed_window = _window(window)
     if baseline_ref is not None:
         baseline_ref = _probability(baseline_ref, "baseline_ref")
@@ -571,7 +593,7 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
         summary["auto_enabled"] = False
         summary["live_impact"] = 0
         pools.append(summary)
-    if extra_events:
+    if extra_events or malformed_extra:
         # Standalone/global hard violations must never disappear even when no
         # sample pool was built (empty samples or all rows excluded).
         pools.append({
@@ -592,8 +614,9 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
             "first_pass_rate_delta_pp_exact": None,
             "empirical_first_pass_rate": None,
             "predicted_prob_delta_pp": None,
-            "violations": len(extra_events),
-            "violation_events": [str(event) for event in extra_events],
+            "violations": extra,
+            "violation_events": list(extra_events),
+            "malformed_violations": malformed_extra,
             "eligible_for_bounded_tuning": False,
             "auto_enabled": False,
             "live_impact": 0,
@@ -615,7 +638,8 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
         "excluded": dict(cleaned["excluded"]),
         "excluded_count": cleaned["excluded_count"],
         "defects": list(cleaned["defects"]),
-        "global_violations": [str(event) for event in extra_events],
+        "global_violations": list(extra_events),
+        "global_malformed_violations": malformed_extra,
         "pools": pools,
         "eligible_pools": [p["pool"] for p in pools if p["eligible_for_bounded_tuning"]],
         "circuit_breaker": circuit_breaker(pools, extra_events),
@@ -624,17 +648,40 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
     }
 
 
-def _delta_exact(report):
-    exact = report.get("first_pass_rate_delta_pp_exact")
-    raw = exact if exact is not None else report.get("first_pass_rate_delta_pp")
+def _parse_fraction(raw):
     if raw is None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
         raise ValueError("malformed delta")
+    if isinstance(raw, float):
+        try:
+            if not math.isfinite(raw):
+                raise ValueError("malformed delta")
+        except OverflowError:
+            raise ValueError("malformed delta")
     try:
         return Fraction(str(raw))
     except (ValueError, ZeroDivisionError, TypeError, OverflowError):
         raise ValueError("malformed delta")
+
+
+def _delta_exact(report):
+    exact = _parse_fraction(report.get("first_pass_rate_delta_pp_exact"))
+    display = _parse_fraction(report.get("first_pass_rate_delta_pp"))
+    if exact is not None and display is not None:
+        if abs(exact - display) > Fraction(1, 100):
+            raise ValueError("contradictory delta")
+    return exact if exact is not None else display
+
+
+def _valid_report_identity(report):
+    pool = report.get("pool")
+    if _clean_token(pool):
+        return True
+    if _clean_token(report.get("stratum")):
+        return True
+    return (_clean_token(report.get("kind"))
+            and _clean_token(report.get("size")))
 
 
 def _breach_reasons(report):
@@ -666,6 +713,7 @@ def circuit_breaker(reports=(), violations=()):
     reports. Any violation count or any stratum whose exact unrounded delta
     falls below -3.0pp trips the kill switch. Malformed input fails closed:
     the breaker trips with ``malformed_breaker_input`` and never raises.
+    Cycles in ``strata`` are detected by object identity.
     """
     reasons = []
     seen = set()
@@ -685,11 +733,18 @@ def circuit_breaker(reports=(), violations=()):
             add("malformed_breaker_input")
             continue
         stack = [report]
+        visited = set()
         while stack:
             current = stack.pop()
             if not isinstance(current, dict):
                 add("malformed_breaker_input")
                 continue
+            if id(current) in visited:
+                add("malformed_breaker_input")
+                continue
+            visited.add(id(current))
+            if not _valid_report_identity(current):
+                add("malformed_breaker_input")
             if "strata" in current:
                 strata = current["strata"]
                 if not isinstance(strata, list):
@@ -711,7 +766,8 @@ def circuit_breaker(reports=(), violations=()):
     else:
         violations_list = list(violations)
     for event in violations_list:
-        code = str(event)
-        if code:
-            add("violation:" + code)
+        if not isinstance(event, str) or not _clean_token(event):
+            add("malformed_breaker_input")
+            continue
+        add("violation:" + event)
     return {"trip_kill_switch": bool(reasons), "reasons": reasons}
