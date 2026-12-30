@@ -11,7 +11,7 @@ tests are synthetic. No eligible live account or real failover is implied.
 From the repository root, run the following commands.
 
 ```sh
-python3 -IB tools/quota_advisor/main.py precheck --role worker --level L3 --priority P1 --initiator-pool agy --state-dir "$STATE" --snapshot "$SNAPSHOT" --json
+/usr/bin/python3 -IB tools/quota_advisor/main.py precheck --role worker --level L3 --priority P1 --initiator-pool agy --state-dir "$STATE" --snapshot "$SNAPSHOT" --json
 python3 -IB tools/failover_supervisor/simulate.py
 ```
 
@@ -21,6 +21,13 @@ does not create files, acquire a provider token, refresh a snapshot, launch
 a model or reserve quota. It takes a shared directory lock. Exit zero means
 a report was generated. Always inspect `ledger_available`, `pools` and
 `action`. The report never permits execution.
+
+On macOS, pin the host precheck and its subprocesses to `/usr/bin/python3`
+and retest in the actual Orca launch environment before any production use.
+In the Stage 2 host check, Homebrew Python returned empty `netstat` output.
+System Python 3.9.6 and the shell each saw all four listeners. Treat empty
+output as a failed observation. A passing offline test cannot certify host
+visibility. See `x-macos-precheck` in the schema.
 
 [contracts.schema.json](../quota_advisor/contracts.schema.json) defines the
 following objects under `$defs`.
@@ -32,6 +39,9 @@ following objects under `$defs`.
 | ledger and step | One `supervisor.json` with logical steps, checkpoints, reservation watermarks, bounded queue, fault domains, ownership generations and notification outbox |
 | wake | One pending `reroute_only` event per frozen SHA, subitem, actual vendor and [pool, window, subscription epoch, reset] |
 | receipt | `original_channel`, `reason`, `new_channel`, accepted `continuation_receipt`, `no_duplicate_outbound_proof` from the fake upstream, `execution_mode` |
+| stepResult | `agentos.step/v1` JSON action result and current state |
+| legacyProjection | `legacy_dispatch_projection/v1` read-only dispatch summaries |
+| drillGate and failoverReport | Readiness prerequisites and three separate evidence categories |
 
 The simulator uses one private directory per test and a separate synthetic
 workspace. A local embedding initializes a new mode 0700 state directory
@@ -51,6 +61,93 @@ measurements. Sample age 120 seconds is inclusive. Entitlements and
 resets use exclusive end times. Use a higher sequence when the reading changes.
 Settled usage stops counting once covered by the observed watermark or a
 confirmed subsequent reset. Unknown effects remain reserved.
+
+## Wallet controls and local rehearsal
+
+```sh
+python3 -IB tools/failover_supervisor/cli.py drill-gate
+python3 -IB tools/failover_supervisor/cli.py drill
+```
+
+The first command lists missing prerequisites. The host function
+`drill_gate` checks isolation, target verification, independent review,
+authorization and rollback verification separately. Only explicit booleans
+count. There is no CLI override. All paths keep `execution_allowed=false`.
+The local rehearsal supplies no independent review or authorization, so
+`controlled_drill_ready=false` even after success.
+
+The second command runs the checks, rolls back and prints one JSON report.
+
+| Section | What is measured |
+|---|---|
+| `simulated` | Same synthetic Go02 depletion, Go05 binding, quota, grants, key and clock in fresh stores. The zero-balance controls have identical accepted receipts. Only the enabled preview adds `risk_warning=wallet_enabled`. Each paid-risk variant must have zero calls. |
+| `controlled_failover_drill` | Local source depletion after checkpoint acceptance. The fake upstream counts calls per key and pool. A new task returns to the restored source while the existing claim stays pinned. A missing receipt crosses restart and lease expiry without replay. A late receipt settles it. Rollback cancels two held claims and one queued wait, checks zero outstanding holds and repeats the check before removing the temporary store. |
+| `natural_exhaustion` | Empty, with count zero. Neither synthetic section contributes real-world receipts. |
+
+The controlled section labels the injection procedure. Its inner receipts
+remain `simulated`. The simulated `E` proof requires `funding=coding_plan`,
+`covered=true`, numeric `recharge_usd=0`, `active_wallet_use=false`,
+`paid_fallback=false` and no overage. Go05 also requires explicit numeric
+zero `balanceUsd`. A positive reading on either binding (including the
+synthetic +0.9306 USD case) quarantines the whole slot. No balance grants
+permission. Missing charge evidence blocks selection. The preview uses
+`apiWalletEnabled` or `wallet_enabled`, never both. It can warn even when
+all required checks pass. Keep that warning in monitoring metadata.
+It should never create a failure episode on its own.
+
+`Request(strict_wallet_block_mode=True)` additionally requires a boolean
+preview and v2 server evidence of per-request overage and wallet blocking,
+including when the preview is false. The mode is bound to the checkpoint.
+The host rechecks the selected proof at takeover and before intent. A
+boolean preview change alone preserves the claim and records any enabled
+warning on the step. Changes to charge controls or binding still block
+continuation. A contradictory final bill leaves the step in `RECONCILE`.
+
+## Step CLI
+
+Use opaque synthetic identifiers and a fresh private directory. The CLI
+accepts only its own simulated ledger. This example uses the synthetic
+strong L3/P1 worker with both primary pools exhausted. Run within 120 s
+of initialization and 60 s of claim. An expired fixture cannot grant a new
+claim. Use the generation returned by the successful claim.
+
+```sh
+cli=tools/failover_supervisor/cli.py
+state=$(cd "$(mktemp -d)" && pwd -P)
+python3 -IB "$cli" step init --state-dir "$state" --exhaust codex --exhaust agy --strict-wallet-block-mode
+python3 -IB "$cli" step enqueue --state-dir "$state" --dedup-key demo --checkpoint-ref cp --original-channel codex --reason quota_exhausted
+python3 -IB "$cli" step claim --state-dir "$state" --dedup-key demo
+python3 -IB "$cli" step acknowledge --state-dir "$state" --dedup-key demo --generation 1 --checkpoint-ref cp
+python3 -IB "$cli" step intent --state-dir "$state" --dedup-key demo --generation 1 --loopback
+python3 -IB "$cli" step reconcile --state-dir "$state" --dedup-key demo --generation 1
+python3 -IB "$cli" step status --state-dir "$state" --dedup-key demo
+```
+
+All commands emit JSON. Exit 2 indicates invalid input or state. Inspect
+`ok` and `state` on exit 0. A denied transition returns `ok=false`.
+`status` is read-only. Only `intent --loopback` exercises the local fake
+upstream, once, after committing intent. Without that flag no receipt is
+created. An interrupted or missing receipt stays fenced across processes.
+
+## Legacy dispatch history
+
+`python3 -IB tools/failover_supervisor/cli.py project-history < "$EXPORT"`
+reads up to 8 MiB from stdin. Supply a local Orca `worker-show --json`
+or `worker-show --full --json` result, or a complete Stage 2 feed with
+`complete=true` and a `runs` array. The collector can attach a per-row
+`outbound` object with the matching `dispatch`, integer `count` (0 or 1)
+and `settled=true` from independent accounting. No command fetches history.
+
+Archive only a terminal outcome with bound identity, resource release,
+explicit `exited` liveness and known settlement. The full view uses
+`projection.liveness.verdict` and durable evidence. Stage 2 joins the
+run and session, `host.liveness`, and one matching settled `worker_done`.
+A concise result, a timeout, missing liveness or unknown egress always
+requires `RECONCILE`. Conflicting identifiers, duplicate dispatches and
+native permits or intents are rejected. Output retains only a digest
+of run/task/dispatch and normalized status fields. This view cannot
+enqueue work, mint a permit or replay a dispatch. Keep it outside the
+native step ledger.
 
 ## Scheduling and isolation
 

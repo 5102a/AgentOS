@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 import re
 
 from fleet import GO
-from fleet_proofs import allocation, label, matrix
+from fleet_proofs import allocation, label, matrix, no_paid_path
 from jury import VENDORS
 from quota_windows import check_cost, project
 from receipts import LEVELS, UNLIMITED
@@ -37,6 +37,7 @@ class Request:
     lock: str = ""
     finite_grants: tuple = ()
     min_capability: int = 55
+    strict_wallet_block_mode: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ def validate_request(req):
         and req.level in LEVEL
         and req.priority in PRIORITY
         and type(req.strong) is type(req.review) is bool
+        and type(req.strict_wallet_block_mode) is bool
         and type(req.finite_grants) is tuple
         and all(slot in GO for slot in req.finite_grants)
         and type(req.lock) is str
@@ -123,6 +125,7 @@ def eligible(req, offer, grant, authors, cells, ledger, samples, now, exclude=No
         and grant["healthy"] is True
         and grant["allowed"] is True
         and grant["paid_fallback"] is False
+        and no_paid_path(grant, offer.slot)
         and grant["extra_credits"] is False
         and grant["api_wallet"] is False
         and grant["retry"] is False
@@ -225,6 +228,7 @@ def route(
     wait = dict(
         status="wait",
         simulated=True,
+        execution_mode="simulated",
         execution_allowed=False,
         reason="no_eligible_offer",
     )
@@ -234,7 +238,7 @@ def route(
             return dict(wait, reason="identity_drift")
         authors = author_vendors(req, host.authors(req) if req.review else None)
         samples = host.samples()
-        cells = matrix(host, now)
+        cells = matrix(host, now, strict_wallet_block_mode=req.strict_wallet_block_mode)
         ranked = []
         for offer in host.offers(req):
             try:
@@ -284,6 +288,7 @@ def route(
             best,
             status="ok",
             simulated=True,
+            execution_mode="simulated",
             execution_allowed=False,
             samples={k: samples[k] for k in best["costs"]},
         )
@@ -298,6 +303,7 @@ def guard(plan, actual, *, host_prelaunch):
         and type(plan) is dict
         and plan.get("status") == "ok"
         and plan.get("simulated") is True
+        and plan.get("execution_mode") == "simulated"
         and plan.get("execution_allowed") is False
         and type(actual) is dict
         and actual.keys() == set(BINDING)

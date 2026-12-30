@@ -73,6 +73,7 @@ def report(
         simulated=True,
         execution_allowed=False,
         execution_mode="simulated",
+        controlled_drill_ready=False,
         risk_warning=sorted({c["risk_warning"] for c in fleet if c["risk_warning"]}),
         at=now,
         role=args.role,
@@ -94,7 +95,9 @@ def report(
             degraded=sum(s["tier"] > 1 for s in received),
             switches=sum(s.get("switches", 0) for s in steps),
             wallet_blocks=sum(
-                c["reason"] in ("plan_denied", "settlement", "wallet_contract")
+                c["reason"] in (
+                    "plan_denied", "settlement", "wallet_contract", "unisolated_balance"
+                )
                 for c in cells
             )
             + ledger["counters"].get("wallet_blocks", 0),

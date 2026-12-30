@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quota_advisor"))
 import capacity
 from consumer_policy import guard, route, validate_request
 from fleet import GO
-from fleet_proofs import matrix, summary
+from fleet_proofs import matrix, no_paid_path, summary
 from quota_windows import project
 from reservations import cancel, observe, reserve, sent, settle
 from unlimited_verifier import digest
@@ -32,6 +32,9 @@ def identifier(value):
 def scope(req):
     facts = asdict(req)
     del facts["session"]
+    if not req.strict_wallet_block_mode:
+        # Keep existing non-strict v3 checkpoint identities stable.
+        del facts["strict_wallet_block_mode"]
     return digest(facts).hex()
 
 
@@ -173,7 +176,13 @@ class Supervisor:
                 row["reason"] = "unreadable_windows"
                 return None
             capacity.prune(data, now)
-            data["proofs"] = summary(matrix(self.host, now))
+            data["proofs"] = summary(
+                matrix(
+                    self.host,
+                    now,
+                    strict_wallet_block_mode=req.strict_wallet_block_mode,
+                )
+            )
             prefer = row["original_channel"] in GO or (
                 row["trigger"] == "quota_recovered" and bool(req.finite_grants)
             )
@@ -243,7 +252,12 @@ class Supervisor:
             return gen
 
     def _recheck(self, data, req, row, phase, now):
-        if row["state"] != "CLAIMED" or now >= row["lease_until"]:
+        if (
+            row["state"] != "CLAIMED"
+            or now >= row["lease_until"]
+            or scope(req) != row["scope"]
+            or req.session != row["session"]
+        ):
             return None
 
         def ready(o, g):
@@ -261,6 +275,14 @@ class Supervisor:
             pinned=row["stamp"],
         )
         if plan.get("target") == row["target"] and matches(self.host, req, plan, phase):
+            if plan["risk_warning"] == "wallet_enabled":
+                row["risk_warning"] = "wallet_enabled"
+                for cell in data["proofs"]:
+                    if (
+                        cell["slot"] == row["slot"]
+                        and cell["model"] == row["target"]["model"]
+                    ):
+                        cell.update(risk_warning="wallet_enabled", protected=False)
             return plan
         return None
 
@@ -361,6 +383,7 @@ class Supervisor:
                     and bill["paid"] == 0
                     and bill["wallet"] is False
                     and bill["extra"] is False
+                    and no_paid_path(bill, row["slot"])
                 ):
                     raise ValueError("inconsistent_receipt")
                 settle(data, row["permit"], bill["watermarks"], now)
@@ -387,6 +410,7 @@ class Supervisor:
             )
             row.update(
                 state="DONE",
+                reason="settled",
                 confirmed_egress=True,
                 receipt=receipt,
                 switches=int(channel != row["original_channel"]),

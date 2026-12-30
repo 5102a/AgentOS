@@ -3,10 +3,11 @@
 from dataclasses import replace
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from consumer_policy import route, guard, LEVEL, PRIORITY
-from simulated_fixtures import CDX, GEM, CL, D, NOW, Simulated, Host, offer, od, SHA
+from simulated_fixtures import CDX, GEM, CL, D, M, NOW, Simulated, Host, offer, od, SHA
 
 
 class Consumer(Simulated):
@@ -127,6 +128,13 @@ class Consumer(Simulated):
         for field in actual:
             self.assertFalse(guard(row, actual | {field: "other"}, host_prelaunch=True))
         self.assertFalse(guard(row, actual, host_prelaunch=False))
+        self.assertFalse(
+            guard(
+                dict(row, execution_mode="controlled_failover_drill"),
+                actual,
+                host_prelaunch=True,
+            )
+        )
         self.assertFalse(guard(dict(row, status="wait"), actual, host_prelaunch=True))
         self.assertFalse(guard(row, h.options[2].target(req), host_prelaunch=True))
         self.assertTrue(guard(row, actual, host_prelaunch=True))
@@ -141,3 +149,79 @@ class Consumer(Simulated):
         self.assertEqual(route(h, req, self.data(), NOW)["target"]["model"], CDX)
         h.options[0] = replace(h.options[0], scores=(40,) * 6)
         self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+
+    def test_wallet_preview_alone_only_changes_warning(self):
+        h = self.host
+        h.options = [od()]
+        req = h.task(consumer_role="worker")
+        plan = h.proofs["omp", D]["E"]
+        del plan["apiWalletEnabled"]
+        for value, warning in ((False, ""), (True, "wallet_enabled")):
+            plan["wallet_enabled"] = value
+            choice = route(h, req, self.data(), NOW)
+            self.assertEqual(choice["target"], od().target(req))
+            self.assertEqual(choice["risk_warning"], warning)
+            self.assertFalse(choice["execution_allowed"])
+            self.assertTrue(choice["simulated"])
+        plan["apiWalletEnabled"] = False
+        self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+
+    def test_strict_requires_server_proof_and_never_enables_egress(self):
+        h = self.host
+        h.options = [od()]
+        plan = h.proofs["omp", D]["E"]
+        for preview in (False, True):
+            plan["apiWalletEnabled"] = preview
+            for field in (
+                "wallet_charge_blocked",
+                "overage_blocked",
+                "enforcement_scope",
+            ):
+                req = h.task(strict_wallet_block_mode=True)
+                choice = route(h, req, self.data(), NOW)
+                self.assertEqual(choice["status"], "ok")
+                self.assertFalse(choice["execution_allowed"])
+                old = plan.pop(field)
+                self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+                req = h.task(strict_wallet_block_mode=False)
+                self.assertEqual(route(h, req, self.data(), NOW)["status"], "ok")
+                plan[field] = old
+        for field in ("wallet_charge_blocked", "overage_blocked", "enforcement_scope"):
+            del plan[field]
+        plan["guard_version"] = 1
+        for strict in (True, 0, "false"):
+            req = h.task(strict_wallet_block_mode=strict)
+            self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+
+    def test_untrusted_payment_fields_and_slot_wide_quarantine(self):
+        h = self.host
+        h.options = [od("go05", M)]
+        req = h.task(finite_grants=("go05",))
+        plan = h.proofs["go05", M]["E"]
+        self.assertEqual(route(h, req, self.data(), NOW)["status"], "ok")
+        for field in ("recharge_usd", "active_wallet_use", "balanceUsd"):
+            old = plan.pop(field)
+            self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+            plan[field] = old
+        for field, value in (
+            ("active_wallet_use", 0),
+            ("recharge_usd", False),
+            ("recharge_usd", -1),
+            ("balanceUsd", "0"),
+            ("balanceUsd", True),
+            ("balanceUsd", None),
+        ):
+            with patch.dict(plan, {field: value}):
+                self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+        for source in (h.slots["go05"], h.proofs["go05", D]["E"]):
+            with patch.dict(source, balanceUsd=0.9306):
+                self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+        for change in (
+            dict(active_wallet_use=True),
+            dict(covered=False),
+            dict(funding="wallet"),
+            dict(balanceUsd=0.9306),
+        ):
+            h.overrides["go05"] = change
+            self.assertEqual(route(h, req, self.data(), NOW)["status"], "wait")
+        self.assertFalse(h.upstream.calls)

@@ -54,7 +54,8 @@ PLAN = {
     "kind",
     "covered",
     "guard_version",
-    "apiWalletEnabled",
+    "active_wallet_use",
+    "recharge_usd",
     "funding",
     "overage_allowed",
     "paid_fallback",
@@ -129,7 +130,33 @@ def enrollment(roster, slot, model):
     return pin
 
 
-def verify(pin, evidence, kind, now):
+def zero_usd(value):
+    return type(value) in (int, float) and value == 0
+
+
+def no_paid_path(row, slot):
+    """Also reject contradictions on a grant or final receipt."""
+    return (
+        row.get("funding", "coding_plan") == "coding_plan"
+        and row.get("covered", True) is True
+        and row.get("active_wallet_use", False) is False
+        and row.get("paid_fallback", False) is False
+        and zero_usd(row.get("recharge_usd", 0))
+        and (slot != "go05" or zero_usd(row.get("balanceUsd", 0)))
+    )
+
+
+def binding_fingerprint(evidence):
+    # Pin every verified fact except the value of a known boolean preview.
+    # Loss of the preview, type drift or a change of spelling still repins.
+    plan = evidence["E"].copy()
+    for field in ("apiWalletEnabled", "wallet_enabled"):
+        if type(plan.get(field)) is bool:
+            plan[field] = False
+    return digest(dict(evidence, E=plan)).hex()
+
+
+def verify(pin, evidence, kind, now, *, strict_wallet_block_mode=False):
     require(exact(evidence, set("IERS")), "missing_proof")
     deadline = now + 121
     for key, fields in (
@@ -140,11 +167,9 @@ def verify(pin, evidence, kind, now):
     ):
         item = evidence[key]
         if key == "E":
-            fields = (
-                fields - {"apiWalletEnabled"}
-                if "apiWalletEnabled" not in item
-                else fields
-            )
+            previews = item.keys() & {"apiWalletEnabled", "wallet_enabled"}
+            require(len(previews) <= 1, "wallet_contract")
+            fields = fields | previews | (item.keys() & {"balanceUsd"})
         if key == "E" and item["guard_version"] == 2:
             fields = fields | (STRONG & item.keys())
         require(
@@ -161,12 +186,12 @@ def verify(pin, evidence, kind, now):
         deadline = min(deadline, item["expires"], item["at"] + 121)
     require(evidence["I"]["revoked"] is False, "revoked")
     e, r, s = (evidence[k] for k in "ERS")
+    if pin["slot"] == "go05":
+        require(zero_usd(e.get("balanceUsd")), "unisolated_balance")
     require(
         e["kind"] == kind
         and e["active"] is True
-        and e["covered"] is True
-        and e["funding"] == "coding_plan"
-        and e["paid_fallback"] is False
+        and no_paid_path(e, pin["slot"])
         and e["overage_allowed"] is False,
         "plan_denied",
     )
@@ -181,7 +206,7 @@ def verify(pin, evidence, kind, now):
     require(type(version) is int and version in (1, 2), "wallet_contract")
     # Preview is a warning for simulated continuity. Never turn this into a
     # production protection claim. Explicit paid or overage paths still fail.
-    wallet = e.get("apiWalletEnabled")
+    wallet = e.get("apiWalletEnabled", e.get("wallet_enabled"))
     risk = (
         "wallet_enabled"
         if wallet is True
@@ -189,11 +214,15 @@ def verify(pin, evidence, kind, now):
         if wallet is not False
         else ""
     )
-    if version == 2 and not (
-        e.get("enforcement_scope") == "per_request"
+    enforced = (
+        version == 2
+        and e.get("enforcement_scope") == "per_request"
         and e.get("overage_blocked") is True
         and e.get("wallet_charge_blocked") is True
-    ):
+    )
+    if strict_wallet_block_mode:
+        require(enforced and type(wallet) is bool, "wallet_contract")
+    if version == 2 and not enforced:
         risk = risk or "wallet_unverified"
     require(r["targets"] == [pin] and not zero_fallback(r["channel"]), "route_denied")
     controls(r)
@@ -213,13 +242,14 @@ def verify(pin, evidence, kind, now):
     return min(deadline, e["end"]), risk
 
 
-def matrix(source, now):
+def matrix(source, now, *, strict_wallet_block_mode=False):
     try:
         roster = deepcopy(source.roster())
     except Exception:
         roster = {}
     index = {}
     requests = {}
+    quarantine = False
     for slot in WEIGHTS:
         kind = "ultra_unlimited" if slot == "omp" else "go_standard"
         for model in UNLIMITED:
@@ -230,13 +260,26 @@ def matrix(source, now):
                     evidence = deepcopy(source.read(slot, model))
                 except Exception:
                     raise Denied("proof_unavailable") from None
-                deadline, risk = verify(pin, evidence, kind, now)
+                # Balance belongs to the account. A positive reading on one
+                # binding must not allow a switch to a sibling model.
+                if slot == "go05" and not (
+                    zero_usd(evidence["E"].get("balanceUsd"))
+                    and zero_usd(roster[slot].get("balanceUsd", 0))
+                ):
+                    quarantine = True
+                deadline, risk = verify(
+                    pin,
+                    evidence,
+                    kind,
+                    now,
+                    strict_wallet_block_mode=strict_wallet_block_mode,
+                )
                 index[key] = Cell(
                     slot,
                     model,
                     kind,
                     "",
-                    digest(evidence).hex(),
+                    binding_fingerprint(evidence),
                     deadline,
                     pin["pool"],
                     pin["binding"],
@@ -252,6 +295,10 @@ def matrix(source, now):
     for key, request in requests.items():
         if counts[request] != 1:
             index[key] = Cell(*key, index[key].kind, "duplicate_receipt")
+    if quarantine:
+        for key, cell in index.items():
+            if cell.slot == "go05" and cell.model in catalog("go05"):
+                index[key] = Cell(*key, cell.kind, "unisolated_balance")
     return index
 
 

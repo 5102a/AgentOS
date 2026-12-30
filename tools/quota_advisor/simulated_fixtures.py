@@ -39,17 +39,17 @@ def sample(pool, week="90", short="90", at=NOW):
     )
 
 
-def evidence(pin):
+def evidence(pin, at=NOW):
     slot = pin["slot"]
     kind = "ultra_unlimited" if slot == "omp" else "go_standard"
-    common = dict(pin=pin, at=NOW, expires=NOW + 300)
+    common = dict(pin=pin, at=at, expires=at + 300)
     request = slot + "-" + pin["model"]
     return dict(
         I=dict(common, revoked=False),
         E=dict(
             common,
-            start=NOW - 1000,
-            end=NOW - 1000 + DURATION,
+            start=at - 1000,
+            end=at - 1000 + DURATION,
             active=True,
             covered=True,
             funding="coding_plan",
@@ -57,6 +57,9 @@ def evidence(pin):
             guard_version=2,
             overage_allowed=False,
             paid_fallback=False,
+            active_wallet_use=False,
+            recharge_usd=0.0,
+            balanceUsd=0.0,
             apiWalletEnabled=False,
             overage_blocked=True,
             wallet_charge_blocked=True,
@@ -115,11 +118,13 @@ def od(slot="omp", model=D):
 class FakeUpstream:
     def __init__(self):
         self.calls = Counter()
+        self.by_pool = Counter()
         self.receipts = {}
 
     def execute(self, intent, watermarks):
         key = intent["dedup_key"]
         self.calls[key] += 1
+        self.by_pool[key, intent["target"]["pool"]] += 1
         self.receipts[key, intent["generation"]] = dict(
             intent,
             execution_mode="simulated",
@@ -137,7 +142,10 @@ class FakeUpstream:
 
 
 class Host:
-    def __init__(self):
+    def __init__(self, at=None):
+        if at is None:
+            at = NOW
+        self.at = at
         self.slots = {
             s: dict(
                 slot=s,
@@ -155,12 +163,13 @@ class Host:
             for s in SLOTS
         }
         self.proofs = {
-            (s, m): evidence(enrollment(self.slots, s, m))
+            (s, m): evidence(enrollment(self.slots, s, m), at)
             for s in SLOTS
             for m in catalog(s)
         }
         self.usage = {
-            p: sample(p) for p in (*SLOTS, "codex", "agy", "claude", "third", "parent")
+            p: sample(p, at=at)
+            for p in (*SLOTS, "codex", "agy", "claude", "third", "parent")
         }
         self.options = [
             offer(CDX, "codex", "codex"),
@@ -222,8 +231,8 @@ class Host:
             session=req.session,
             slot=o.slot,
             parents=o.parents,
-            at=NOW,
-            expires=NOW + 600,
+            at=self.at,
+            expires=self.at + 600,
             healthy=True,
             allowed=True,
             generation="g1",

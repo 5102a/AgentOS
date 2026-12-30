@@ -1,11 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AgentOS simulated quota and continuation v3",
+  "x-macos-precheck": {
+    "interpreter": "/usr/bin/python3",
+    "host_retest_required": true,
+    "empty_netstat": "fail_closed",
+    "observation": "Stage 2 saw empty netstat output under Homebrew Python. Pin /usr/bin/python3 and retest in the actual Orca host before production precheck."
+  },
   "oneOf": [
     {"$ref":"#/$defs/snapshot"},
     {"$ref":"#/$defs/precheck"},
     {"$ref":"#/$defs/receipt"},
     {"$ref":"#/$defs/step"},
+    {"$ref":"#/$defs/stepResult"},
+    {"$ref":"#/$defs/legacyProjection"},
+    {"$ref":"#/$defs/drillGate"},
+    {"$ref":"#/$defs/failoverReport"},
     {"$ref":"#/$defs/wake"},
     {"$ref":"#/$defs/ledger"}
   ],
@@ -105,6 +115,7 @@
         "simulated": {"const":true},
         "execution_mode": {"const":"simulated"},
         "execution_allowed": {"const":false},
+        "controlled_drill_ready": {"const":false},
         "at": {"type":"integer","minimum":0},
         "role": {"enum":["bot","worker"]},
         "level": {"enum":["L0","L1","L2","L3","L4","L5"]},
@@ -147,6 +158,7 @@
         "simulated",
         "execution_mode",
         "execution_allowed",
+        "controlled_drill_ready",
         "at",
         "role",
         "level",
@@ -277,6 +289,118 @@
           "then": {"required":["target","lease_until","permit","ack"]}
         }
       ]
+    },
+    "stepResult": {
+      "type": "object",
+      "properties": {
+        "schema": {"const":"agentos.step/v1"},
+        "action": {"enum":["init","enqueue","claim","acknowledge","intent","reconcile","status"]},
+        "ok": {"type":"boolean"},
+        "execution_mode": {"const":"simulated"},
+        "execution_allowed": {"const":false},
+        "controlled_drill_ready": {"const":false},
+        "dedup_key": {"type":"string"},
+        "state": {"$ref":"#/$defs/step/properties/state"},
+        "generation": {"type":"integer","minimum":0},
+        "reason": {"type":"string"},
+        "risk_warning": {"$ref":"#/$defs/step/properties/risk_warning"},
+        "target": {"$ref":"#/$defs/target"},
+        "ack": {"type":"boolean"},
+        "egress_intent": {"type":"boolean"},
+        "receipt": {"$ref":"#/$defs/receipt"}
+      },
+      "required": ["schema","action","ok","execution_mode","execution_allowed","controlled_drill_ready"],
+      "if": {"properties":{"action":{"const":"init"}}},
+      "else": {"required":["dedup_key","state","generation","reason"]},
+      "additionalProperties": false
+    },
+    "legacyProjection": {
+      "type": "object",
+      "properties": {
+        "schema": {"const":"legacy_dispatch_projection/v1"},
+        "read_only": {"const":true},
+        "execution_allowed": {"const":false},
+        "dispatches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "dispatch_ref": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+              "state": {"enum":["ARCHIVED","RECONCILE"]},
+              "liveness": {"enum":["exited","alive","unknown"]},
+              "outbound_count": {"enum":[0,1,null]},
+              "replay_allowed": {"const":false}
+            },
+            "required": ["dispatch_ref","state","liveness","outbound_count","replay_allowed"],
+            "if": {"properties":{"state":{"const":"ARCHIVED"}}},
+            "then": {"properties":{"liveness":{"const":"exited"},"outbound_count":{"enum":[0,1]}}},
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["schema","read_only","execution_allowed","dispatches"],
+      "additionalProperties": false
+    },
+    "drillGate": {
+      "type": "object",
+      "properties": {
+        "controlled_drill_ready": {"type":"boolean"},
+        "execution_allowed": {"const":false},
+        "missing": {"type":"array","uniqueItems":true,"items":{"enum":["isolated","target_verified","independently_reviewed","authorized","rollback_verified"]}}
+      },
+      "required": ["controlled_drill_ready","execution_allowed","missing"],
+      "if": {"properties":{"controlled_drill_ready":{"const":true}}},
+      "then": {"properties":{"missing":{"maxItems":0}}},
+      "else": {"properties":{"missing":{"minItems":1}}},
+      "additionalProperties": false
+    },
+    "failoverReport": {
+      "type": "object",
+      "properties": {
+        "schema": {"const":"agentos.failover_report/v1"},
+        "simulated": {
+          "type":"object",
+          "properties": {
+            "execution_mode":{"const":"simulated"},
+            "execution_allowed":{"const":false},
+            "controlled_drill_ready":{"const":false},
+            "wallet_contrast":{
+              "type":"object",
+              "required":["disabled","enabled","wallet","uncovered","fallback","active","recharge","balance"],
+              "properties":{
+                "disabled":{"type":"object","properties":{"risk_warning":{"const":""},"receipt":{"$ref":"#/$defs/receipt"}},"required":["receipt","risk_warning"],"additionalProperties":false},
+                "enabled":{"type":"object","properties":{"risk_warning":{"const":"wallet_enabled"},"receipt":{"$ref":"#/$defs/receipt"}},"required":["receipt","risk_warning"],"additionalProperties":false}
+              },
+              "additionalProperties":{"type":"object","properties":{"outbound":{"const":0},"reason":{"type":"string"}},"required":["outbound","reason"],"additionalProperties":false}
+            }
+          },
+          "required":["execution_mode","execution_allowed","controlled_drill_ready","wallet_contrast"],
+          "additionalProperties":false
+        },
+        "controlled_failover_drill": {
+          "type":"object",
+          "properties": {
+            "execution_mode":{"const":"controlled_failover_drill"},
+            "transport":{"const":"local_fake"},
+            "controlled_drill_ready":{"const":false},
+            "execution_allowed":{"const":false},
+            "missing":{"$ref":"#/$defs/drillGate/properties/missing","minItems":1},
+            "receipt":{"$ref":"#/$defs/receipt"},
+            "recovery":{"$ref":"#/$defs/receipt"},
+            "risk_warning":{"const":"wallet_enabled"},
+            "source_outbound":{"const":0},
+            "target_outbound":{"const":1},
+            "unknown_effect":{"const":{"state":"RECONCILE","outbound":1,"late_settled":true}},
+            "go05":{"const":{"balanceUsd":0.9306,"isolated":true,"outbound":0}},
+            "rollback":{"const":{"clean":true,"leases":0,"waiting":0,"queued":0,"unsettled":0}}
+          },
+          "required":["execution_mode","transport","controlled_drill_ready","execution_allowed","missing","receipt","recovery","risk_warning","source_outbound","target_outbound","unknown_effect","go05","rollback"],
+          "additionalProperties":false
+        },
+        "natural_exhaustion":{"const":{"execution_mode":"natural_exhaustion","receipts":[],"count":0}}
+      },
+      "required":["schema","simulated","controlled_failover_drill","natural_exhaustion"],
+      "additionalProperties":false
     },
     "wake": {
       "type": "object",

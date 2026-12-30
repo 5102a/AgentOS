@@ -21,13 +21,17 @@ def complete(sim, req, gen, now):
     intent = sim.intent(req, gen, now)
     if not intent:
         raise ValueError("no_permit")
+    loopback(sim, intent)
+    return sim.reconcile(req.key, gen, now)
+
+
+def loopback(sim, intent):
     with sim.store.transaction(readonly=True) as data:
         costs = data["reservations"][intent["permit"]]["costs"]
     marks = {
         p: {k: w["seq"] + 1 for k, w in windows.items()} for p, windows in costs.items()
     }
     sim.host.upstream.execute(intent, marks)
-    return sim.reconcile(req.key, gen, now)
 
 
 def scenario(original, down, *, recover=False, wait=False):
