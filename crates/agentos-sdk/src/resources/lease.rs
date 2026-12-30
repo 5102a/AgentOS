@@ -32,12 +32,21 @@ pub const MIN_TTL_SECONDS: u64 = 1;
 pub const MAX_TTL_SECONDS: u64 = 86400;
 /// Contract ceiling for `fencing_token` and `generation`.
 pub const MAX_GENERATION: u64 = 1_000_000_000;
+/// The highest generation a lease may still hold while it is active. The
+/// last one is kept for the terminal transition, which always advances by
+/// one, so a `release` / `revoke` receipt never reuses a generation a
+/// consumer has already anchored.
+pub const MAX_ACTIVE_GENERATION: u64 = MAX_GENERATION - 1;
 const MAX_STATE_BYTES: usize = 8 << 20;
-/// Room `save` keeps below [`MAX_STATE_BYTES`] after a state-growing
-/// operation, so the later `released_at` / `revoked_at` stamp of that lease
-/// can always be persisted: `verify`, `release` and `revoke` never deadlock
-/// on the capacity ceiling.
-const STATE_HEADROOM: usize = 512;
+/// Bytes one live lease reserves below [`MAX_STATE_BYTES`] for its own
+/// termination: the derived terminal key and its binding, the lifecycle
+/// stamp, `prior_token` and the extra digits of the advanced generation.
+/// Strictly above the worst net growth of one transition, so by induction
+/// every active lease can always be terminated, in any order.
+const TERM_RESERVE_BASE: usize = 640;
+/// How many derivations of a terminal key are tried before a snapshot is
+/// called corrupt.
+const TERMINAL_KEY_NONCES: u64 = 8;
 /// Years the frozen contract accepts in an RFC 3339 instant.
 const MIN_YEAR: i32 = 1;
 const MAX_YEAR: i32 = 9999;
@@ -229,7 +238,7 @@ impl Lease {
             "receipt_id": c.receipt_id,
             "correlation": c.correlation,
             "issued_at": self.acquired_at,
-            "expires_at": stamp(self.expires_at()?),
+            "expires_at": stamp_with(self.expires_at()?, frac_digits(&self.acquired_at)),
             "status": if revoked { "revoked" } else { "active" },
             "revoked_at": self.revoked_at,
             "provenance": c.provenance,
@@ -420,6 +429,51 @@ fn grant_fingerprint(l: &Lease, ttl_seconds: u64) -> Result<String> {
 fn renewal_fingerprint(lease_id: &str, ttl_seconds: u64) -> Result<String> {
     Ok(digest(serde_json::to_vec(&json!([lease_id, ttl_seconds]))?))
 }
+/// The fingerprint a terminal transition binds to its own key. The role is
+/// part of the hash, so a `released` record cannot pass for a `revoked` one.
+fn terminal_fingerprint(
+    lease_id: &str,
+    ttl_seconds: u64,
+    generation: u64,
+    revoked: bool,
+) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&json!([
+        "terminal",
+        lease_id,
+        ttl_seconds,
+        generation,
+        revoked
+    ]))?))
+}
+/// The key of a terminal transition, derived from the lease, the generation
+/// it advances to and its role. A fixed 41 characters whatever the length of
+/// the keys before it, so no truncation can fold it back onto one of them.
+fn terminal_key(lease_id: &str, generation: u64, revoked: bool, nonce: u64) -> Result<String> {
+    let kind = if revoked { "rev" } else { "rel" };
+    let hash = digest(serde_json::to_vec(&json!([
+        "terminal-key",
+        lease_id,
+        generation,
+        kind,
+        nonce
+    ]))?);
+    Ok(format!("term-{kind}-{}", &hash[..32]))
+}
+/// Whether `key` is one of the derivations this terminal record could have
+/// produced.
+fn is_terminal_key(lease_id: &str, generation: u64, revoked: bool, key: &str) -> Result<bool> {
+    for nonce in 0..TERMINAL_KEY_NONCES {
+        if terminal_key(lease_id, generation, revoked, nonce)? == key {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// The bytes one live lease keeps free below the ceiling for its own
+/// termination.
+fn term_reserve(l: &Lease) -> usize {
+    TERM_RESERVE_BASE + l.lease_id.len()
+}
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -475,6 +529,14 @@ impl State {
                 a.generation >= l.generation && a.generation <= MAX_GENERATION,
                 "invalid_lease_state",
             )?;
+            // Only a terminated lease may sit on the very last generation: a
+            // live one keeps it free for the transition that ends it.
+            let ceiling = if matches!(l.state, LeaseState::Released | LeaseState::Revoked) {
+                MAX_GENERATION
+            } else {
+                MAX_ACTIVE_GENERATION
+            };
+            check(l.generation <= ceiling, "invalid_lease_state")?;
             match l.state {
                 LeaseState::Active => check(
                     a.lease_id.as_deref() == Some(&l.lease_id) && a.generation == l.generation,
@@ -496,35 +558,15 @@ impl State {
                 )?;
             }
         }
-        // Forward: every binding names a lease that exists, owns this key, and
-        // still hashes to the fingerprint the key was bound with. A snapshot
-        // that repoints `K1` at another resource cannot survive this.
-        let mut grants: BTreeMap<&str, usize> = BTreeMap::new();
+        // Every binding names a lease that owns this key, and every lease holds
+        // exactly as many bindings as it declares keys: no orphans either way.
+        let mut bound: BTreeMap<&str, usize> = BTreeMap::new();
         for (key, b) in &self.idempotency {
             let l = self
                 .leases
                 .get(&b.lease_id)
                 .ok_or(Error("invalid_lease_state"))?;
             check(l.keys.contains(key), "invalid_lease_state")?;
-            check(
-                b.generation >= 1
-                    && b.generation <= l.generation
-                    && (MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&b.ttl_seconds)
-                    && b.ttl_seconds <= l.ttl_seconds,
-                "invalid_lease_state",
-            )?;
-            let expected = if b.grant {
-                *grants.entry(b.lease_id.as_str()).or_default() += 1;
-                grant_fingerprint(l, b.ttl_seconds)?
-            } else {
-                renewal_fingerprint(&l.lease_id, b.ttl_seconds)?
-            };
-            check(b.fingerprint == expected, "invalid_lease_state")?;
-        }
-        // Reverse: every key a lease declares is still in the table and points
-        // back at it, so an emptied or trimmed `idempotency` fails closed.
-        let mut bound: BTreeMap<&str, usize> = BTreeMap::new();
-        for b in self.idempotency.values() {
             *bound.entry(b.lease_id.as_str()).or_default() += 1;
         }
         for (id, l) in &self.leases {
@@ -532,16 +574,76 @@ impl State {
                 bound.get(id.as_str()) == Some(&l.keys.len()),
                 "invalid_lease_state",
             )?;
-            check(grants.get(id.as_str()) == Some(&1), "invalid_lease_state")?;
-            for key in &l.keys {
-                let b = self
-                    .idempotency
-                    .get(key)
-                    .ok_or(Error("invalid_lease_state"))?;
-                check(&b.lease_id == id, "invalid_lease_state")?;
-            }
+            self.audit_chain(l)?;
         }
         Ok(())
+    }
+    /// The key history of one lease, replayed in order: one grant, then
+    /// renewals that advance the generation by exactly one and never lower
+    /// the ttl, then, for a terminated lease, the terminal key that advanced
+    /// it once more. Every fingerprint is recomputed for its own role.
+    fn audit_chain(&self, l: &Lease) -> Result<()> {
+        const BAD: Error = Error("invalid_lease_state");
+        let n = l.keys.len();
+        let terminated = matches!(l.state, LeaseState::Released | LeaseState::Revoked);
+        check(n >= 1 && (n >= 2 || !terminated), "invalid_lease_state")?;
+        let binding = |i: usize| -> Result<&Binding> {
+            let b = self.idempotency.get(&l.keys[i]).ok_or(BAD)?;
+            check(b.lease_id == l.lease_id, "invalid_lease_state")?;
+            check(
+                (MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&b.ttl_seconds),
+                "invalid_lease_state",
+            )?;
+            Ok(b)
+        };
+        let first = binding(0)?;
+        check(first.grant && first.generation >= 1, "invalid_lease_state")?;
+        check(
+            first.fingerprint == grant_fingerprint(l, first.ttl_seconds)?,
+            "invalid_lease_state",
+        )?;
+        let live = if terminated { n - 1 } else { n };
+        for i in 1..live {
+            let (prev, cur) = (binding(i - 1)?, binding(i)?);
+            check(
+                !cur.grant && cur.generation == prev.generation + 1,
+                "invalid_lease_state",
+            )?;
+            check(cur.ttl_seconds > prev.ttl_seconds, "invalid_lease_state")?;
+            check(
+                cur.fingerprint == renewal_fingerprint(&l.lease_id, cur.ttl_seconds)?,
+                "invalid_lease_state",
+            )?;
+        }
+        let last = binding(live - 1)?;
+        check(last.ttl_seconds == l.ttl_seconds, "invalid_lease_state")?;
+        if !terminated {
+            check(last.generation == l.generation, "invalid_lease_state")?;
+            check(l.prior_token.is_none(), "invalid_lease_state")?;
+            return Ok(());
+        }
+        let revoked = l.state == LeaseState::Revoked;
+        let term = binding(n - 1)?;
+        check(
+            !term.grant
+                && term.generation == last.generation + 1
+                && term.generation == l.generation,
+            "invalid_lease_state",
+        )?;
+        check(term.ttl_seconds == l.ttl_seconds, "invalid_lease_state")?;
+        check(
+            l.prior_token == Some(last.generation),
+            "invalid_lease_state",
+        )?;
+        check(
+            term.fingerprint
+                == terminal_fingerprint(&l.lease_id, term.ttl_seconds, term.generation, revoked)?,
+            "invalid_lease_state",
+        )?;
+        check(
+            is_terminal_key(&l.lease_id, term.generation, revoked, &l.keys[n - 1])?,
+            "invalid_lease_state",
+        )
     }
 }
 
@@ -922,12 +1024,12 @@ impl LeaseRegistry {
         result
     }
     /// Run `op` under the lock against the on-disk state, expiring overdue
-    /// leases first and persisting whatever changed. `headroom` is the space
-    /// a state-growing operation must leave below the size ceiling for the
-    /// lifecycle stamps that follow its grant.
+    /// leases first and persisting whatever changed. `growing` marks an
+    /// operation that adds state: it must leave room below the size ceiling
+    /// for the termination of every lease that is still live afterwards.
     fn with<T>(
         &self,
-        headroom: usize,
+        growing: bool,
         op: impl FnOnce(&mut State, DateTime<Utc>) -> Result<T>,
     ) -> Result<T> {
         let _lock = StateLock(self.lock_file()?);
@@ -939,17 +1041,25 @@ impl LeaseRegistry {
         let value = op(&mut state, at)?;
         if state.dirty {
             let bytes = serde_json::to_vec(&state)?;
-            // A state-growing op must leave its `headroom` strictly below the
-            // ceiling: at the exact boundary its own grant or renewal would
-            // consume the space its lifecycle stamp needs, and
-            // `verify`/`release`/`revoke` would deadlock. The lifecycle ops
-            // themselves (headroom 0) may fill the ceiling to the byte.
-            let ceiling = if headroom == 0 {
-                MAX_STATE_BYTES + 1
+            // Each live lease reserves its own termination. A transition
+            // grows the snapshot by less than the reservation it frees, so by
+            // induction every live lease can still be ended afterwards, in
+            // any order and whatever the length of its identifiers. The
+            // lifecycle ops themselves may fill the ceiling to the byte.
+            let reserve: usize = if growing {
+                state
+                    .leases
+                    .values()
+                    .filter(|l| l.state == LeaseState::Active)
+                    .map(term_reserve)
+                    .sum()
             } else {
-                MAX_STATE_BYTES - headroom
+                0
             };
-            check(bytes.len() < ceiling, "lease_state_too_large")?;
+            check(
+                bytes.len().saturating_add(reserve) <= MAX_STATE_BYTES,
+                "lease_state_too_large",
+            )?;
             self.publish(&bytes)?;
         }
         Ok(value)
@@ -969,7 +1079,7 @@ impl LeaseRegistry {
             r.decision_receipt_id,
             r.reason
         ]))?);
-        self.with(STATE_HEADROOM, |state, at| {
+        self.with(true, |state, at| {
             if let Some(b) = state.idempotency.get(r.idempotency_key) {
                 // A bound key is never a new grant: the parameters must be the
                 // ones it was bound with, the lease must still be live, and it
@@ -1046,8 +1156,8 @@ impl LeaseRegistry {
     }
     /// End a live lease, advancing the resource and the record by one
     /// generation so the lifecycle receipt is a new event for a consumer that
-    /// tracks the highest anchor it has seen. At the contract ceiling the
-    /// record keeps its token: no higher generation exists.
+    /// tracks the highest anchor it has seen. The last generation of the
+    /// contract is reserved for this step, so it always advances.
     fn terminate(
         state: &mut State,
         lease_id: &str,
@@ -1065,30 +1175,36 @@ impl LeaseRegistry {
             .resources
             .get_mut(&resource_id)
             .ok_or(Error("invalid_lease_state"))?;
-        let advanced = if anchor.generation < MAX_GENERATION {
-            anchor.generation += 1;
-            anchor.generation
-        } else {
-            anchor.generation
-        };
+        // A live lease never reaches the contract ceiling, so its own
+        // transition always has one generation left to advance into.
+        let advanced = anchor
+            .generation
+            .checked_add(1)
+            .filter(|g| *g <= MAX_GENERATION)
+            .ok_or(Error("fencing_exhausted"))?;
+        anchor.generation = advanced;
         anchor.lease_id = None;
         let lease = state
             .leases
             .get_mut(lease_id)
             .ok_or(Error("unknown_lease"))?;
         let prior = lease.fencing_token;
-        // The lifecycle receipt is a new event with its own idempotency key,
+        // The lifecycle receipt is a new event under its own idempotency key,
         // as the frozen `positive-released` fixture shows: a consumer that
         // records every key it accepts would otherwise see the advanced
         // generation under an already recorded key and call it a conflict.
-        let suffix = if revoked { "revoked" } else { "released" };
-        let mut key = format!("{}-{suffix}", lease.idempotency_key);
-        key.truncate(128);
-        check(
-            !state.idempotency.contains_key(&key),
-            "idempotency_conflict",
-        )?;
-        let fingerprint = renewal_fingerprint(lease_id, lease.ttl_seconds)?;
+        // The key is derived, never appended, so no length of the keys before
+        // it can fold it back onto one of them.
+        let mut nonce = 0;
+        let key = loop {
+            let candidate = terminal_key(lease_id, advanced, revoked, nonce)?;
+            if !state.idempotency.contains_key(&candidate) {
+                break candidate;
+            }
+            nonce += 1;
+            check(nonce < TERMINAL_KEY_NONCES, "idempotency_conflict")?;
+        };
+        let fingerprint = terminal_fingerprint(lease_id, lease.ttl_seconds, advanced, revoked)?;
         lease.state = if revoked {
             LeaseState::Revoked
         } else {
@@ -1120,32 +1236,46 @@ impl LeaseRegistry {
     /// current record, not a new lifecycle event: it replays the receipt the
     /// holder already has, so a consumer must not advance its anchors on it.
     pub fn verify(&self, lease_id: &str, fencing_token: u64) -> Result<Lease> {
-        self.with(0, |state, at| {
+        self.with(false, |state, at| {
             let lease = Self::holder(state, lease_id, fencing_token)?;
             check(lease.live(at)?, "lease_not_active")?;
             Ok(lease.clone())
         })
     }
-    /// Release the resource. Repeating a release of the same `(lease_id,
-    /// fencing_token)` is idempotent until a later lease has taken the
-    /// resource; from then on the old holder is `stale_generation`.
+    /// Release the resource. Once a later lease has taken the resource, every
+    /// call on the dead record is `stale_generation`, whatever state it ended
+    /// in. Before a takeover, repeating the release of the same `(lease_id,
+    /// fencing_token)` replays the record, and a `revoked` or `expired` lease
+    /// is `lease_not_active`.
     pub fn release(&self, lease_id: &str, fencing_token: u64) -> Result<Lease> {
-        self.with(0, |state, at| {
-            let lease = Self::holder(state, lease_id, fencing_token)?;
-            let resource_id = lease.scope.resource_id.clone();
-            if lease.state == LeaseState::Released {
-                let taken = state
-                    .resources
-                    .get(&resource_id)
-                    .is_none_or(|a| a.generation > lease.generation);
-                check(!taken, "stale_generation")?;
-                return Ok(lease.clone());
+        self.with(false, |state, at| {
+            let lease = state
+                .leases
+                .get(lease_id)
+                .ok_or(Error("stale_generation"))?;
+            if lease.state == LeaseState::Active {
+                check(lease.fencing_token == fencing_token, "stale_generation")?;
+                check(lease.live(at)?, "lease_not_active")?;
+                let released = Self::terminate(state, lease_id, at, false)?;
+                state.dirty = true;
+                return Ok(released);
             }
-            check(lease.live(at)?, "lease_not_active")?;
-            let released = Self::terminate(state, lease_id, at, false)?;
-            state.dirty = true;
-            Ok(released)
+            // A takeover outranks every other answer for a dead record.
+            check(!Self::taken_over(state, lease), "stale_generation")?;
+            check(
+                lease.prior_token.unwrap_or(lease.fencing_token) == fencing_token,
+                "stale_generation",
+            )?;
+            check(lease.state == LeaseState::Released, "lease_not_active")?;
+            Ok(lease.clone())
         })
+    }
+    /// Whether a later lease has taken the resource of `lease`.
+    fn taken_over(state: &State, lease: &Lease) -> bool {
+        state
+            .resources
+            .get(&lease.scope.resource_id)
+            .is_some_and(|a| a.generation > lease.generation)
     }
     /// Extend a live lease; `ttl_seconds` is the new total lifetime since
     /// acquisition and must exceed the current one. Only the holder may
@@ -1169,7 +1299,7 @@ impl LeaseRegistry {
             "invalid_idempotency_key",
         )?;
         let fingerprint = renewal_fingerprint(lease_id, ttl_seconds)?;
-        self.with(STATE_HEADROOM, |state, at| {
+        self.with(true, |state, at| {
             // A replay returns the original renewal whatever token it names;
             // the same key with other parameters is always a conflict.
             if let Some(b) = state.idempotency.get(idempotency_key) {
@@ -1239,10 +1369,16 @@ impl LeaseRegistry {
         })
     }
     /// Coordinator action: end a live lease immediately and free its resource.
-    /// The holder's token is rejected from here on.
+    /// The holder's token is rejected from here on. Repeating the revocation
+    /// is `lease_not_active` while the resource is still free, and
+    /// `stale_generation` once a later lease has taken it over.
     pub fn revoke(&self, lease_id: &str) -> Result<Lease> {
-        self.with(0, |state, at| {
+        self.with(false, |state, at| {
             let lease = state.leases.get(lease_id).ok_or(Error("unknown_lease"))?;
+            if lease.state != LeaseState::Active {
+                check(!Self::taken_over(state, lease), "stale_generation")?;
+                return Err(Error("lease_not_active"));
+            }
             check(lease.live(at)?, "lease_not_active")?;
             let revoked = Self::terminate(state, lease_id, at, true)?;
             state.dirty = true;
@@ -1251,7 +1387,7 @@ impl LeaseRegistry {
     }
     /// Read one record in any state.
     pub fn lease(&self, lease_id: &str) -> Result<Lease> {
-        self.with(0, |state, _| {
+        self.with(false, |state, _| {
             state
                 .leases
                 .get(lease_id)
@@ -1262,7 +1398,7 @@ impl LeaseRegistry {
     /// The live holder of a resource, whatever its type, if any.
     pub fn active(&self, resource_id: &str) -> Result<Option<Lease>> {
         identifier(resource_id, "invalid_resource_id")?;
-        self.with(0, |state, _| {
+        self.with(false, |state, _| {
             let id = state
                 .resources
                 .get(resource_id)
@@ -1274,7 +1410,8 @@ impl LeaseRegistry {
 /// The next generation of a resource: strictly above `current`, never
 /// past the contract ceiling, never wrapped to zero.
 fn next_generation(current: u64) -> Result<u64> {
-    check(current < MAX_GENERATION, "fencing_exhausted")?;
+    // The last generation of the contract belongs to a terminal transition.
+    check(current < MAX_ACTIVE_GENERATION, "fencing_exhausted")?;
     Ok(current + 1)
 }
 /// Contract identifier: `^[a-z][a-z0-9._-]*$`, 2..=64. The charset admits no
@@ -1282,7 +1419,7 @@ fn next_generation(current: u64) -> Result<u64> {
 /// A receipt field: an identifier that also carries no path or credential.
 fn receipt_identifier(text: &str) -> Result<()> {
     identifier(text, "invalid_receipt_context")?;
-    check(!leak(text), "invalid_receipt_context")
+    check(!hidden(text) && !leak(text), "invalid_receipt_context")
 }
 /// Contract `idempotency_key`: 8..=128, `^[a-z0-9][a-z0-9._:-]*$`.
 fn valid_idempotency_key(key: &str) -> bool {
@@ -1391,10 +1528,29 @@ fn identifier<'a>(text: &'a str, code: &'static str) -> Result<&'a str> {
 }
 /// Contract `safe_text`: 1..=200 chars, no path separators or control
 /// characters, and none of the key, credential or authorization words.
+/// Whether a text shows nothing to a reader: blank, control characters or
+/// the zero-width formatting characters a reason or an issuer may not hide
+/// behind.
+fn hidden(text: &str) -> bool {
+    text.trim().is_empty()
+        || text.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200B}'
+                        | '\u{200C}'
+                        | '\u{200D}'
+                        | '\u{2060}'
+                        | '\u{FEFF}'
+                        | '\u{00AD}'
+                        | '\u{034F}'
+                )
+        })
+}
 fn safe_text(text: &str) -> bool {
     (1..=200).contains(&text.chars().count())
         && !text.contains(['/', '\\'])
-        && !text.chars().any(char::is_control)
+        && !hidden(text)
         && !leak(text)
 }
 fn sha256(text: &str) -> Result<()> {
@@ -1407,17 +1563,84 @@ fn sha256(text: &str) -> Result<()> {
         "invalid_receipt_context",
     )
 }
-/// A parsed instant. Any illegal RFC 3339 value, and any year outside
-/// `1..=9999` (which the contract rejects), is refused.
+/// The shape the frozen contract accepts, exactly:
+/// `YYYY-MM-DDTHH:MM:SS(.f{1,9})?(Z|[+-]HH:MM)`. Upper-case `T` only, no
+/// space, and an explicit zone.
+fn rfc3339_shape(text: &str) -> bool {
+    let b = text.as_bytes();
+    let digits = |from: usize, to: usize| b[from..to].iter().all(u8::is_ascii_digit);
+    if b.len() < 20
+        || !digits(0, 4)
+        || b[4] != b'-'
+        || !digits(5, 7)
+        || b[7] != b'-'
+        || !digits(8, 10)
+        || b[10] != b'T'
+        || !digits(11, 13)
+        || b[13] != b':'
+        || !digits(14, 16)
+        || b[16] != b':'
+        || !digits(17, 19)
+    {
+        return false;
+    }
+    let mut at = 19;
+    if b.get(at) == Some(&b'.') {
+        let start = at + 1;
+        at = start;
+        while b.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == start || at - start > 9 {
+            return false;
+        }
+    }
+    match b.get(at) {
+        Some(b'Z') => at + 1 == b.len(),
+        Some(b'+' | b'-') => {
+            at + 6 == b.len()
+                && digits(at + 1, at + 3)
+                && b[at + 3] == b':'
+                && digits(at + 4, at + 6)
+        }
+        _ => false,
+    }
+}
+/// A parsed instant. Anything the frozen `_parse_time` refuses is refused
+/// here: a wrong shape, a year the calendar does not have, and a value whose
+/// UTC form leaves `1..=9999`. The fractional part is kept as written.
 fn instant(text: &str) -> Result<DateTime<Utc>> {
-    let at = DateTime::parse_from_rfc3339(text)
-        .map(|t| t.with_timezone(&Utc))
-        .map_err(|_| Error("invalid_lease_state"))?;
+    check(rfc3339_shape(text), "invalid_lease_state")?;
+    check(&text[..4] != "0000", "invalid_lease_state")?;
+    let parsed = DateTime::parse_from_rfc3339(text).map_err(|_| Error("invalid_lease_state"))?;
+    let shifted = TimeDelta::try_seconds(i64::from(parsed.offset().local_minus_utc()))
+        .ok_or(Error("invalid_lease_state"))?;
+    let utc = parsed
+        .naive_local()
+        .checked_sub_signed(shifted)
+        .ok_or(Error("invalid_lease_state"))?;
     check(
-        (MIN_YEAR..=MAX_YEAR).contains(&at.year()),
+        (MIN_YEAR..=MAX_YEAR).contains(&utc.year()),
         "invalid_lease_state",
     )?;
-    Ok(at)
+    Ok(DateTime::from_naive_utc_and_offset(utc, Utc))
+}
+/// How many fractional digits an instant carries, `0` when it has none.
+fn frac_digits(text: &str) -> usize {
+    text.split_once('.').map_or(0, |(_, rest)| {
+        rest.chars().take_while(char::is_ascii_digit).count()
+    })
+}
+/// The instant written with exactly `digits` fractional digits. An expiry
+/// keeps the precision of the acquisition it counts from, so the frozen
+/// validator reads the window as exactly `ttl_seconds`.
+fn stamp_with(at: DateTime<Utc>, digits: usize) -> String {
+    let base = at.format("%Y-%m-%dT%H:%M:%S");
+    if digits == 0 {
+        return format!("{base}Z");
+    }
+    let nanos = format!("{:09}", at.timestamp_subsec_nanos());
+    format!("{base}.{}Z", &nanos[..digits.min(9)])
 }
 fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
