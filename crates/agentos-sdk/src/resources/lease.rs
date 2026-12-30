@@ -1,16 +1,27 @@
 //! Reclaimable exclusive leases over managed local resources (`resource-lease/v1`).
 //! A lease records who occupies a resource at which generation. It never grants
 //! an SDK permission: writes still go through the SDK authorization path.
-use crate::{Error, Result, check, digest, id, sensitive, store::secure_file};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, json};
+use crate::{Error, Result, check, digest, id, sensitive};
+use chrono::{DateTime, Datelike, SecondsFormat, TimeDelta, Utc};
+use libc::{
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+    mode_t,
+};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Number, Value, json};
 use std::{
-    collections::BTreeMap,
-    fs,
-    io::{Read, Write},
+    collections::{BTreeMap, BTreeSet},
+    ffi::{CStr, CString},
+    fmt,
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
+    os::unix::io::{AsRawFd, FromRawFd},
+    path::{Component, Path, PathBuf},
 };
 
 pub const CONTRACT: &str = "resource-lease/v1";
@@ -22,6 +33,14 @@ pub const MAX_TTL_SECONDS: u64 = 86400;
 /// Contract ceiling for `fencing_token` and `generation`.
 pub const MAX_GENERATION: u64 = 1_000_000_000;
 const MAX_STATE_BYTES: usize = 8 << 20;
+/// Room `save` keeps below [`MAX_STATE_BYTES`] after a state-growing
+/// operation, so the later `released_at` / `revoked_at` stamp of that lease
+/// can always be persisted: `verify`, `release` and `revoke` never deadlock
+/// on the capacity ceiling.
+const STATE_HEADROOM: usize = 64;
+/// Years the frozen contract accepts in an RFC 3339 instant.
+const MIN_YEAR: i32 = 1;
+const MAX_YEAR: i32 = 9999;
 
 /// The managed local resource types this lease engine covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,15 +98,6 @@ pub struct LeaseScope {
     pub resource_id: String,
     pub holder: String,
 }
-impl LeaseScope {
-    fn key(resource_type: ResourceType, resource_id: &str) -> String {
-        format!(
-            "{resource_type}/{resource_id}",
-            resource_type = resource_type.as_str()
-        )
-    }
-}
-
 /// One lease record. Timestamps are RFC 3339 with an explicit `Z` zone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +122,67 @@ impl Lease {
         GRANTS_SDK_PERMISSION
     }
     pub fn expires_at(&self) -> Result<DateTime<Utc>> {
-        Ok(instant(&self.acquired_at)? + Duration::seconds(self.ttl_seconds as i64))
+        let seconds = i64::try_from(self.ttl_seconds).map_err(|_| Error("invalid_ttl"))?;
+        let ttl = TimeDelta::try_seconds(seconds).ok_or(Error("invalid_ttl"))?;
+        let end = instant(&self.acquired_at)?
+            .checked_add_signed(ttl)
+            .ok_or(Error("invalid_lease_state"))?;
+        check(
+            (MIN_YEAR..=MAX_YEAR).contains(&end.year()),
+            "invalid_lease_state",
+        )?;
+        Ok(end)
+    }
+    /// Every field as the contract constrains it. Run on load, so a state
+    /// file edited by hand is refused before it can produce a receipt.
+    fn validate(&self) -> Result<()> {
+        identifier(&self.lease_id, "invalid_lease_state")?;
+        identifier(&self.scope.holder, "invalid_lease_state")?;
+        identifier(&self.scope.resource_id, "invalid_lease_state")?;
+        identifier(&self.decision_receipt_id, "invalid_lease_state")?;
+        check(
+            (MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&self.ttl_seconds),
+            "invalid_lease_state",
+        )?;
+        check(
+            valid_idempotency_key(&self.idempotency_key),
+            "invalid_lease_state",
+        )?;
+        check(
+            self.generation >= 1
+                && self.generation <= MAX_GENERATION
+                && self.fencing_token == self.generation,
+            "invalid_lease_state",
+        )?;
+        check(
+            self.grants_sdk_permission == GRANTS_SDK_PERMISSION,
+            "sdk_permission_claim",
+        )?;
+        if let Some(text) = &self.reason {
+            check(safe_text(text), "invalid_lease_state")?;
+        }
+        let (released, revoked) = match self.state {
+            LeaseState::Active | LeaseState::Expired => (false, false),
+            LeaseState::Released => (true, false),
+            LeaseState::Revoked => (false, true),
+        };
+        check(
+            self.released_at.is_some() == released && self.revoked_at.is_some() == revoked,
+            "invalid_lease_state",
+        )?;
+        for text in [
+            &Some(self.acquired_at.clone()),
+            &self.released_at,
+            &self.revoked_at,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            instant(text)?;
+        }
+        // Also bounds the expiry, so no receipt can carry a year above 9999.
+        self.expires_at()?;
+        Ok(())
     }
     fn live(&self, at: DateTime<Utc>) -> Result<bool> {
         Ok(self.state == LeaseState::Active && at < self.expires_at()?)
@@ -120,6 +190,7 @@ impl Lease {
     /// The `resource-lease/v1` receipt for this record, digest included.
     pub fn receipt(&self, c: &ReceiptContext) -> Result<Value> {
         c.validate()?;
+        self.validate()?;
         let revoked = self.state == LeaseState::Revoked;
         let scope = &self.scope;
         let receipt = json!({
@@ -192,10 +263,15 @@ impl ReceiptContext {
     fn validate(&self) -> Result<()> {
         let c = &self.correlation;
         let p = &self.provenance;
-        identifier(&self.receipt_id, "invalid_receipt_context")?;
+        receipt_identifier(&self.receipt_id)?;
         for id in [&c.project_id, &c.run_id, &c.task_id, &c.dispatch_id] {
-            identifier(id, "invalid_receipt_context")?;
+            receipt_identifier(id)?;
         }
+        // A receipt is never its own parent.
+        check(
+            c.parent_receipt_id.as_deref() != Some(self.receipt_id.as_str()),
+            "invalid_receipt_context",
+        )?;
         check(
             (1..=1_000_000).contains(&c.sequence),
             "invalid_receipt_context",
@@ -207,7 +283,7 @@ impl ReceiptContext {
             "invalid_receipt_context",
         )?;
         if let Some(v) = &c.parent_receipt_id {
-            identifier(v, "invalid_receipt_context")?;
+            receipt_identifier(v)?;
         }
         for v in [&c.parent_digest, &p.broker_digest].into_iter().flatten() {
             sha256(v)?;
@@ -216,12 +292,17 @@ impl ReceiptContext {
             ["policy", "broker", "observed", "reported"].contains(&p.tier.as_str()),
             "invalid_receipt_context",
         )?;
-        identifier(&p.issuer, "invalid_receipt_context")?;
+        receipt_identifier(&p.issuer)?;
         if let Some(v) = &p.policy_ref {
-            identifier(v, "invalid_receipt_context")?;
+            receipt_identifier(v)?;
         }
+        // Only the broker tier carries a broker identity.
+        check(
+            p.tier == "broker" || (p.broker_id.is_none() && p.broker_digest.is_none()),
+            "invalid_receipt_context",
+        )?;
         if let Some(v) = &p.broker_id {
-            identifier(v, "invalid_receipt_context")?;
+            receipt_identifier(v)?;
         }
         check(
             p.tier != "policy" || p.policy_ref.is_some(),
@@ -251,13 +332,8 @@ impl LeaseRequest<'_> {
             (MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&self.ttl_seconds),
             "invalid_ttl",
         )?;
-        let key = self.idempotency_key;
         check(
-            (8..=128).contains(&key.len())
-                && key.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-                && key
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._:-".contains(c)),
+            valid_idempotency_key(self.idempotency_key),
             "invalid_idempotency_key",
         )?;
         if let Some(text) = self.reason {
@@ -267,11 +343,14 @@ impl LeaseRequest<'_> {
     }
 }
 
+/// Ceiling of one resource, keyed by `resource_id` alone: a resource is
+/// occupied whatever its type, so two types can never hold the same id.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 struct Anchor {
     /// Highest generation granted on the resource; also the fencing ceiling.
     generation: u64,
+    /// The live holder, if any.
     lease_id: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -281,7 +360,7 @@ struct Binding {
     lease_id: String,
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 struct State {
     schema: u32,
     resources: BTreeMap<String, Anchor>,
@@ -291,126 +370,468 @@ struct State {
     dirty: bool,
 }
 impl State {
+    const KEYS: [&'static str; 4] = ["idempotency", "leases", "resources", "schema"];
     /// Move overdue active leases to `expired` and free their slots.
     fn sweep(&mut self, at: DateTime<Utc>) -> Result<()> {
         let mut overdue = vec![];
         for l in self.leases.values() {
             if l.state == LeaseState::Active && !l.live(at)? {
-                overdue.push((
-                    l.lease_id.clone(),
-                    LeaseScope::key(l.scope.resource_type, &l.scope.resource_id),
-                ));
+                overdue.push((l.lease_id.clone(), l.scope.resource_id.clone()));
             }
         }
         self.dirty |= !overdue.is_empty();
-        for (id, key) in overdue {
+        for (id, resource_id) in overdue {
             self.leases
                 .get_mut(&id)
                 .ok_or(Error("invalid_lease_state"))?
                 .state = LeaseState::Expired;
-            let a = self
-                .resources
-                .get_mut(&key)
-                .ok_or(Error("invalid_lease_state"))?;
-            if a.lease_id.as_deref() == Some(id.as_str()) {
-                a.lease_id = None;
-            }
+            self.free(&resource_id, &id)?;
         }
         Ok(())
     }
-    fn load(path: &Path) -> Result<Self> {
-        if !path.try_exists()? {
-            return Ok(Self {
-                schema: 1,
-                ..Self::default()
-            });
+    /// Drop the anchor's holder if it is `lease_id`.
+    fn free(&mut self, resource_id: &str, lease_id: &str) -> Result<()> {
+        let a = self
+            .resources
+            .get_mut(resource_id)
+            .ok_or(Error("invalid_lease_state"))?;
+        if a.lease_id.as_deref() == Some(lease_id) {
+            a.lease_id = None;
         }
-        let mut bytes = Vec::new();
-        secure_file(path, false)?
-            .take(MAX_STATE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        check(bytes.len() <= MAX_STATE_BYTES, "lease_state_too_large")?;
-        let state: Self = serde_json::from_slice(&bytes)?;
-        check(state.schema == 1, "invalid_lease_state")?;
-        // Fail closed on a tampered record that claims SDK permission.
-        check(
-            state
+        Ok(())
+    }
+    /// Every lease, anchor and binding consistent with the others, so a
+    /// hand-edited snapshot can never show two holders of one resource.
+    fn audit(&self) -> Result<()> {
+        for (key, l) in &self.leases {
+            l.validate()?;
+            check(key == &l.lease_id, "invalid_lease_state")?;
+            let a = self
+                .resources
+                .get(&l.scope.resource_id)
+                .ok_or(Error("invalid_lease_state"))?;
+            check(
+                a.generation >= l.generation && a.generation <= MAX_GENERATION,
+                "invalid_lease_state",
+            )?;
+            match l.state {
+                LeaseState::Active => check(
+                    a.lease_id.as_deref() == Some(&l.lease_id) && a.generation == l.generation,
+                    "invalid_lease_state",
+                )?,
+                _ => check(
+                    a.lease_id.as_deref() != Some(&l.lease_id),
+                    "invalid_lease_state",
+                )?,
+            }
+        }
+        for (resource_id, a) in &self.resources {
+            check(a.generation <= MAX_GENERATION, "invalid_lease_state")?;
+            if let Some(id) = &a.lease_id {
+                let l = self.leases.get(id).ok_or(Error("invalid_lease_state"))?;
+                check(
+                    l.scope.resource_id == *resource_id && l.state == LeaseState::Active,
+                    "invalid_lease_state",
+                )?;
+            }
+        }
+        for (key, b) in &self.idempotency {
+            let l = self
                 .leases
-                .values()
-                .all(|l| l.grants_sdk_permission == GRANTS_SDK_PERMISSION),
-            "sdk_permission_claim",
-        )?;
-        Ok(state)
-    }
-    fn save(&self, dir: &Path, target: &Path) -> Result<()> {
-        let tmp = dir.join(format!(".{}.tmp", id()));
-        let result = (|| -> Result<()> {
-            let mut f = secure_file(&tmp, true)?;
-            f.write_all(&serde_json::to_vec(self)?)?;
-            drop(f);
-            // The rename publishes one complete snapshot or none: a crash
-            // loses the newest grant, whose holder is then refused as stale,
-            // but never shows two active leases. An unreadable snapshot
-            // refuses every later operation.
-            fs::rename(&tmp, target)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+                .get(&b.lease_id)
+                .ok_or(Error("invalid_lease_state"))?;
+            check(l.idempotency_key == *key, "invalid_lease_state")?;
         }
-        result
+        Ok(())
     }
+}
+
+/// A JSON value read without losing duplicate keys. `serde_json::Value`
+/// silently keeps the last one, which would let a snapshot hide an earlier
+/// `grants_sdk_permission: true` behind a later `false`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Strict {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Strict>),
+    Object(BTreeMap<String, Strict>),
+}
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct StrictVisitor;
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = Strict;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value without duplicate keys")
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Strict, E> {
+                Ok(Strict::Null)
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Strict, E> {
+                Ok(Strict::Bool(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Strict, E> {
+                Ok(Strict::Number(v.into()))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Strict, E> {
+                Ok(Strict::Number(v.into()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Strict, E> {
+                Number::from_f64(v)
+                    .map(Strict::Number)
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Strict, E> {
+                Ok(Strict::String(v.to_owned()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Strict, A::Error> {
+                let mut out = vec![];
+                while let Some(v) = a.next_element()? {
+                    out.push(v);
+                }
+                Ok(Strict::Array(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Strict, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some(k) = a.next_key::<String>()? {
+                    let v = a.next_value()?;
+                    if out.insert(k, v).is_some() {
+                        return Err(de::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(Strict::Object(out))
+            }
+        }
+        d.deserialize_any(StrictVisitor)
+    }
+}
+/// Whether the raw text contains a `grants_sdk_permission` key set to `true`
+/// anywhere, including under a duplicate key that parsing would hide.
+fn claims_sdk_permission(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = br#""grants_sdk_permission""#;
+    let mut rest = bytes;
+    while let Some(at) = find(rest, KEY) {
+        let mut tail = &rest[at + KEY.len()..];
+        rest = tail;
+        tail = skip_space(tail);
+        if tail.first() == Some(&b':') {
+            let tail = skip_space(&tail[1..]);
+            if tail.starts_with(b"true")
+                && !tail[4..].first().is_some_and(u8::is_ascii_alphanumeric)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+fn skip_space(bytes: &[u8]) -> &[u8] {
+    let n = bytes
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        .count();
+    &bytes[n..]
+}
+/// The private state directory, held by descriptor. Every file is opened
+/// relative to this descriptor (`openat`, `O_NOFOLLOW`), and the path is
+/// re-checked against the descriptor's `(dev, ino)` before each use.
+struct StateDir {
+    path: PathBuf,
+    file: File,
+    dev: u64,
+    ino: u64,
+}
+impl StateDir {
+    /// Create or adopt the directory. Trailing slashes are dropped and a
+    /// symlink is never followed: the only exception is a system alias such
+    /// as `/var` on macOS, i.e. a symlink that resolves onto an ancestor of
+    /// the system temporary directory.
+    fn adopt(requested: &Path) -> Result<Self> {
+        let absolute = if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(requested)
+        };
+        // Drop trailing `/` and `.`: `link/` would otherwise inspect the
+        // symlink's target instead of refusing the link itself.
+        let mut path = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                Component::RootDir => path.push(Component::RootDir),
+                Component::CurDir => {}
+                Component::Normal(part) => path.push(part),
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(Error("unsafe_state_directory"));
+                }
+            }
+        }
+        check(path.has_root(), "unsafe_state_directory")?;
+        // A system alias such as `/var` on macOS is allowed only while it
+        // resolves inside the system temporary directory.
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| Error("unsafe_state_directory"))?;
+        let mut walked = PathBuf::new();
+        let mut created = vec![];
+        for component in path.components() {
+            walked.push(component);
+            match fs::symlink_metadata(&walked) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = walked.canonicalize()?;
+                    // Only a system alias resolving to an ancestor of the
+                    // temporary tree (`/var` -> `/private/var`) may be crossed.
+                    check(
+                        temp.starts_with(&target) && target != temp,
+                        "unsafe_state_directory",
+                    )?;
+                    check(
+                        !created.iter().any(|p: &PathBuf| walked.starts_with(p)),
+                        "unsafe_state_directory",
+                    )?;
+                    walked = target;
+                }
+                Ok(meta) => check(meta.is_dir(), "unsafe_state_directory")?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::DirBuilder::new().mode(0o700).create(&walked)?;
+                    created.push(walked.clone());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error("unsafe_state_directory"))?;
+        // SAFETY: `c_path` is NUL-terminated and lives for the call;
+        // `O_NOFOLLOW` and `O_DIRECTORY` refuse a symlink or a non-directory.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: `fd` is a fresh, owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        check(
+            meta.is_dir()
+                && meta.uid() == rustix::process::getuid().as_raw()
+                && meta.mode() & 0o777 == 0o700,
+            "unsafe_state_directory",
+        )?;
+        Ok(Self {
+            path,
+            file,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    /// Refuse the directory once anything about it changed since `open`: the
+    /// path replaced or turned into a symlink, the owner or the mode.
+    fn recheck(&self) -> Result<()> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        let held = self.file.metadata()?;
+        check(
+            meta.is_dir()
+                && meta.uid() == rustix::process::getuid().as_raw()
+                && meta.mode() & 0o777 == 0o700
+                && (meta.dev(), meta.ino()) == (self.dev, self.ino)
+                && (held.dev(), held.ino()) == (self.dev, self.ino),
+            "unsafe_state_directory",
+        )
+    }
+    /// Open `name` relative to the held descriptor, never through the path,
+    /// so a replaced directory cannot redirect a lease file.
+    fn open(&self, name: &CStr, flags: libc::c_int, mode: mode_t) -> io::Result<File> {
+        // SAFETY: `name` is NUL-terminated and the descriptor is owned by
+        // `self.file`, which outlives the call.
+        let fd = unsafe {
+            libc::openat(
+                self.file.as_raw_fd(),
+                name.as_ptr(),
+                flags | O_CLOEXEC,
+                mode as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a fresh, owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+/// The only kind of file lease state is read from or written to.
+fn private_file(file: &File) -> Result<()> {
+    let st = file.metadata()?;
+    check(
+        st.is_file()
+            && st.nlink() == 1
+            && st.mode() & 0o777 == 0o600
+            && st.uid() == rustix::process::getuid().as_raw(),
+        "unsafe_state_file",
+    )
 }
 
 /// Lease state in one private directory, serialized by an advisory lock on
 /// `leases.lock` so threads and processes cannot grant the same resource twice.
 pub struct LeaseRegistry {
-    dir: PathBuf,
-    state: PathBuf,
+    dir: StateDir,
 }
-struct StateLock(std::fs::File);
+struct StateLock(File);
 impl Drop for StateLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
 }
+const STATE_FILE: &CStr = c"leases.json";
+const LOCK_FILE: &CStr = c"leases.lock";
 impl LeaseRegistry {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref();
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(dir)?;
-        let meta = fs::symlink_metadata(dir)?;
-        check(
-            meta.is_dir()
-                && meta.uid() == rustix::process::getuid().as_raw()
-                && meta.mode() & 0o077 == 0,
-            "unsafe_state_directory",
-        )?;
-        let dir = dir.canonicalize()?;
         Ok(Self {
-            state: dir.join("leases.json"),
-            dir,
+            dir: StateDir::adopt(dir.as_ref())?,
         })
     }
+    /// Open `leases.lock`, creating it only when absent. Creating an existing
+    /// file on Darwin intermittently fails with `ENOENT` under contention, so
+    /// the steady state is a plain open and creation is `O_EXCL` with a retry.
+    fn lock_file(&self) -> Result<File> {
+        let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK;
+        for _ in 0..4 {
+            match self.dir.open(LOCK_FILE, flags, 0) {
+                Ok(file) => return Ok(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match self.dir.open(LOCK_FILE, flags | O_CREAT | O_EXCL, 0o600) {
+                        Ok(file) => return Ok(file),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error("io_error"))
+    }
+    /// Read the snapshot. A missing file is the first run; an existing one
+    /// is accepted only when it is exactly one valid snapshot.
+    fn load(&self) -> Result<State> {
+        let file = match self
+            .dir
+            .open(STATE_FILE, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(State {
+                    schema: 1,
+                    ..State::default()
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        private_file(&file)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        check(bytes.len() <= MAX_STATE_BYTES, "lease_state_too_large")?;
+        check(!claims_sdk_permission(&bytes), "sdk_permission_claim")?;
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        let strict = Strict::deserialize(&mut de).map_err(|_| Error("invalid_lease_state"))?;
+        de.end().map_err(|_| Error("invalid_lease_state"))?;
+        let Strict::Object(top) = strict else {
+            return Err(Error("invalid_lease_state"));
+        };
+        let keys: BTreeSet<_> = top.keys().map(String::as_str).collect();
+        check(keys == State::KEYS.into(), "invalid_lease_state")?;
+        let value = serde_json::to_value(&top).map_err(|_| Error("invalid_lease_state"))?;
+        let state: State =
+            serde_json::from_value(value).map_err(|_| Error("invalid_lease_state"))?;
+        check(state.schema == 1, "invalid_lease_state")?;
+        state.audit()?;
+        Ok(state)
+    }
+    /// Publish `bytes` as the whole next snapshot: one temporary file, then
+    /// a rename, so a crash leaves either the old or the new complete state.
+    /// An unreadable snapshot refuses every later operation.
+    fn publish(&self, bytes: &[u8]) -> Result<()> {
+        let tmp = CString::new(format!(".{}.tmp", id())).map_err(|_| Error("io_error"))?;
+        let result = (|| -> Result<()> {
+            let file = self
+                .dir
+                .open(&tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)?;
+            (&file).write_all(bytes)?;
+            drop(file);
+            let renamed = unsafe {
+                libc::renameat(
+                    self.dir.file.as_raw_fd(),
+                    tmp.as_ptr(),
+                    self.dir.file.as_raw_fd(),
+                    STATE_FILE.as_ptr(),
+                )
+            };
+            if renamed != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            // SAFETY: both strings are NUL-terminated and live for the call.
+            unsafe {
+                libc::unlinkat(self.dir.file.as_raw_fd(), tmp.as_ptr(), 0);
+            }
+        }
+        result
+    }
     /// Run `op` under the lock against the on-disk state, expiring overdue
-    /// leases first and persisting whatever changed.
-    fn with<T>(&self, op: impl FnOnce(&mut State, DateTime<Utc>) -> Result<T>) -> Result<T> {
-        let _lock = StateLock(secure_file(&self.dir.join("leases.lock"), true)?);
+    /// leases first and persisting whatever changed. `headroom` is the space
+    /// a state-growing operation must leave below the size ceiling for the
+    /// lifecycle stamps that follow its grant.
+    fn with<T>(
+        &self,
+        headroom: usize,
+        op: impl FnOnce(&mut State, DateTime<Utc>) -> Result<T>,
+    ) -> Result<T> {
+        let _lock = StateLock(self.lock_file()?);
         _lock.0.lock()?;
-        let mut state = State::load(&self.state)?;
+        self.dir.recheck()?;
+        let mut state = self.load()?;
         let at = Utc::now();
         state.sweep(at)?;
         let value = op(&mut state, at)?;
         if state.dirty {
-            state.save(&self.dir, &self.state)?;
+            let bytes = serde_json::to_vec(&state)?;
+            // A state-growing op must leave its `headroom` strictly below the
+            // ceiling: at the exact boundary its own grant or renewal would
+            // consume the space its lifecycle stamp needs, and
+            // `verify`/`release`/`revoke` would deadlock. The lifecycle ops
+            // themselves (headroom 0) may fill the ceiling to the byte.
+            let ceiling = if headroom == 0 {
+                MAX_STATE_BYTES + 1
+            } else {
+                MAX_STATE_BYTES - headroom
+            };
+            check(bytes.len() < ceiling, "lease_state_too_large")?;
+            self.publish(&bytes)?;
         }
         Ok(value)
     }
-    /// Grant the exclusive lease on one resource. A live lease on the same
-    /// resource is `resource_busy`; a reused `idempotency_key` returns the
-    /// original grant or reports `idempotency_conflict`.
+
+    /// Grant the exclusive lease on one resource, whatever its type. A live
+    /// lease on the same `resource_id` is `resource_busy`; a reused
+    /// `idempotency_key` returns the original grant or reports
+    /// `idempotency_conflict`.
     pub fn acquire(&self, r: &LeaseRequest<'_>) -> Result<Lease> {
         r.validate()?;
         let fingerprint = digest(serde_json::to_vec(&json!([
@@ -421,8 +842,7 @@ impl LeaseRegistry {
             r.decision_receipt_id,
             r.reason
         ]))?);
-        self.with(|state, at| {
-            let key = LeaseScope::key(r.resource_type, r.resource_id);
+        self.with(STATE_HEADROOM, |state, at| {
             if let Some(b) = state.idempotency.get(r.idempotency_key) {
                 check(b.fingerprint == fingerprint, "idempotency_conflict")?;
                 let lease = state
@@ -432,12 +852,11 @@ impl LeaseRegistry {
                 check(lease.live(at)?, "lease_not_active")?;
                 return Ok(lease.clone());
             }
-            let anchor = state.resources.entry(key).or_default();
+            let anchor = state.resources.entry(r.resource_id.into()).or_default();
             check(anchor.lease_id.is_none(), "resource_busy")?;
-            // Every grant is a new lease, so the per-lease and per-resource
-            // ceilings coincide and back both fields from one counter.
-            let generation = anchor.generation + 1;
-            check(generation <= MAX_GENERATION, "fencing_exhausted")?;
+            // Every grant and every renewal advances the one counter of the
+            // resource; it backs both fields and never wraps.
+            let generation = next_generation(anchor.generation)?;
             let lease = Lease {
                 lease_id: format!("lease-{}", id()),
                 scope: LeaseScope {
@@ -483,84 +902,136 @@ impl LeaseRegistry {
     }
     /// Confirm the holder still owns a live lease.
     pub fn verify(&self, lease_id: &str, fencing_token: u64) -> Result<Lease> {
-        self.with(|state, at| {
+        self.with(0, |state, at| {
             let lease = Self::holder(state, lease_id, fencing_token)?;
             check(lease.live(at)?, "lease_not_active")?;
             Ok(lease.clone())
         })
     }
-    /// Release the slot. Repeating a release of the same `(lease_id,
-    /// fencing_token)` is idempotent and never touches a newer lease.
+    /// Release the resource. Repeating a release of the same `(lease_id,
+    /// fencing_token)` is idempotent until a later lease has taken the
+    /// resource; from then on the old holder is `stale_generation`.
     pub fn release(&self, lease_id: &str, fencing_token: u64) -> Result<Lease> {
-        self.with(|state, at| {
+        self.with(0, |state, at| {
             let lease = Self::holder(state, lease_id, fencing_token)?;
+            let resource_id = lease.scope.resource_id.clone();
             if lease.state == LeaseState::Released {
+                let taken = state
+                    .resources
+                    .get(&resource_id)
+                    .is_none_or(|a| a.generation > lease.generation);
+                check(!taken, "stale_generation")?;
                 return Ok(lease.clone());
             }
             check(lease.live(at)?, "lease_not_active")?;
-            let scope = lease.scope.clone();
-            let lease = state
-                .leases
-                .get_mut(lease_id)
-                .ok_or(Error("stale_generation"))?;
-            lease.state = LeaseState::Released;
-            lease.released_at = Some(stamp(at));
-            let anchor = state
-                .resources
-                .get_mut(&LeaseScope::key(scope.resource_type, &scope.resource_id));
-            if let Some(a) = anchor.filter(|a| a.lease_id.as_deref() == Some(lease_id)) {
-                a.lease_id = None;
-            }
+            let released = {
+                let lease = state
+                    .leases
+                    .get_mut(lease_id)
+                    .ok_or(Error("stale_generation"))?;
+                lease.state = LeaseState::Released;
+                lease.released_at = Some(stamp(at));
+                lease.clone()
+            };
+            state.free(&resource_id, lease_id)?;
             state.dirty = true;
-            Ok(lease.clone())
+            Ok(released)
         })
     }
     /// Extend a live lease; `ttl_seconds` is the new total lifetime since
-    /// acquisition and must exceed the current one. Only the holder may renew.
-    pub fn renew(&self, lease_id: &str, fencing_token: u64, ttl_seconds: u64) -> Result<Lease> {
+    /// acquisition and must exceed the current one. Only the holder may
+    /// renew. The renewal is a new grant under the contract: it advances
+    /// `generation` and `fencing_token` of the same `lease_id` and binds
+    /// `idempotency_key`, a key no earlier grant or renewal used.
+    pub fn renew(
+        &self,
+        lease_id: &str,
+        fencing_token: u64,
+        ttl_seconds: u64,
+        idempotency_key: &str,
+    ) -> Result<Lease> {
         check(
             (MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&ttl_seconds),
             "invalid_ttl",
         )?;
-        self.with(|state, at| {
-            let lease = Self::holder(state, lease_id, fencing_token)?;
-            check(lease.live(at)?, "lease_not_active")?;
-            check(ttl_seconds > lease.ttl_seconds, "invalid_ttl")?;
+        check(
+            valid_idempotency_key(idempotency_key),
+            "invalid_idempotency_key",
+        )?;
+        let fingerprint = digest(serde_json::to_vec(&json!([lease_id, ttl_seconds]))?);
+        self.with(STATE_HEADROOM, |state, at| {
+            // A replay returns the original renewal whatever token it names;
+            // the same key with other parameters is always a conflict.
+            if let Some(b) = state.idempotency.get(idempotency_key) {
+                check(b.fingerprint == fingerprint, "idempotency_conflict")?;
+                return Ok(state
+                    .leases
+                    .get(&b.lease_id)
+                    .ok_or(Error("invalid_lease_state"))?
+                    .clone());
+            }
+            let (resource_id, previous_key) = {
+                let lease = Self::holder(state, lease_id, fencing_token)?;
+                check(lease.live(at)?, "lease_not_active")?;
+                check(ttl_seconds > lease.ttl_seconds, "invalid_ttl")?;
+                (
+                    lease.scope.resource_id.clone(),
+                    lease.idempotency_key.clone(),
+                )
+            };
+            let generation = {
+                let anchor = state
+                    .resources
+                    .get_mut(&resource_id)
+                    .ok_or(Error("invalid_lease_state"))?;
+                let generation = next_generation(anchor.generation)?;
+                anchor.generation = generation;
+                generation
+            };
+            state.idempotency.remove(&previous_key);
             let lease = state
                 .leases
                 .get_mut(lease_id)
                 .ok_or(Error("stale_generation"))?;
             lease.ttl_seconds = ttl_seconds;
+            lease.generation = generation;
+            lease.fencing_token = generation;
+            lease.idempotency_key = idempotency_key.into();
+            state.idempotency.insert(
+                idempotency_key.into(),
+                Binding {
+                    fingerprint,
+                    lease_id: lease_id.into(),
+                },
+            );
             state.dirty = true;
             Ok(lease.clone())
         })
     }
-    /// Coordinator action: end a live lease immediately and free its slot.
+    /// Coordinator action: end a live lease immediately and free its resource.
     /// The holder's token is rejected from here on.
     pub fn revoke(&self, lease_id: &str) -> Result<Lease> {
-        self.with(|state, at| {
+        self.with(0, |state, at| {
             let lease = state.leases.get(lease_id).ok_or(Error("unknown_lease"))?;
             check(lease.live(at)?, "lease_not_active")?;
-            let scope = lease.scope.clone();
-            let lease = state
-                .leases
-                .get_mut(lease_id)
-                .ok_or(Error("unknown_lease"))?;
-            lease.state = LeaseState::Revoked;
-            lease.revoked_at = Some(stamp(at));
-            let anchor = state
-                .resources
-                .get_mut(&LeaseScope::key(scope.resource_type, &scope.resource_id));
-            if let Some(a) = anchor.filter(|a| a.lease_id.as_deref() == Some(lease_id)) {
-                a.lease_id = None;
-            }
+            let resource_id = lease.scope.resource_id.clone();
+            let revoked = {
+                let lease = state
+                    .leases
+                    .get_mut(lease_id)
+                    .ok_or(Error("unknown_lease"))?;
+                lease.state = LeaseState::Revoked;
+                lease.revoked_at = Some(stamp(at));
+                lease.clone()
+            };
+            state.free(&resource_id, lease_id)?;
             state.dirty = true;
-            Ok(lease.clone())
+            Ok(revoked)
         })
     }
     /// Read one record in any state.
     pub fn lease(&self, lease_id: &str) -> Result<Lease> {
-        self.with(|state, _| {
+        self.with(0, |state, _| {
             state
                 .leases
                 .get(lease_id)
@@ -568,21 +1039,101 @@ impl LeaseRegistry {
                 .ok_or(Error("unknown_lease"))
         })
     }
-    /// The live holder of a resource, if any.
-    pub fn active(&self, resource_type: ResourceType, resource_id: &str) -> Result<Option<Lease>> {
+    /// The live holder of a resource, whatever its type, if any.
+    pub fn active(&self, resource_id: &str) -> Result<Option<Lease>> {
         identifier(resource_id, "invalid_resource_id")?;
-        self.with(|state, _| {
+        self.with(0, |state, _| {
             let id = state
                 .resources
-                .get(&LeaseScope::key(resource_type, resource_id))
+                .get(resource_id)
                 .and_then(|a| a.lease_id.as_deref());
             Ok(id.and_then(|id| state.leases.get(id).cloned()))
         })
     }
 }
-
+/// The next generation of a resource: strictly above `current`, never
+/// past the contract ceiling, never wrapped to zero.
+fn next_generation(current: u64) -> Result<u64> {
+    check(current < MAX_GENERATION, "fencing_exhausted")?;
+    Ok(current + 1)
+}
 /// Contract identifier: `^[a-z][a-z0-9._-]*$`, 2..=64. The charset admits no
 /// slash, so neither absolute paths nor `..` traversal can be expressed.
+/// A receipt field: an identifier that also carries no path or credential.
+fn receipt_identifier(text: &str) -> Result<()> {
+    identifier(text, "invalid_receipt_context")?;
+    check(!leak(text), "invalid_receipt_context")
+}
+/// Contract `idempotency_key`: 8..=128, `^[a-z0-9][a-z0-9._:-]*$`.
+fn valid_idempotency_key(key: &str) -> bool {
+    (8..=128).contains(&key.len())
+        && key.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._:-".contains(c))
+}
+/// The contract `safe_text` anti-leak patterns: absolute paths, home paths,
+/// `file:` URLs and credential prefixes.
+fn leak(text: &str) -> bool {
+    sensitive(text)
+        || [
+            "/Users/",
+            "/users/",
+            "/home/",
+            "/private/",
+            "/var/",
+            "/tmp/",
+            "file://",
+            "~/",
+            "C:\\",
+            "c:\\",
+        ]
+        .iter()
+        .any(|p| text.contains(p))
+        || {
+            let lower = text.to_ascii_lowercase();
+            [
+                "apikey",
+                "token",
+                "secret",
+                "password",
+                "credential",
+                "bearer",
+                "authorization",
+            ]
+            .iter()
+            .any(|w| lower.contains(w))
+        }
+        || credential_token(text)
+}
+/// Credential-shaped tokens exactly where the frozen `safe_text` pattern
+/// places them: at the start or after a character that is not part of an
+/// identifier (`[A-Za-z0-9_-]`). This keeps an ordinary word like
+/// `task-synthetic-0001` from matching the `sk-` prefix inside `task-`.
+fn credential_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let bounded = |at: usize| {
+        at == 0 || !matches!(bytes[at - 1], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')
+    };
+    let at = |needle: &str| -> bool { text.match_indices(needle).any(|(idx, _)| bounded(idx)) };
+    let tail = |needle: &str, n: usize, ok: &dyn Fn(u8) -> bool| -> bool {
+        text.match_indices(needle).any(|(idx, _)| {
+            bounded(idx)
+                && bytes
+                    .get(idx + needle.len()..idx + needle.len() + n)
+                    .is_some_and(|s| s.len() == n && s.iter().all(|b| ok(*b)))
+        })
+    };
+    let alnum = |b: u8| b.is_ascii_alphanumeric();
+    tail("sk-", 8, &alnum)
+        || tail("ghp_", 8, &alnum)
+        || tail("ghp-", 8, &alnum)
+        || tail("xoxb-", 8, &|b: u8| alnum(b) || b == b'-')
+        || tail("AKIA", 16, &|b: u8| {
+            b.is_ascii_uppercase() || b.is_ascii_digit()
+        })
+        || at("passwd=")
+}
 fn identifier<'a>(text: &'a str, code: &'static str) -> Result<&'a str> {
     check(
         (2..=64).contains(&text.len())
@@ -624,10 +1175,17 @@ fn sha256(text: &str) -> Result<()> {
         "invalid_receipt_context",
     )
 }
+/// A parsed instant. Any illegal RFC 3339 value, and any year outside
+/// `1..=9999` (which the contract rejects), is refused.
 fn instant(text: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text)
+    let at = DateTime::parse_from_rfc3339(text)
         .map(|t| t.with_timezone(&Utc))
-        .map_err(|_| Error("invalid_lease_state"))
+        .map_err(|_| Error("invalid_lease_state"))?;
+    check(
+        (MIN_YEAR..=MAX_YEAR).contains(&at.year()),
+        "invalid_lease_state",
+    )?;
+    Ok(at)
 }
 fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
