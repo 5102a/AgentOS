@@ -1132,6 +1132,32 @@ mod tests {
         assert_eq!(g.settle().unwrap_err(), Error("process_cleanup_failed"));
     }
     #[test]
+    fn linux_starttime_ticks_convert_to_epoch_seconds() {
+        // Typical 100 Hz host booted at btime 1_700_000_000: 5_000 ticks after boot.
+        assert_eq!(
+            linux_starttime_to_unix_secs(1_700_000_000, 5_000, 100),
+            Some(1_700_000_050)
+        );
+        assert_eq!(
+            linux_starttime_to_unix_secs(1_700_000_000, 0, 100),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            linux_starttime_to_unix_secs(1_700_000_000, 99, 100),
+            Some(1_700_000_000)
+        );
+        // Non-100 Hz clocks divide correctly.
+        assert_eq!(linux_starttime_to_unix_secs(1_000, 250, 250), Some(1_001));
+        // Zero clock rate must never divide by zero.
+        assert_eq!(linux_starttime_to_unix_secs(1_700_000_000, 5_000, 0), None);
+        // Overflow fails closed.
+        assert_eq!(linux_starttime_to_unix_secs(u64::MAX, 100, 100), None);
+        // A boot-relative tick count (e.g. 5_000) is far below an epoch-based
+        // run_start (1.799e9), which was the Linux skip-all bug.
+        let converted = linux_starttime_to_unix_secs(1_799_000_000, 5_000, 100).unwrap();
+        assert!(converted >= 1_799_000_049);
+    }
+    #[test]
     fn procargs2_environ_matches_only_exact_env_entry() {
         // argc, exec_path, NUL padding, argv..., NUL padding, environ...
         let build = |argv: &[&str], env: &[&str]| {
@@ -1188,6 +1214,32 @@ mod tests {
         b.push(0);
         b.extend_from_slice(b"AGENTOS_EXEC_RUN=abc\0");
         assert!(parse_procargs2_environ(&b, needle));
+    }
+    #[test]
+    fn sentinel_fd_is_read_only_and_rejects_child_writes() {
+        use std::os::unix::process::CommandExt;
+        let mut sentinel = Sentinel::create().unwrap();
+        let fd = sentinel.file_fd.as_ref().unwrap().as_raw_fd();
+        let path = sentinel.path.clone();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(format!("echo evil >&{fd}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only async-signal-safe fcntl runs before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::fcntl(fd, libc::F_SETFD, 0);
+                Ok(())
+            });
+        }
+        let status = cmd.status().unwrap();
+        assert!(
+            !status.success(),
+            "child wrote to inherited sentinel fd: {status}"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        sentinel.close_parent_ends();
     }
     #[cfg(target_os = "macos")]
     #[test]

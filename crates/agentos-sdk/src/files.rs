@@ -589,6 +589,8 @@ mod tests {
             classify_failure(true, false, true),
             Error("rollback_failed")
         );
+        assert_eq!(classify_failure(true, true, true), Error("rollback_failed"));
+        assert_eq!(classify_failure(false, true, true), Error("cleanup_failed"));
         assert_eq!(
             put_failure_error(true, false, true, Error("workspace_changed")),
             Error("rollback_failed")
