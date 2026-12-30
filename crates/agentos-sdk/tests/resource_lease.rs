@@ -203,23 +203,13 @@ fn release_is_idempotent_and_a_stale_holder_cannot_touch_the_new_lease() {
     // guessed tokens: the new lease is untouched every time.
     for token in [first.fencing_token, second.fencing_token, 0, u64::MAX] {
         let before = r.lease(&second.lease_id).unwrap();
-        // The takeover ended the idempotent replay of the first release.
+        // The takeover ended the idempotent replay of the first release, and
+        // it outranks every other answer for the dead record.
         code(r.release(&first.lease_id, token), "stale_generation");
-        code(
-            r.verify(&first.lease_id, token),
-            if token == first.fencing_token {
-                "lease_not_active"
-            } else {
-                "stale_generation"
-            },
-        );
+        code(r.verify(&first.lease_id, token), "stale_generation");
         code(
             r.renew(&first.lease_id, token, 120, "idem-renew-reject-0001"),
-            if token == first.fencing_token {
-                "lease_not_active"
-            } else {
-                "stale_generation"
-            },
+            "stale_generation",
         );
         assert_eq!(r.lease(&second.lease_id).unwrap(), before);
         assert_eq!(r.active("slot-build-01").unwrap(), Some(second.clone()));
@@ -295,25 +285,14 @@ fn an_expired_lease_is_reclaimed_by_a_higher_generation() {
         .unwrap();
     assert_eq!((new.fencing_token, new.generation), (2, 2));
     assert_ne!(new.lease_id, old.lease_id);
+    // The takeover outranks every other answer for a dead record.
     for token in [old.fencing_token, new.fencing_token] {
-        code(
-            r.verify(&old.lease_id, token),
-            if token == old.fencing_token {
-                "lease_not_active"
-            } else {
-                "stale_generation"
-            },
-        );
-        // The takeover outranks every other answer for a dead record.
+        code(r.verify(&old.lease_id, token), "stale_generation");
         code(r.release(&old.lease_id, token), "stale_generation");
         code(r.revoke(&old.lease_id), "stale_generation");
         code(
             r.renew(&old.lease_id, token, 120, "idem-renew-reject-0001"),
-            if token == old.fencing_token {
-                "lease_not_active"
-            } else {
-                "stale_generation"
-            },
+            "stale_generation",
         );
         assert_eq!(r.active("slot-build-01").unwrap(), Some(new.clone()));
     }
@@ -992,6 +971,7 @@ fn one_resource_id_is_exclusive_whatever_its_type() {
         .unwrap();
     assert_eq!((sim.fencing_token, sim.generation), (3, 3));
     assert_eq!(r.active("slot-a").unwrap(), Some(sim.clone()));
+    // The takeover outranks every other answer for the dead record.
     code(
         r.verify(&slot.lease_id, slot.fencing_token),
         "lease_not_active",

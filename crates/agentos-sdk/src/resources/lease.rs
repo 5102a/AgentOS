@@ -44,9 +44,6 @@ const MAX_STATE_BYTES: usize = 8 << 20;
 /// Strictly above the worst net growth of one transition, so by induction
 /// every active lease can always be terminated, in any order.
 const TERM_RESERVE_BASE: usize = 640;
-/// How many derivations of a terminal key are tried before a snapshot is
-/// called corrupt.
-const TERMINAL_KEY_NONCES: u64 = 8;
 /// Years the frozen contract accepts in an RFC 3339 instant.
 const MIN_YEAR: i32 = 1;
 const MAX_YEAR: i32 = 9999;
@@ -459,15 +456,20 @@ fn terminal_key(lease_id: &str, generation: u64, revoked: bool, nonce: u64) -> R
     ]))?);
     Ok(format!("term-{kind}-{}", &hash[..32]))
 }
-/// Whether `key` is one of the derivations this terminal record could have
-/// produced.
-fn is_terminal_key(lease_id: &str, generation: u64, revoked: bool, key: &str) -> Result<bool> {
-    for nonce in 0..TERMINAL_KEY_NONCES {
-        if terminal_key(lease_id, generation, revoked, nonce)? == key {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Whether `key` has the shape a derived terminal key always has: the role
+/// prefix and a 32-character hex digest, 41 bytes whatever the nonce was.
+/// The nonce of a derivation is unbounded — an external grant may already
+/// hold any number of the candidates — so the derivation itself is not
+/// replayed here. The binding beside it still pins the lease, the generation
+/// and the terminal fingerprint, which no other key can satisfy.
+fn is_terminal_key(revoked: bool, key: &str) -> bool {
+    let prefix = if revoked { "term-rev-" } else { "term-rel-" };
+    key.strip_prefix(prefix).is_some_and(|hash| {
+        hash.len() == 32
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 /// The bytes one live lease keeps free below the ceiling for its own
 /// termination.
@@ -587,6 +589,7 @@ impl State {
         let n = l.keys.len();
         let terminated = matches!(l.state, LeaseState::Released | LeaseState::Revoked);
         check(n >= 1 && (n >= 2 || !terminated), "invalid_lease_state")?;
+        let live = if terminated { n - 1 } else { n };
         let binding = |i: usize| -> Result<&Binding> {
             let b = self.idempotency.get(&l.keys[i]).ok_or(BAD)?;
             check(b.lease_id == l.lease_id, "invalid_lease_state")?;
@@ -597,16 +600,15 @@ impl State {
             Ok(b)
         };
         let first = binding(0)?;
-        check(first.grant && first.generation >= 1, "invalid_lease_state")?;
+        check(first.grant, "invalid_lease_state")?;
         check(
             first.fingerprint == grant_fingerprint(l, first.ttl_seconds)?,
             "invalid_lease_state",
         )?;
-        let live = if terminated { n - 1 } else { n };
         for i in 1..live {
             let (prev, cur) = (binding(i - 1)?, binding(i)?);
             check(
-                !cur.grant && cur.generation == prev.generation + 1,
+                !cur.grant && prev.generation.checked_add(1) == Some(cur.generation),
                 "invalid_lease_state",
             )?;
             check(cur.ttl_seconds > prev.ttl_seconds, "invalid_lease_state")?;
@@ -626,7 +628,7 @@ impl State {
         let term = binding(n - 1)?;
         check(
             !term.grant
-                && term.generation == last.generation + 1
+                && last.generation.checked_add(1) == Some(term.generation)
                 && term.generation == l.generation,
             "invalid_lease_state",
         )?;
@@ -641,7 +643,7 @@ impl State {
             "invalid_lease_state",
         )?;
         check(
-            is_terminal_key(&l.lease_id, term.generation, revoked, &l.keys[n - 1])?,
+            is_terminal_key(revoked, &l.keys[n - 1]),
             "invalid_lease_state",
         )
     }
@@ -939,18 +941,23 @@ impl LeaseRegistry {
     fn lock_file(&self) -> Result<File> {
         let flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK;
         for _ in 0..4 {
-            match self.dir.open(LOCK_FILE, flags, 0) {
-                Ok(file) => return Ok(file),
+            let file = match self.dir.open(LOCK_FILE, flags, 0) {
+                Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     match self.dir.open(LOCK_FILE, flags | O_CREAT | O_EXCL, 0o600) {
-                        Ok(file) => return Ok(file),
+                        Ok(file) => file,
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e.into()),
                     }
                 }
                 Err(e) => return Err(e.into()),
-            }
+            };
+            // Every read and every write holds this file, so it is held to the
+            // same rules as the snapshot it guards: an opened-up lock is
+            // refused instead of serialized on.
+            private_file(&file)?;
+            return Ok(file);
         }
         Err(Error("io_error"))
     }
@@ -1195,14 +1202,18 @@ impl LeaseRegistry {
         // generation under an already recorded key and call it a conflict.
         // The key is derived, never appended, so no length of the keys before
         // it can fold it back onto one of them.
-        let mut nonce = 0;
+        // The nonce is unbounded: an external grant on another resource may
+        // already hold any number of the candidates, and the snapshot itself
+        // is bounded, so the search ends after at most one step per bound key.
+        // Every derivation is 41 bytes whatever the nonce, so the room a live
+        // lease keeps for its own termination still covers this step.
+        let mut nonce = 0u64;
         let key = loop {
             let candidate = terminal_key(lease_id, advanced, revoked, nonce)?;
             if !state.idempotency.contains_key(&candidate) {
                 break candidate;
             }
             nonce += 1;
-            check(nonce < TERMINAL_KEY_NONCES, "idempotency_conflict")?;
         };
         let fingerprint = terminal_fingerprint(lease_id, lease.ttl_seconds, advanced, revoked)?;
         lease.state = if revoked {
@@ -1238,7 +1249,9 @@ impl LeaseRegistry {
     pub fn verify(&self, lease_id: &str, fencing_token: u64) -> Result<Lease> {
         self.with(false, |state, at| {
             let lease = Self::holder(state, lease_id, fencing_token)?;
-            check(lease.live(at)?, "lease_not_active")?;
+            if !lease.live(at)? {
+                return Err(Self::dead(state, lease));
+            }
             Ok(lease.clone())
         })
     }
@@ -1277,6 +1290,17 @@ impl LeaseRegistry {
             .get(&lease.scope.resource_id)
             .is_some_and(|a| a.generation > lease.generation)
     }
+    /// Why a lease that is no longer live cannot be used: a takeover outranks
+    /// every other answer for a dead record, so `release`, `revoke`, `renew`
+    /// and `verify` all answer `stale_generation` once a later lease holds the
+    /// resource, and `lease_not_active` while it is still free.
+    fn dead(state: &State, lease: &Lease) -> Error {
+        if Self::taken_over(state, lease) {
+            Error("stale_generation")
+        } else {
+            Error("lease_not_active")
+        }
+    }
     /// Extend a live lease; `ttl_seconds` is the new total lifetime since
     /// acquisition and must exceed the current one. Only the holder may
     /// renew. The renewal is a new grant under the contract: it advances
@@ -1311,13 +1335,17 @@ impl LeaseRegistry {
                     .leases
                     .get(&b.lease_id)
                     .ok_or(Error("invalid_lease_state"))?;
-                check(lease.live(at)?, "lease_not_active")?;
+                if !lease.live(at)? {
+                    return Err(Self::dead(state, lease));
+                }
                 check(b.generation == lease.generation, "stale_generation")?;
                 return Ok(lease.clone());
             }
             let resource_id = {
                 let lease = Self::holder(state, lease_id, fencing_token)?;
-                check(lease.live(at)?, "lease_not_active")?;
+                if !lease.live(at)? {
+                    return Err(Self::dead(state, lease));
+                }
                 check(ttl_seconds > lease.ttl_seconds, "invalid_ttl")?;
                 // The new expiry is computed and bounded exactly as on load
                 // and in `receipt`, before anything is written: a renewal that
@@ -1528,24 +1556,31 @@ fn identifier<'a>(text: &'a str, code: &'static str) -> Result<&'a str> {
 }
 /// Contract `safe_text`: 1..=200 chars, no path separators or control
 /// characters, and none of the key, credential or authorization words.
-/// Whether a text shows nothing to a reader: blank, control characters or
-/// the zero-width formatting characters a reason or an issuer may not hide
-/// behind.
+/// Whether a text shows nothing to a reader, or hides something behind a
+/// character no reader can see: control characters, the zero-width and
+/// bidirectional formatting characters, and the placeholder blanks a reason
+/// or an issuer may not hide behind. A text that carries none of them still
+/// has to show at least one visible character once whitespace is stripped.
 fn hidden(text: &str) -> bool {
-    text.trim().is_empty()
-        || text.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{200B}'
-                        | '\u{200C}'
-                        | '\u{200D}'
-                        | '\u{2060}'
-                        | '\u{FEFF}'
-                        | '\u{00AD}'
-                        | '\u{034F}'
-                )
-        })
+    let invisible = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{115F}'..='\u{1160}'
+                    | '\u{17B4}'..='\u{17B5}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{FEFF}'
+                    | '\u{FFA0}'
+            )
+    };
+    text.chars().any(invisible) || !text.chars().any(|c| !c.is_whitespace() && !invisible(c))
 }
 fn safe_text(text: &str) -> bool {
     (1..=200).contains(&text.chars().count())
@@ -1581,6 +1616,9 @@ fn rfc3339_shape(text: &str) -> bool {
         || !digits(14, 16)
         || b[16] != b':'
         || !digits(17, 19)
+        // No leap second: the frozen validator refuses `:60`, so a receipt
+        // carrying one would be rejected downstream as `schema`.
+        || b[17] > b'5'
     {
         return false;
     }
