@@ -8,7 +8,8 @@ from functools import partial
 from html import escape
 
 from opendesign_billing import vela, window_check
-from plan_only import decision
+from plan_only import decision, UnlimitedProtection, zero_fallback
+from receipts import bound_model, UNLIMITED
 from sources import private, status
 
 GO = ("go02", "go03", "go04", "go05")
@@ -19,7 +20,7 @@ VARIANT = MODEL + "-1214"
 
 
 def scoped_model(key):
-    return VARIANT if key == "go03" else MODEL
+    return VARIANT if key in ("go03", "omp") else MODEL
 
 
 def identity(workspace):
@@ -123,6 +124,9 @@ def register(root, old, auto):
         elif slot == "omp" and w and manifest.get("ultra_match") == identity(w):
             gateway = "omp"
         model = scoped_model(gateway or slot)
+        if slot == "omp" and target.get("model") in (*UNLIMITED, MODEL):
+            # Legacy target locates the profile only, never authorizes a model.
+            model = target["model"]
         directory = root if slot == "omp" else root / slot
         reason = None
         if not w or not (directory / "profile/config.json").is_file():
@@ -168,6 +172,8 @@ def register(root, old, auto):
             "operator": operator,
             "gateway": gateway,
             "model": model,
+            "workspace_tag": tag,
+            "models": UNLIMITED if slot == "omp" else (model,),
         }
     return candidates
 
@@ -180,6 +186,9 @@ def overview(q, inv, candidates, now):
         x = q.get(slot, {})
         model = info.get("model", scoped_model(slot))
         gateway = info.get("gateway")
+        native = slot == "omp" and "od_index" in inv
+        if native and inv.get("od_preview"):
+            model = bound_model(client.get("model"))
         state = info.get("problem") or status(x, now)
         if state == "有效" and (
             x.get("model") != model
@@ -189,18 +198,32 @@ def overview(q, inv, candidates, now):
         if state == "有效" and slot in GO and ("short" not in x or "week" not in x):
             state = "窗口不全"
         proof = inv.get("od_protections", {}).get(slot)
-        if state != "有效":
+        if native:
+            proof = inv.get("od_routes", {}).get(slot)
+        if native and not proof:
+            reason = info.get("problem") or inv["od_errors"].get(
+                bound_model(client.get("model")), "非当前精确客户端绑定"
+            )
+        elif native and (
+            model not in info.get("models", ())
+            or gateway != slot
+            or x.get("workspace_tag") != info.get("workspace_tag")
+        ):
+            reason = "无限池空间或槽位未核实"
+        elif slot in GO and gateway and gateway != slot and proof:
+            reason = "网关槽位错绑"
+        elif state != "有效":
             reason = state
         elif info.get("operator"):
             reason = "待核对密钥前缀"
         elif not info.get("matched"):
             reason = "密钥待核对"
-        elif not client.get("matches") or not client.get("model", "").endswith(
-            "/" + model
-        ):
+        elif not client.get("matches") or bound_model(client.get("model")) != model:
             reason = "非当前模型"
         else:
             reason = decision(x, client["model"], now, proof)
+        if native and reason and model in UNLIMITED:
+            inv["od_errors"][model] = reason
         if not reason:
             routes[slot] = proof
         wallet = "未知"
@@ -221,7 +244,15 @@ def overview(q, inv, candidates, now):
                 "model": model,
                 "binding": binding,
                 "gateway": ("多用途" if gateway == "omp" else LABEL.get(gateway, "—")),
-                "route": route if gateway else "—",
+                "route": model if native and gateway else route if gateway else "—",
+                **(
+                    {
+                        "expires": proof.expires,
+                        "source": f"Vela v{proof.guard_version} + AsterGate",
+                    }
+                    if not reason and isinstance(proof, UnlimitedProtection)
+                    else {}
+                ),
                 "api_wallet_preview": wallet,
                 "reason": reason,
                 "protected": not reason,
@@ -242,6 +273,12 @@ def select(q, inv, now, cost, priority):
     client = inv.get("clients", {}).get("omp", {})
     for key, proof in routes.items():
         item = q.get(key, {})
+        if isinstance(proof, UnlimitedProtection) and (
+            key != "omp"
+            or zero_fallback(client.get("channel"))
+            or not client.get("matches")
+        ):
+            continue
         if key not in SLOTS or decision(item, client.get("model"), now, proof):
             continue
         if item["funding"] == "coding_plan":
@@ -300,6 +337,14 @@ def table(data):
             if r["state"] == "有效"
             else 0
         )
+        if r.get("expires"):
+            end = min(end, r["expires"])
+            reason += (
+                " · "
+                + r["source"]
+                + " · "
+                + datetime.fromtimestamp(end).strftime("%H:%M:%S 到期")
+            )
         fields = [
             r["label"],
             r.get("gateway", "—"),

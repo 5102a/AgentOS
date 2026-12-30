@@ -26,19 +26,23 @@ class Fleet(unittest.TestCase):
         self.now = int(time.time())
         self.q = {}
         self.inv = {
-            "clients": {"omp": {"matches": True, "model": "mock/" + fleet.MODEL}}
+            "clients": {
+                "omp": {"matches": True, "model": "astergate-local/" + fleet.MODEL}
+            }
         }
         self.proofs = {}
         for i, s in enumerate(fleet.SLOTS):
             d = self.root if s == "omp" else self.root / s
             (d / "profile").mkdir(parents=True)
+            # Legacy monitor fixtures keep the shared default binding.
+            model = fleet.MODEL if s == "omp" else fleet.scoped_model(s)
             main.write(
                 d / "target.json",
-                {"workspace": s, "model": fleet.scoped_model(s), "matched": True},
+                {"workspace": s, "model": model, "matched": True},
             )
             main.write(d / "profile/config.json", "fixture")
             row = {
-                "model": fleet.scoped_model(s),
+                "model": model,
                 "tier": "go" if s != "omp" else "ultra_200",
                 "workspace_tag": fleet.identity(s),
                 "at": self.now,
@@ -62,7 +66,7 @@ class Fleet(unittest.TestCase):
             self.q[s] = row
             self.proofs[s] = Protection(
                 row["scope"],
-                "mock/" + row["model"],
+                "astergate-local/" + row["model"],
                 self.now,
                 self.now + 30,
                 1,
@@ -143,6 +147,14 @@ class Fleet(unittest.TestCase):
         self.assertEqual(rows[2]["reason"], "非当前模型")
         self.assertEqual(rows[1]["route"], "默认 / 1214")
         self.assertNotIn(labels["go03"], fleet.table({"opendesign_accounts": rows}))
+
+    def test_crossed_gateway_not_usable(self):
+        spec = fleet.register(self.root, self.q, None)
+        self.assertEqual(spec["omp"]["models"], fleet.UNLIMITED)
+        spec["go02"]["gateway"], spec["go04"]["gateway"] = "go04", "go02"
+        self.inv["od_protections"] = self.proofs
+        _, routes = fleet.overview(self.q, self.inv, spec, self.now)
+        self.assertFalse({"go02", "go04"} & routes.keys())
 
     def test_ambiguous_or_rotated_key_cannot_bind(self):
         labels = {k: fleet.identity("key-" + k) for k in fleet.GO}

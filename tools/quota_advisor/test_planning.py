@@ -16,6 +16,7 @@ import project_route
 import receipts
 import selection
 import test_jury
+from test_opendesign_guardrails import channel
 
 # The five personal tool projects and one project outside the tightening.
 SCOPED = "AgentOS"
@@ -43,6 +44,7 @@ class DevGate(unittest.TestCase):
             "wallet_enabled": False,
             "guard_version": 1,
             "scope": "synthetic-scope",
+            "workspace_tag": "synthetic",
             "at": self.now,
             "ttl": 120,
             "week": 90,
@@ -65,13 +67,23 @@ class DevGate(unittest.TestCase):
             "funding": "coding_plan",
         }
         fields.update(over)
-        return plan_only.Protection(**fields)
+        if model not in receipts.UNLIMITED:
+            return plan_only.Protection(**fields)
+        return plan_only.UnlimitedProtection(
+            **fields,
+            policy_version="p1",
+            guard_version=1,
+            wallet_enabled=False,
+            workspace_tag="synthetic",
+            current=lambda: True,
+        )
 
     def part(self, model="minimax-m4", **over):
         base = {
             "model": model,
             "client": "omp",
             "pool": "omp",
+            "od_pool": "unlimited",
             "effort": "high",
             "scope": "full",
             "fit": 80,
@@ -81,7 +93,9 @@ class DevGate(unittest.TestCase):
 
     def inv(self, model="minimax-m4", **over):
         base = {
-            "clients": {"omp": {"model": BINDING + model, "matches": True}},
+            "clients": {
+                "omp": {"model": BINDING + model, "matches": True, "channel": channel()}
+            },
             "od_routes": {"omp": self.proof(model)},
         }
         base.update(over)
@@ -95,6 +109,11 @@ class DevGate(unittest.TestCase):
             {"omp": row or self.row(model)},
             self.now,
         )
+
+    def test_no_default_pool(self):
+        part = self.part()
+        del part["od_pool"]
+        self.assertEqual(self.check(part=part)["stage"], "denied")
 
     def test_three_models_admitted(self):
         for model in receipts.UNLIMITED:
@@ -144,7 +163,9 @@ class DevGate(unittest.TestCase):
         """One synthetic OpenDesign route, planned and advised end to end."""
         now = self.now
         inv = {
-            "clients": {"omp": {"model": BINDING + model, "matches": True}},
+            "clients": {
+                "omp": {"model": BINDING + model, "matches": True, "channel": channel()}
+            },
             "spaces": {
                 project: {
                     "enabled": True,

@@ -12,6 +12,8 @@ import time
 import decision
 import outcomes
 import policy
+from receipts import allowed_efforts, bound_model
+from plan_only import UnlimitedProtection, POOL
 import ultra_gift
 import vela_routes
 from fleet import GO, LABEL, SLOTS, select
@@ -711,7 +713,9 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
             blocked[m] = rule.get("reason", "未授权")
             continue
         binding = inv["clients"][client]["model"]
-        if binding not in model["bindings"]:
+        if (
+            client == "omp" and not isinstance(model.get("bindings"), (list, tuple))
+        ) or binding not in model["bindings"]:
             blocked[m] = "客户端绑定未核实"
             continue
         if client == "omp":
@@ -719,17 +723,20 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
                 k
                 for k in model["pools"]
                 if k in inv.get("od_routes", {})
-                and binding == "astergate-local/" + m
+                and bound_model(binding) == m
                 and q.get(k, {}).get("funding") == "coding_plan"
             ]
         else:
             slots = [client]
-        levels = [e for e in LEVELS if e in model["efforts"]]
-        if lock.get("effort") and lock["effort"] not in model["efforts"]:
+        efforts = allowed_efforts(model, m) if client == "omp" else model["efforts"]
+        levels = [e for e in LEVELS if e in efforts]
+        if lock.get("effort") and lock["effort"] not in efforts:
             blocked[m] = "不支持指定强度"
             continue
         if not slots or not levels:
-            blocked[m] = "缺少精确的模型、强度或钱包保护证明"
+            blocked[m] = inv.get("od_errors", {}).get(
+                m, "缺少精确的模型、强度或钱包保护证明"
+            )
             continue
         fit = fit_for(model, task["axes"])
         if fit is None:
@@ -860,6 +867,13 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
                     "model": m,
                     "client": client,
                     "pool": k,
+                    **(
+                        {"od_pool": POOL}
+                        if client == "omp"
+                        and k == "omp"
+                        and isinstance(proof, UnlimitedProtection)
+                        else {}
+                    ),
                     "effort": effort,
                     "scope": scope,
                     "fit": round(fit, 1),
@@ -1028,7 +1042,9 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
             "options": options,
             "weekly_cost_pp_prior": full,
             "history": outcomes.aggregate(history),
-            "ultra_unlimited": "not_verified"
+            "ultra_unlimited": "verified"
+            if any(r.get("od_pool") == POOL for r in routes)
+            else "not_verified"
             if now + {"small": 360, "medium": 1800, "large": 7200}[task["size"]]
             < profile["review_at"]
             else "excluded",
@@ -1098,7 +1114,6 @@ def rule_markers_snapshot():
 def fingerprint(state, q, *, epoch=None, deterministic=None, kill=None):
     # The binding, eligibility and all windows are rechecked on every cache hit.
     ident = task_identity(state)
-    task = state["task"]
     if epoch is None or kill is None:
         # Capture epoch and kill switch under one lock so the pair is consistent.
         with _CACHE_LOCK:
@@ -1151,6 +1166,8 @@ def fingerprint(state, q, *, epoch=None, deterministic=None, kill=None):
             for p in state["options"]
         ],
     ]
+    if state["ultra_unlimited"] == "verified":
+        key.append(q.get("omp", {}).get("scope"))
     return hashlib.sha256(
         _canonical_json(key).encode("utf-8")
     ).hexdigest()

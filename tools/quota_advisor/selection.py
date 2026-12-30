@@ -8,6 +8,7 @@ import jury
 import plan_only
 import project_route
 import proposals
+from receipts import bound_model
 
 STRATEGIES = {
     "strong": "强模型优先",
@@ -391,6 +392,10 @@ def recommend(
         **markers,
     }
 
+    if plan_only.scoped(screen.get("project")) and screen.get("kind") != "review":
+        report["execution_allowed"] = False
+        report["od_errors"] = dict(inv.get("od_errors", {}))
+
     def stop(reason):
         return {**report, "reason": reason}
 
@@ -428,7 +433,10 @@ def recommend(
             if denied
             else state["blocked"].get(
                 state["task"].get("exact", {}).get("model"),
-                "没有符合模型、人数、能力和额度限制的完整方案",
+                report.get("od_errors", {}).get(
+                    bound_model(inv.get("clients", {}).get("omp", {}).get("model")),
+                    "没有符合模型、人数、能力和额度限制的完整方案",
+                ),
             )
         )
     for i, p in enumerate(plans, 1):
@@ -507,6 +515,14 @@ def recommend(
     )
     for plan in ranked:
         plan["preference"] = scores.get(plan["id"])
+    if "admission" in report:
+        valid, seats = project_route.admit_plans(
+            project, ranked, inv, q, int(time.time())
+        )
+        if len(valid) != len(ranked):
+            denied = [r for r in seats if r["stage"] == "denied"]
+            report["admission"].update(seats=seats, denied=denied)
+            return stop("准入复核失败 · " + denied[0]["reason"])
     selected, reason = choose(ranked, request, scores)
     count = (
         sum(len(p["parts"]) for p in selected)

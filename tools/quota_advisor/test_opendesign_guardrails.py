@@ -17,6 +17,7 @@ from plan_only import (
     ROLES,
     STAGES,
     Protection,
+    UnlimitedProtection,
     admission,
     admit,
     scoped,
@@ -62,7 +63,13 @@ def preview(model, now, raw_over=None, plan_over=None, **row_over):
     }
     raw.update(raw_over or {})
     raw["codingPlan"].update(plan_over or {})
-    row = dict(parse_preview(raw, SCOPE, model, now), at=now, ttl=120)
+    row = dict(
+        parse_preview(raw, SCOPE, model, now),
+        at=now,
+        ttl=120,
+        tier="ultra_200",
+        workspace_tag="synthetic",
+    )
     row.update(row_over)
     return row
 
@@ -98,7 +105,14 @@ def proof(row, base_model, now, **over):
         "funding": "coding_plan",
     }
     fields.update(over)
-    return Protection(**fields)
+    return UnlimitedProtection(
+        **fields,
+        policy_version="p1",
+        guard_version=1,
+        wallet_enabled=False,
+        workspace_tag="synthetic",
+        current=lambda: True,
+    )
 
 
 def channel(**over):
@@ -125,7 +139,7 @@ class Guardrails(unittest.TestCase):
             row,
             self.now,
             proof(row, model, self.now, **(proof_over or {})),
-            chan,
+            channel() if chan is None else chan,
         )
 
     def test_projects_and_whitelist(self):
@@ -188,7 +202,7 @@ class Guardrails(unittest.TestCase):
                             row,
                             self.now,
                             proof(row, model, self.now),
-                            None,
+                            channel(),
                         )
                         self.assertIsNotNone(reason)
                         self.assertIsInstance(reason, str)
@@ -245,7 +259,7 @@ class Guardrails(unittest.TestCase):
                 if "proof_model" in case:
                     fields["model"] = case["proof_model"]
                 guard = None if case.get("no_proof") else proof(row, model, self.now, **fields)
-                reason = admit("AgentOS", seat(model), row, self.now, guard)
+                reason = admit("AgentOS", seat(model), row, self.now, guard, channel())
                 self.assertIsNotNone(reason, name)
 
     def test_no_substitute_after_denial(self):
@@ -275,6 +289,21 @@ class Guardrails(unittest.TestCase):
             self.assertIsNone(report["reason"])
             self.assertFalse(report["scoped"])
             self.assertFalse(report["dispatch"])
+
+    def test_legacy_route_alone_does_not_attest_entitlement(self):
+        model = "glm-5.4"
+        row = preview(model, self.now)
+        legacy = Protection(row["scope"], binding(model), self.now, self.now + 60,
+                            1, 1, True, "coding_plan")
+        reason = admit("AgentOS", seat(model), row, self.now, legacy, channel())
+        self.assertIn("无限权益", reason)
+
+    def test_channel_required(self):
+        row = preview("glm-5.4", self.now)
+        reason = admit(
+            "AgentOS", seat("glm-5.4"), row, self.now, proof(row, "glm-5.4", self.now)
+        )
+        self.assertIn("channel", reason)
 
     def test_zero_fallback(self):
         self.assertIsNone(zero_fallback(channel()))

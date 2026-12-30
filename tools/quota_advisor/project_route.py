@@ -84,10 +84,13 @@ def seat_spec(part, inv, role="primary"):
     there instead of being rewritten into a compliant one here.
     """
     client = part.get("client")
+    entry = inv.get("clients", {}).get(client) or {}
     return {
         "model": part.get("model"),
-        "binding": (inv.get("clients", {}).get(client) or {}).get("model"),
-        "pool": part.get("od_pool", plan_only.POOL),
+        "binding": entry.get("model")
+        if client == "omp" and entry.get("matches") is True
+        else None,
+        "pool": part.get("od_pool"),
         "slot": part.get("pool"),
         "role": part.get("od_role", role),
         "effort": part.get("effort"),
@@ -101,14 +104,19 @@ def admit_seat(project, part, inv, q, now, role="primary"):
     the admission state and never a dispatch, a substitute or a paid lane."""
     slot = part.get("pool")
     client = part.get("client")
+    proof = (inv.get("od_routes") or {}).get(slot)
     report = plan_only.admission(
         project,
         seat_spec(part, inv, role),
         (q or {}).get(slot),
         now,
-        (inv.get("od_routes") or {}).get(slot),
+        proof,
         (inv.get("clients", {}).get(client) or {}).get("channel"),
     )
+    if report["scoped"] and report["stage"] == "admitted":
+        report.update(
+            source=f"Vela v{proof.guard_version} + AsterGate", expires=proof.expires
+        )
     return {
         **report,
         "model": part.get("model"),

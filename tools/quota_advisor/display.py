@@ -95,6 +95,13 @@ def summary(data):
         lines.append(
             f"{data['label']} · {MODES[x['mode']]} · {STRATEGIES[x['strategy']]} · {x['reason']}"
         )
+        for seat in x.get("admission", {}).get("seats", []):
+            if seat.get("source"):
+                lines.append(
+                    f"{seat['model']} · {seat['source']} · {clock(seat['expires'])} 到期 · 仅推荐"
+                )
+        for model, reason in x.get("od_errors", {}).items():
+            lines.append(f"{model} · {reason}")
         lines.extend(planning.lines(x.get("planning")))
         if x.get("panel"):
             if x.get("planning", {}).get("packet"):

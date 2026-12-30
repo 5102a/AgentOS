@@ -5,6 +5,7 @@ import re
 from fleet import LABEL, select
 from opendesign_billing import window_check
 from plan_only import decision
+from receipts import bound_model
 from sources import status
 
 CLIENTS = ("codex", "agy", "omp")
@@ -248,7 +249,12 @@ def suggest(
         if name == "omp" and "od_routes" in inventory:
             slot = select(quota, inventory, now, cost, priority)
             if not slot:
-                return no("仅套餐 · 无满足密钥归属、钱包保护和余量要求的套餐")
+                reason = inventory.get("od_errors", {}).get(
+                    bound_model(client["model"])
+                )
+                return no(
+                    "仅套餐 · " + (reason or "无满足密钥归属、钱包保护和余量要求的套餐")
+                )
             proof = inventory["od_routes"][slot]
         q = quota.get(slot, {})
         state = status(q, now)
@@ -314,6 +320,9 @@ def suggest(
             and "od_routes" in inventory
         ):
             selected = select(quota, inventory, now, cost, priority)
+            if selected is None:
+                scores[name] = {"reason": "套餐证明或额度已变更", "score": None}
+                continue
             scores[name]["account"] = selected
             scores[name]["reason"] = LABEL[selected] + " · " + scores[name]["reason"]
     order = sorted(
@@ -418,7 +427,9 @@ def constrain(row, inv, lock, screening):
                 continue
             binding = inv["clients"][name]
             model = (
-                binding["model"].removeprefix("astergate-local/").removesuffix("-high")
+                bound_model(binding["model"])
+                if name == "omp"
+                else binding["model"].removeprefix("astergate-local/").removesuffix("-high")
             )
             if lock.get("model", model) == model and (
                 "effort" not in lock or binding.get("effort") == lock["effort"]

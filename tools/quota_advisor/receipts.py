@@ -36,14 +36,18 @@ def bare_model(value):
     """Strip known gateway prefixes only. An unknown prefix stays and fails."""
     if not isinstance(value, str):
         return ""
-    for _ in range(len(PREFIXES)):
-        for prefix in PREFIXES:
-            if value.startswith(prefix):
-                value = value[len(prefix) :]
-                break
-        else:
-            break
+    for prefix in ("".join(PREFIXES), *PREFIXES):
+        if value.startswith(prefix):
+            return value[len(prefix):]
     return value
+
+
+def bound_model(value):
+    """Only local gateway bindings, optionally with one compatibility layer."""
+    model = bare_model(value)
+    if "/" in model or value not in (PREFIXES[0] + model, "".join(PREFIXES) + model):
+        return ""
+    return model
 
 
 def allowed_efforts(spec, model):

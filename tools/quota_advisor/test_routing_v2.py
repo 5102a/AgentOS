@@ -110,6 +110,15 @@ class Routing(unittest.TestCase):
         self.q["agy"]["short"] = 2
         self.assertFalse(self.compare("只用 Neon High")["plans"])
 
+    def test_gateway_binding_is_not_a_suffix(self):
+        for prefix in (
+            "vendor/",
+            "astergate-local/astergate-local/",
+            "anthropic-compat/astergate-local/",
+            "",
+        ):
+            self.assertFalse(hybrid.bound_model(prefix + "minimax-m4"))
+
     def test_wallet_and_effort(self):
         for m, spec in self.models.items():
             if spec["client"] != "omp":

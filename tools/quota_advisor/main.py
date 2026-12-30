@@ -25,6 +25,7 @@ import receipts
 import route_log
 import route_view
 import selection
+import unlimited_verifier
 import ultra_gift
 import vela_routes
 from display import STYLE, dashboard, summary
@@ -83,7 +84,7 @@ def identifier(x):
     return x
 
 
-def inventory(config, root):
+def inventory(config, root, *, source=None):
     raw = probe([config["runtime"], "status"], root, seconds=8)
     clients = {}
     for a in raw["agents"]:
@@ -92,22 +93,33 @@ def inventory(config, root):
             a.get("registered") and a.get("installed") and a.get("preference")
         ):
             continue
-        model = (a.get("binding") or {}).get("model")
+        if name == "omp" and name in clients:
+            clients[name]["matches"] = False
+            continue
+        binding = a.get("binding") or {}
+        model = binding.get("model")
         clients[name] = {
             "model": model,
-            "effort": (a.get("binding") or {}).get("effort"),
+            "effort": binding.get("effort"),
+            **(
+                {"channel": binding["channel"]}
+                if name == "omp" and "channel" in binding
+                else {}
+            ),
             "matches": bool(model and model == config["models"].get(name)),
         }
     try:
         roles = load(Path(config["roles"]))["spaces"]
     except (OSError, ValueError, KeyError, TypeError):
         roles = {}
-    return {
+    inv = {
         "clients": clients,
         "spaces": {s["id"]: s for s in raw["spaces"]},
         "roles": roles,
         "od_week_value": config.get("od_week_value"),
     }
+    unlimited_verifier.attach(inv, source, int(time.time()))
+    return inv
 
 
 def collect(old, sources, force=False, *, early=0, boundary=()):
@@ -482,7 +494,7 @@ def publish_history(root, desk):
     return route_log.stats(recent)
 
 
-def calculate(args, root, conf):
+def calculate(args, root, conf, *, source=None):
     now = int(time.time())
     desk = Path(conf["desk"])
     if args.cmd == "quota":
@@ -545,8 +557,12 @@ def calculate(args, root, conf):
         if args.cmd == "route":
             auto.pop(("router",))  # A decision needs no general-purpose wallet key.
         candidates = register(od, old, auto)
-        if (od / "target.json").is_file() and not (
-            args.cmd == "quota" and args.manual_od
+        # A trusted source already supplies the three exact billing previews.
+        # Keep the old single-model monitor only for unconfigured installations.
+        if (
+            source is None
+            and (od / "target.json").is_file()
+            and not (args.cmd == "quota" and args.manual_od)
         ):
             if (od / "profile/config.json").is_file():
                 auto[("omp",)] = lambda: vela(od)
@@ -582,22 +598,14 @@ def calculate(args, root, conf):
         )
         write(root / "quota.json", old)
     try:
-        inv = inventory(conf, root)
+        inv = inventory(conf, root, source=source)
     except Exception:  # noqa: BLE001 - isolate provider failures without copying diagnostics
         inv = {"clients": {}, "spaces": {}, "roles": {}, "error": True}
     now = int(time.time())
     q = {k: {**v, "state": status(v, now)} for k, v in old.items()}
-    guard = describe(q.get("omp", {}), inv, now, review(root / "opendesign"))
-    accounts, routes = overview(q, inv, candidates, now)
-    if accounts:
-        inv["od_routes"] = routes
-        guard.pop("last_review", None)
-        guard.update(
-            protected=bool(routes),
-            reason=None if routes else "没有已核实且禁用 API 钱包的路由",
-        )
-        if routes:
-            guard["expires"] = min(p.expires for p in routes.values())
+    # Never persist the live proof or upgrade quota.json into an authority.
+    if inv.get("od_preview") and not getattr(args, "manual_od", None):
+        q["omp"] = {**inv["od_preview"], "state": status(inv["od_preview"], now)}
     if (
         not getattr(args, "local_only", False)
         and getattr(args, "type", None) != "local"
@@ -627,6 +635,32 @@ def calculate(args, root, conf):
             except Exception:  # noqa: BLE001 - disable only the affected advisory channel
                 inv[key] = {}
         now = int(time.time())
+    guard = describe(q.get("omp", {}), inv, now, review(root / "opendesign"))
+    accounts, routes = overview(q, inv, candidates, now)
+    if accounts or "od_index" in inv:
+        inv["od_routes"] = routes
+    if not accounts and inv.get("od_preview"):
+        inv["od_errors"][inv["od_preview"]["model"]] = "缺本地空间归属核验"
+        guard.update(protected=False, reason="缺本地空间归属核验")
+    if accounts:
+        guard.pop("last_review", None)
+        guard.update(
+            protected=bool(routes),
+            reason=None
+            if routes
+            else next(
+                (r["reason"] for r in accounts if r["slot"] == "omp"),
+                "没有已核实且禁用 API 钱包的路由",
+            ),
+        )
+        if "omp" in routes and "od_index" in inv:
+            guard.update(
+                allowed_sources=["coding_plan"],
+                source=f"Vela v{routes['omp'].guard_version} + AsterGate",
+            )
+        if routes:
+            guard["expires"] = min(p.expires for p in routes.values())
+    if "vela_routes" in inv:
         for row in accounts:
             if row["slot"] == "omp" and inv["gift_advice"]:
                 g = inv["gift_advice"]
@@ -717,6 +751,7 @@ def calculate(args, root, conf):
             "generator": "—",
             "judge": "—",
             "reason": "输入、权限或评分校验失败",
+            "execution_allowed": False,
         }
         try:
             if not profile and request["mode"] != "panel":
@@ -751,7 +786,19 @@ def calculate(args, root, conf):
             ):
                 raise ValueError()
             if (online or args.project) and chosen.get("candidates"):
-                live = inventory(conf, root)
+                live = inventory(conf, root, source=source)
+                if (
+                    inv.get("od_preview")
+                    and "omp" in routes
+                    and (
+                        not routes["omp"].current()
+                        or live.get("od_preview", {}).get("scope")
+                        != routes["omp"].scope
+                        or register(od, {}, None).get("omp") != candidates.get("omp")
+                    )
+                ):
+                    failure["reason"] = "凭据轮换、空间变更或双重证明失效"
+                    raise ValueError()
                 if (
                     any(
                         live.get(k) != inv.get(k)
@@ -792,7 +839,7 @@ def calculate(args, root, conf):
                     args, request, task, inv, q, now, profile, root, screen
                 )
                 if packet_result["seats"]:
-                    live = inventory(conf, root)
+                    live = inventory(conf, root, source=source)
                     if (
                         any(
                             live.get(k) != inv.get(k)
@@ -942,7 +989,7 @@ def calculate(args, root, conf):
     return data
 
 
-def run(args, root):
+def run(args, root, *, source=None):
     st = root.stat()
     if root.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise PermissionError()
@@ -953,7 +1000,7 @@ def run(args, root):
     ) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return calculate(args, root, conf)
+            return calculate(args, root, conf, source=source)
         except (
             KeyError,
             ValueError,

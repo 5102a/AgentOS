@@ -42,7 +42,9 @@ class Billing(unittest.TestCase):
             "balanceUsd": "23.012345",
         }
         self.inventory = {
-            "clients": {"omp": {"matches": True, "model": "gateway/synthetic-model"}}
+            "clients": {
+                "omp": {"matches": True, "model": "astergate-local/synthetic-model"}
+            }
         }
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -82,7 +84,7 @@ class Billing(unittest.TestCase):
     def proof(self, **kw):
         fields = {
             "scope": self.parse()["scope"],
-            "model": "gateway/synthetic-model",
+            "model": "astergate-local/synthetic-model",
             "checked": self.now,
             "expires": self.now + 60,
             "routes": 3,
@@ -224,7 +226,7 @@ class Billing(unittest.TestCase):
     def test_binding(self):
         self.raw["apiWalletEnabled"] = False
         self.proof()
-        self.inventory["clients"]["omp"]["model"] = "gateway/other"
+        self.inventory["clients"]["omp"]["model"] = "astergate-local/other"
         self.assertIsNone(self.advise()["recommendation"])
 
     def test_scope(self):

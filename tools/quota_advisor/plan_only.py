@@ -1,9 +1,10 @@
 """Fail-closed OpenDesign recommendation policy. No access to model credentials."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
-from receipts import UNLIMITED, bare_model
+from receipts import UNLIMITED, bound_model
 from sources import TTL, status
 
 # Five personal tool projects bound to OpenDesign's 90-day unlimited text pool.
@@ -55,12 +56,21 @@ class Protection:
     funding: str
 
 
+@dataclass(frozen=True)
+class UnlimitedProtection(Protection):
+    policy_version: str
+    guard_version: int
+    wallet_enabled: bool
+    workspace_tag: str
+    current: Callable[[], bool]
+
+
 def decision(q, model, now, proof=None):
     if q.get("source") != "vela" or q.get("manual"):
         return "人工或缺失读数不能确认扣费来源"
     if status(q, now) != "有效":
         return "额度预查已失效"
-    if not model or not q.get("model") or not model.endswith("/" + q["model"]):
+    if not model or not q.get("model") or bound_model(model) != q["model"]:
         return "模型与预查不匹配"
     if q.get("check") != "available" or q.get("task_check") != "ready":
         return "服务未明确确认可用"
@@ -70,7 +80,32 @@ def decision(q, model, now, proof=None):
         q.get("covered") is True and q.get("eligible") is True
     ):
         return "模型未受编程额度覆盖"
-    if q.get("wallet_enabled") is not False or q.get("guard_version") != 1:
+    if isinstance(proof, UnlimitedProtection):
+        if (
+            type(proof.guard_version) is not int
+            or proof.guard_version not in (1, 2)
+            or (proof.guard_version == 1 and proof.wallet_enabled is not False)
+            or type(proof.wallet_enabled) is not bool
+        ):
+            return "钱包契约无效"
+        if (
+            type(q.get("guard_version")) is not int
+            or q.get("guard_version") != proof.guard_version
+            or q.get("wallet_enabled") is not proof.wallet_enabled
+            or q.get("workspace_tag") != proof.workspace_tag
+            or q.get("tier") != "ultra_200"
+            or q["funding"] != "coding_plan"
+        ):
+            return "计费证明绑定冲突"
+        if now >= proof.expires:
+            return "双重证明已过期"
+        if not proof.current():
+            return "凭据轮换、策略变更或证明撤销"
+    elif (
+        q.get("wallet_enabled") is not False
+        or type(q.get("guard_version")) is not int
+        or q.get("guard_version") != 1
+    ):
         return "未证实服务端已禁用 API 钱包"
     if (
         not isinstance(proof, Protection)
@@ -134,7 +169,7 @@ def admit(project, seat, q, now, proof=None, channel=None):
     model = seat["model"]
     if model not in UNLIMITED:
         return "模型不在 OpenDesign 无限三模型白名单"
-    if not isinstance(seat["binding"], str) or bare_model(seat["binding"]) != model:
+    if not isinstance(seat["binding"], str) or bound_model(seat["binding"]) != model:
         return "客户端绑定与白名单型号不精确一致"
     if seat["pool"] != POOL:
         return "非无限池或付费池"
@@ -148,10 +183,13 @@ def admit(project, seat, q, now, proof=None, channel=None):
         return "不允许重试"
     if not isinstance(seat["fallback_on"], list) or seat["fallback_on"]:
         return "不允许回退"
-    if channel is not None:
-        denied = zero_fallback(channel)
-        if denied:
-            return denied
+    if channel is None:
+        return "缺 channel 通道证明"
+    denied = zero_fallback(channel)
+    if denied:
+        return denied
+    if not isinstance(proof, UnlimitedProtection):
+        return "缺无限权益计费证明或路由证明"
     if not isinstance(q, dict) or q.get("model") not in UNLIMITED:
         return "预查模型不在无限三模型白名单"
     return decision(q, seat["binding"], now, proof)
@@ -205,6 +243,9 @@ def notice(guard):
     line = "OpenDesign 仅套餐 · "
     if not guard or not guard.get("protected"):
         line += "OMP 已排除 · " + ((guard or {}).get("reason") or "缺少保护证明")
+    elif guard.get("source"):
+        end = datetime.fromtimestamp(guard["expires"]).strftime("%H:%M:%S")
+        line += f"{guard['source']} · 仅编程额度 · {end} 到期 · 仅推荐"
     else:
         line += "仅允许编程额度和会员赠送额度"
     audit = (guard or {}).get("last_review")
