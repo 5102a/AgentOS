@@ -222,19 +222,127 @@ pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
             break;
         }
     }
-    db.emit(
-        &Scope::new(&space, agent, "client")?,
-        "observed",
-        "tool",
-        if deny { "denied" } else { status },
-        detail,
-        None,
-    )?;
-    Ok(if deny {
-        HookDecision::Deny
+    let scope = Scope::new(&space, agent, "client")?;
+    let run = call.map(|c| hook_run(&space, agent, c));
+    if status == "requested" {
+        if deny {
+            detail["decision"] = json!("deny_requested");
+            detail["pair"] = json!(if run.is_some() {
+                "deny_requested"
+            } else {
+                "uncorrelated"
+            });
+            detail["closure"] = json!("deny_requested");
+            // A deny request is a request to the client. It never proves the
+            // server enforced anything and must not read as `denied`.
+            db.emit(
+                &scope,
+                "observed",
+                "tool",
+                "deny_requested",
+                detail,
+                run.as_deref(),
+            )?;
+            return Ok(HookDecision::Deny);
+        }
+        let opened = match &run {
+            Some(r) => {
+                let already = db
+                    .db
+                    .query_row(
+                        "SELECT 1 FROM open_runs WHERE run=?",
+                        params![r],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if already {
+                    detail["pair"] = json!("duplicate");
+                    false
+                } else if deny_requested_seen(db, r)? {
+                    detail["pair"] = json!("after_deny_requested");
+                    false
+                } else if run_seen(db, r)? {
+                    detail["pair"] = json!("out_of_order");
+                    false
+                } else {
+                    detail["pair"] = json!("open");
+                    true
+                }
+            }
+            None => {
+                detail["pair"] = json!("uncorrelated");
+                false
+            }
+        };
+        // A start that arrives after its completion, or twice, cannot be
+        // trusted as an open span. Record it as unknown, never as pending.
+        let status = if opened || run.is_none() {
+            "requested"
+        } else {
+            "unknown"
+        };
+        detail["closure"] = json!(if opened { "pending" } else { "unknown" });
+        let duplicate = detail["pair"] == "duplicate";
+        let emitted = db.emit(&scope, "observed", "tool", status, detail, run.as_deref())?;
+        if opened {
+            // Keep the start visible through `pending()` until a paired
+            // completion closes this run. No store schema change is needed.
+            open_hook(db, &emitted)?;
+        } else if duplicate && let Some(r) = &run {
+            // The duplicate's non-start status closed the original span via
+            // the store trigger. Re-anchor the pending row to the first start.
+            let first: Option<i64> = db
+                .db
+                .query_row(
+                    "SELECT seq FROM journal WHERE run=? AND status='requested' ORDER BY seq LIMIT 1",
+                    params![r],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(seq) = first {
+                db.db.execute(
+                    "INSERT OR REPLACE INTO open_runs(run,seq) VALUES(?,?)",
+                    params![r, seq],
+                )?;
+            }
+        }
+        return Ok(HookDecision::Observe);
+    }
+    let pair = match &run {
+        Some(r) => {
+            let open = db
+                .db
+                .query_row(
+                    "SELECT 1 FROM open_runs WHERE run=?",
+                    params![r],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if open {
+                "closed"
+            } else if deny_requested_seen(db, r)? {
+                "after_deny_requested"
+            } else if run_seen(db, r)? {
+                "duplicate"
+            } else {
+                "orphan"
+            }
+        }
+        None => "uncorrelated",
+    };
+    detail["pair"] = json!(pair);
+    // Only a completion that closes an open span can claim `returned` or
+    // `failed`. Orphans, duplicates and uncorrelated callbacks stay unknown.
+    let status = if pair == "closed" { status } else { "unknown" };
+    detail["closure"] = json!(if pair == "closed" {
+        "closed"
     } else {
-        HookDecision::Observe
-    })
+        "unknown"
+    });
+    db.emit(&scope, "observed", "tool", status, detail, run.as_deref())?;
+    Ok(HookDecision::Observe)
 }
 
 /// The host can acknowledge an orphaned start. It never fabricates a successful exit.
