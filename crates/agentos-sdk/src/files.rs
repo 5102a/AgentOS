@@ -188,15 +188,18 @@ fn restore(dir: &File, leaf: &str, old: Option<(&[u8], u32)>, published: [u64; 2
                 Ok(())
             })();
             if write.is_err() {
-                return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
+                let _ = unlinkat(dir, &rb, AtFlags::empty());
+                return Err(rollback_residue());
             }
             #[cfg(test)]
             if fault::on(fault::RESTORE_RENAME) {
                 // Simulate renameat failure whose rb cleanup succeeds.
-                return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
+                let _ = unlinkat(dir, &rb, AtFlags::empty());
+                return Err(rollback_residue());
             }
             if renameat(dir, &rb, dir, leaf).is_err() {
-                return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
+                let _ = unlinkat(dir, &rb, AtFlags::empty());
+                return Err(rollback_residue());
             }
             dir.sync_all().map_err(|_| Error("rollback_failed"))
         }
@@ -213,7 +216,7 @@ fn restore(dir: &File, leaf: &str, old: Option<(&[u8], u32)>, published: [u64; 2
 /// Map a failure while restoring or withdrawing the published final name.
 /// Whatever the residue cleanup outcome, the final name itself could not be
 /// put back: that is always `rollback_failed`, never a mere temp residue.
-fn rollback_residue(_res: std::result::Result<(), rustix::io::Errno>) -> Error {
+fn rollback_residue() -> Error {
     Error("rollback_failed")
 }
 /// Classify cleanup/rollback failures after a publish attempt. Pre-publish
@@ -560,20 +563,8 @@ mod tests {
         );
     }
     #[test]
-    fn rollback_residue_reports_unlink_failures() {
-        assert_eq!(rollback_residue(Ok(())), Error("rollback_failed"));
-        assert_eq!(
-            rollback_residue(Err(rustix::io::Errno::NOENT)),
-            Error("rollback_failed")
-        );
-        assert_eq!(
-            rollback_residue(Err(rustix::io::Errno::PERM)),
-            Error("rollback_failed")
-        );
-        assert_eq!(
-            rollback_residue(Err(rustix::io::Errno::IO)),
-            Error("rollback_failed")
-        );
+    fn rollback_residue_is_always_rollback_failed() {
+        assert_eq!(rollback_residue(), Error("rollback_failed"));
     }
     #[test]
     fn cleanup_failure_classes_are_distinct() {

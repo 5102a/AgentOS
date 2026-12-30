@@ -327,9 +327,10 @@ fn all_pids() -> Result<Vec<i32>> {
 }
 /// Parse the `environ` segment of a macOS `KERN_PROCARGS2` buffer and test
 /// for an exact `KEY=value` entry. The layout is: 4-byte `argc`, then the
-/// NUL-terminated executable path, NUL padding, `argc` NUL-terminated argv
-/// strings, then NUL-separated environment strings. Platform binaries omit
-/// the environ segment entirely, in which case nothing matches.
+/// NUL-terminated executable path, NUL padding up to an 8-byte boundary
+/// relative to `buf + 4`, `argc` NUL-terminated argv strings, then
+/// NUL-separated environment strings. Platform binaries omit the environ
+/// segment entirely, in which case nothing matches.
 #[cfg(any(target_os = "macos", test))]
 fn parse_procargs2_environ(buf: &[u8], needle: &[u8]) -> bool {
     if buf.len() < 4 || needle.is_empty() {
@@ -344,40 +345,29 @@ fn parse_procargs2_environ(buf: &[u8], needle: &[u8]) -> bool {
     while i < buf.len() && buf[i] != 0 {
         i += 1;
     }
-    // The kernel pads exec_path with NULs up to a 4-byte boundary before
-    // argv. Greedy NUL skipping would swallow an empty argv[0] sitting on
-    // that boundary and shift every later argument/environ entry, so try the
-    // alignment-aware parse first and keep the greedy parse as fallback for
-    // buffers built without 4-byte padding.
-    let greedy = {
-        let mut g = i;
-        while g < buf.len() && buf[g] == 0 {
-            g += 1;
-        }
-        g
-    };
-    let mut aligned = i;
-    while aligned < buf.len() && buf[aligned] == 0 && aligned % 4 != 0 {
-        aligned += 1;
+    if i >= buf.len() {
+        return false;
     }
-    let parse_from = |start: usize| -> Option<bool> {
-        let mut p = start;
-        for _ in 0..argc {
-            while p < buf.len() && buf[p] != 0 {
-                p += 1;
-            }
-            if p >= buf.len() {
-                return None;
-            }
+    // The kernel starts argv[0] on the next 8-byte boundary relative to
+    // buf + 4, after exec_path's own terminating NUL; all bytes between that
+    // NUL and the boundary are padding zeros.
+    let aligned = 4 + ((i + 1 - 4 + 7) & !7);
+    if aligned > buf.len() || !buf[i..aligned].iter().all(|&b| b == 0) {
+        return false;
+    }
+    let mut p = aligned;
+    // Skip exactly argc NUL-terminated argv strings (empty entries included).
+    for _ in 0..argc {
+        while p < buf.len() && buf[p] != 0 {
             p += 1;
         }
-        let rest = &buf[p..];
-        Some(rest.split(|&b| b == 0).any(|entry| entry == needle))
-    };
-    parse_from(aligned)
-        .filter(|&found| found)
-        .or_else(|| parse_from(greedy))
-        .unwrap_or(false)
+        if p >= buf.len() {
+            return false;
+        }
+        p += 1;
+    }
+    let rest = &buf[p..];
+    rest.split(|&b| b == 0).any(|entry| entry == needle)
 }
 #[cfg(target_os = "macos")]
 fn procargs2(pid: i32) -> Result<Vec<u8>> {
@@ -579,7 +569,12 @@ impl Sentinel {
         // that can never write into the sentinel vnode.
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
         // SAFETY: cpath is NUL-terminated and still valid.
-        let ro = unsafe { libc::open(cpath.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        let ro = unsafe {
+            libc::open(
+                cpath.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
         if ro < 0 {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_dir(&dir);
@@ -1159,11 +1154,16 @@ mod tests {
     }
     #[test]
     fn procargs2_environ_matches_only_exact_env_entry() {
-        // argc, exec_path, NUL padding, argv..., NUL padding, environ...
-        let build = |argv: &[&str], env: &[&str]| {
+        // Real kernel layout: 4-byte argc, exec_path + NUL, zero padding to
+        // the next 8-byte boundary relative to buf+4, argv..., then environ.
+        let build = |exec: &str, argv: &[&str], env: &[&str]| {
             let mut b = Vec::new();
             b.extend_from_slice(&(argv.len() as i32).to_ne_bytes());
-            b.extend_from_slice(b"/usr/bin/perl\0\0\0");
+            b.extend_from_slice(exec.as_bytes());
+            b.push(0);
+            while (b.len() - 4) % 8 != 0 {
+                b.push(0);
+            }
             for a in argv {
                 b.extend_from_slice(a.as_bytes());
                 b.push(0);
@@ -1178,42 +1178,122 @@ mod tests {
         let needle = b"AGENTOS_EXEC_RUN=abc";
         // Present as an exact env entry.
         let b = build(
+            "/usr/bin/perl",
             &["perl", "-e", "sleep"],
             &["PATH=/bin", "AGENTOS_EXEC_RUN=abc"],
         );
         assert!(parse_procargs2_environ(&b, needle));
         // Only in argv: must not match.
         let b = build(
+            "/usr/bin/perl",
             &["perl", "-e", "AGENTOS_EXEC_RUN=abc"],
             &["PATH=/bin", "SOMETHING=AGENTOS_EXEC_RUN=abc"],
         );
         assert!(!parse_procargs2_environ(&b, needle));
         // Only as a substring of another env value: must not match.
         let b = build(
+            "/usr/bin/perl",
             &["perl", "-e", "sleep"],
             &["PATH=/bin", "X=AGENTOS_EXEC_RUN=abcdef"],
         );
         assert!(!parse_procargs2_environ(&b, needle));
         // Environment omitted entirely (platform binaries): no match.
-        let b = build(&["perl", "-e", "AGENTOS_EXEC_RUN=abc"], &[]);
+        let b = build(
+            "/usr/bin/perl",
+            &["perl", "-e", "AGENTOS_EXEC_RUN=abc"],
+            &[],
+        );
         assert!(!parse_procargs2_environ(&b, needle));
         // Malformed/empty buffers never panic and never match.
         assert!(!parse_procargs2_environ(b"", needle));
         assert!(!parse_procargs2_environ(&[0u8; 3], needle));
-        // Empty argv[0] on the 4-byte aligned boundary must still consume one
-        // argument slot so the env entry after it stays aligned.
-        let mut b = Vec::new();
-        b.extend_from_slice(&2i32.to_ne_bytes());
-        b.extend_from_slice(b"/usr/bin/perl\0\0"); // 13 bytes + 2 = 15, next boundary 20 (4+12=16? padded)
-        // Pad to 4-byte boundary from the buffer start.
-        while b.len() % 4 != 0 {
+    }
+    #[test]
+    fn procargs2_environ_all_exec_path_padding_remainders() {
+        // Real kernel layout: 4-byte argc, exec_path + NUL, zero padding to
+        // the next 8-byte boundary relative to buf+4, argv..., then environ.
+        let build = |exec: &str, argv: &[&str], env: &[&str]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(argv.len() as i32).to_ne_bytes());
+            b.extend_from_slice(exec.as_bytes());
             b.push(0);
+            while (b.len() - 4) % 8 != 0 {
+                b.push(0);
+            }
+            for a in argv {
+                b.extend_from_slice(a.as_bytes());
+                b.push(0);
+            }
+            b.push(0);
+            for e in env {
+                b.extend_from_slice(e.as_bytes());
+                b.push(0);
+            }
+            b
+        };
+        let needle = b"AGENTOS_EXEC_RUN=abc";
+        for r in 0..8usize {
+            let exec = format!("/xxxxxx/{}", "a".repeat(r));
+            assert_eq!(exec.len() % 8, r);
+            // Marker only in argv: must not match.
+            let argv_only = build(
+                &exec,
+                &["perl", "-e", "AGENTOS_EXEC_RUN=abc"],
+                &["PATH=/bin", "OTHER=1"],
+            );
+            assert!(!parse_procargs2_environ(&argv_only, needle), "rem {r}");
+            // Empty argv[0] + argv[1] marker: must not match.
+            let empty_argv0 = build(
+                &exec,
+                &["", "AGENTOS_EXEC_RUN=abc"],
+                &["PATH=/bin", "OTHER=1"],
+            );
+            assert!(!parse_procargs2_environ(&empty_argv0, needle), "rem {r}");
+            // Empty argv[0] with env marker: must match.
+            let empty_argv0_env = build(
+                &exec,
+                &["", "AGENTOS_EXEC_RUN=abc"],
+                &["PATH=/bin", "AGENTOS_EXEC_RUN=abc"],
+            );
+            assert!(parse_procargs2_environ(&empty_argv0_env, needle), "rem {r}");
+            let env_only = build(&exec, &["perl", "-e", "sleep"], &["AGENTOS_EXEC_RUN=abc"]);
+            assert!(parse_procargs2_environ(&env_only, needle), "rem {r}");
         }
-        b.push(0); // argv[0] = ""
-        b.extend_from_slice(b"-e\0"); // argv[1]
-        b.push(0);
-        b.extend_from_slice(b"AGENTOS_EXEC_RUN=abc\0");
-        assert!(parse_procargs2_environ(&b, needle));
+    }
+    #[test]
+    fn procargs2_environ_rejects_corrupt_padding_and_overdeclared_argc() {
+        let build = |exec: &str, argv: &[&str], env: &[&str]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(argv.len() as i32).to_ne_bytes());
+            b.extend_from_slice(exec.as_bytes());
+            b.push(0);
+            while (b.len() - 4) % 8 != 0 {
+                b.push(0);
+            }
+            for a in argv {
+                b.extend_from_slice(a.as_bytes());
+                b.push(0);
+            }
+            b.push(0);
+            for e in env {
+                b.extend_from_slice(e.as_bytes());
+                b.push(0);
+            }
+            b
+        };
+        let needle = b"AGENTOS_EXEC_RUN=abc";
+        // Non-zero garbage inside the padding region is rejected.
+        let mut corrupt = build("/usr/bin/perl", &["perl"], &["AGENTOS_EXEC_RUN=abc"]);
+        let pad_index = 4 + "/usr/bin/perl".len() + 1;
+        if pad_index < corrupt.len() - 1 {
+            corrupt[pad_index] = b'Z';
+            assert!(!parse_procargs2_environ(&corrupt, needle));
+        }
+        // Declared argc larger than the remaining argv strings cannot match.
+        let short = build("/bin/x", &["perl"], &["AGENTOS_EXEC_RUN=abc"]);
+        let mut over = short.clone();
+        over[..4].copy_from_slice(&5i32.to_ne_bytes());
+        assert!(!parse_procargs2_environ(&over, needle));
     }
     #[test]
     fn sentinel_fd_is_read_only_and_rejects_child_writes() {
