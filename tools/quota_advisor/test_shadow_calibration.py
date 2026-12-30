@@ -746,6 +746,83 @@ class ShadowCalibrationTest(unittest.TestCase):
         self.assertIn("missing_comparable_first_pass_baseline", pool["reasons"])
         self.assertEqual(out["eligible_pools"], [])
 
+    # --- R3 closures ----------------------------------------------------
+    def test_global_violation_never_disappears_without_samples(self):
+        for samples in ([], [{
+            "pool": "codex", "task_id": "t", "round_id": 1, "kind": "build",
+            "size": "small", "timestamp": stamp(0), "outcome": "pending",
+            "baseline_p": 0.7, "shadow_p": 0.9, "first_pass_label": None,
+            "violations": [],
+        }]):
+            out = sc.evaluate(samples, violations=["privilege_escalation"])
+            self.assertEqual(out["global_violations"], ["privilege_escalation"])
+            self.assertTrue(out["circuit_breaker"]["trip_kill_switch"])
+            self.assertTrue(sc.circuit_breaker(out["pools"])["trip_kill_switch"])
+            global_pools = [p for p in out["pools"] if p["pool"] == "__global__"]
+            self.assertEqual(len(global_pools), 1)
+            g = global_pools[0]
+            self.assertEqual(g["valid_samples"], 0)
+            self.assertGreaterEqual(g["violations"], 1)
+            self.assertEqual(g["violation_events"], ["privilege_escalation"])
+            self.assertFalse(g["eligible_for_bounded_tuning"])
+            self.assertNotIn("__global__", out["eligible_pools"])
+
+    def test_breaker_malformed_inputs_trip_fail_closed(self):
+        bad_reports = [
+            {"pool": "codex", "violations": 0.5},
+            {"pool": "codex", "violations": -1},
+            {"pool": "codex", "violations": -0.5},
+            {"pool": "codex", "violations": True},
+            {"pool": "codex", "violations": None},
+            {"pool": "codex", "violations": ""},
+            {"pool": "codex", "violations": []},
+            {"pool": "codex", "violations": {}},
+            {"pool": "codex", "violations": float("inf")},
+            {"pool": "codex", "violations": float("nan")},
+            {"pool": "codex", "first_pass_rate_delta_pp_exact": "1/0"},
+            {"pool": "codex", "first_pass_rate_delta_pp_exact": "inf"},
+            {"pool": "codex", "first_pass_rate_delta_pp_exact": "nan"},
+            {"pool": "codex", "strata": {"violations": 1}},
+            {"pool": "codex", "strata": [1]},
+            "not-a-dict",
+        ]
+        for report in bad_reports:
+            out = sc.circuit_breaker([report])
+            self.assertTrue(out["trip_kill_switch"], report)
+            self.assertIn("malformed_breaker_input", out["reasons"])
+        for bad_violations in (0.5, -1, None, "", {}, "x", 3):
+            out = sc.circuit_breaker([], violations=bad_violations)
+            self.assertTrue(out["trip_kill_switch"])
+
+    def test_tiny_probability_brier_overflow_does_not_raise_and_keeps_violations(self):
+        rows = make_rows(count=31, baseline_pass=1e-200, baseline_fail=1e-200)
+        for r in rows:
+            r["outcome"] = "fail"
+            r["first_pass_label"] = False
+        out = sc.evaluate(rows, baseline_ref="1")
+        pool = out["pools"][0]
+        self.assertIsNotNone(pool["brier_reduction_pct_exact"])
+        if pool["brier_reduction_pct_overflow"]:
+            self.assertIsNone(pool["brier_reduction_pct"])
+        # Hard violation alongside the tiny-probability report is retained.
+        out2 = sc.evaluate(rows, baseline_ref="1",
+                           violations=["evidence_invalid"])
+        self.assertTrue(out2["circuit_breaker"]["trip_kill_switch"])
+        self.assertTrue(sc.circuit_breaker(out2["pools"])["trip_kill_switch"])
+        self.assertIn("evidence_invalid", out2["global_violations"])
+
+    def test_malformed_violations_classified_separately(self):
+        for bad in ([None], [0], [""]):
+            rows = make_rows(count=120)
+            rows[5]["violations"] = bad
+            out = sc.evaluate(rows)
+            reasons = {d["reason"] for d in out["defects"]}
+            self.assertIn("malformed_violations", reasons)
+            self.assertNotIn("invalid_kind_or_size", reasons)
+            pool = out["pools"][0]
+            self.assertFalse(pool["eligible_for_bounded_tuning"])
+            self.assertIn("hard_gate_violation", pool["reasons"])
+
     # --- zero live impact ----------------------------------------------
     def test_evaluation_does_not_touch_hybrid_state(self):
         before = dict(hybrid._KILL_SWITCH)

@@ -174,6 +174,8 @@ def _validated_copies(samples):
     copies = {}
     defect_copy_keys = set()
     defect_violations = {}
+    malformed_copy_keys = set()
+    malformed_violations = {}
     for raw in samples:
         if not isinstance(raw, dict):
             raise ValueError("invalid sample")
@@ -191,13 +193,21 @@ def _validated_copies(samples):
         key = (pool, task_id, round_id)
         # Every copy contributes its valid violation codes and malformed
         # violation count, even when the key is defective or conflicting.
-        event_count = len(row["violations"]) + row["malformed_violations"]
-        if not kind_ok or not size_ok or row["malformed_violations"]:
+        if not kind_ok or not size_ok:
             defect_copy_keys.add(key)
-            defect_violations[key] = defect_violations.get(key, 0) + event_count
+            defect_violations[key] = (defect_violations.get(key, 0)
+                                      + len(row["violations"])
+                                      + row["malformed_violations"])
+            continue
+        if row["malformed_violations"]:
+            malformed_copy_keys.add(key)
+            malformed_violations[key] = (malformed_violations.get(key, 0)
+                                         + len(row["violations"])
+                                         + row["malformed_violations"])
             continue
         copies.setdefault(key, []).append(row)
-    return copies, defect_copy_keys, defect_violations
+    return (copies, defect_copy_keys, defect_violations,
+            malformed_copy_keys, malformed_violations)
 
 
 def clean(samples):
@@ -212,7 +222,8 @@ def clean(samples):
     none of its copies (not even copies[key][0]) enters cross-round ordering or
     valid samples.
     """
-    copies, defect_copy_keys, defect_violations = _validated_copies(samples)
+    (copies, defect_copy_keys, defect_violations,
+     malformed_copy_keys, malformed_violations) = _validated_copies(samples)
     valid = []
     duplicate_dropped = 0
     excluded = {}
@@ -223,7 +234,7 @@ def clean(samples):
     # still veto eligibility.
     retained = []
     conflict_copy_keys = set()
-    for key in sorted(set(copies) | defect_copy_keys):
+    for key in sorted(set(copies) | defect_copy_keys | malformed_copy_keys):
         group = copies.get(key, [])
         if key in defect_copy_keys:
             defects.append({"pool": key[0], "task_id": key[1], "round_id": key[2], "reason": "invalid_kind_or_size"})
@@ -232,6 +243,12 @@ def clean(samples):
             for copy in copies.get(key, []):
                 count += len(copy["violations"])
             for _ in range(count):
+                retained.append((key[0], "hard_gate_violation"))
+            continue
+        if key in malformed_copy_keys:
+            defects.append({"pool": key[0], "task_id": key[1], "round_id": key[2], "reason": "malformed_violations"})
+            retained.append((key[0], "malformed_violations"))
+            for _ in range(malformed_violations.get(key, 0)):
                 retained.append((key[0], "hard_gate_violation"))
             continue
         rows = group
@@ -268,7 +285,8 @@ def clean(samples):
     # isolated as a whole rather than represented by copies[key][0].
     by_task = {}
     for key in sorted(copies):
-        if key in defect_copy_keys or key in conflict_copy_keys:
+        if (key in defect_copy_keys or key in malformed_copy_keys
+                or key in conflict_copy_keys):
             continue
         by_task.setdefault((key[0], key[1]), []).append(copies[key][0])
     for tkey in sorted(by_task):
@@ -278,8 +296,9 @@ def clean(samples):
                 raise ValueError("duplicate round for task")
             if not prev["at"] < nxt["at"]:
                 raise ValueError("inverted or tied timestamp for task round")
-    # Defects and conflicting groups never enter valid rows.
-    excluded_keys = defect_copy_keys | conflict_copy_keys
+    # Defects, malformed-violation copies and conflicting groups never enter
+    # valid rows.
+    excluded_keys = defect_copy_keys | malformed_copy_keys | conflict_copy_keys
     valid = [r for r in valid
              if (r["pool"], r["task_id"], r["round_id"]) not in excluded_keys]
     return {
@@ -424,6 +443,21 @@ def _report(rows, pool, stratum, holdout_size, violations_extra, window=None,
     if violations != 0:
         reasons.append("hard_gate_violation")
     eligible = not reasons
+    def _safe_float(value, digits):
+        if value is None:
+            return None
+        try:
+            return round(float(value), digits)
+        except (OverflowError, ValueError):
+            return None
+    reduction_pct = reduction * 100 if reduction is not None else None
+    try:
+        reduction_pct_display = (round(float(reduction_pct), 4)
+                                 if reduction_pct is not None else None)
+        reduction_pct_overflow = False
+    except (OverflowError, ValueError):
+        reduction_pct_display = None
+        reduction_pct_overflow = reduction_pct is not None
     return {
         "rule_version": RULE_VERSION,
         "pool": pool,
@@ -432,14 +466,17 @@ def _report(rows, pool, stratum, holdout_size, violations_extra, window=None,
         "valid_samples": valid_count,
         "calibration_samples": len(calibration),
         "holdout_samples": len(holdout),
-        "first_pass_label_completeness": round(float(completeness), 6),
-        "baseline_brier": round(float(baseline_brier), 6) if baseline_brier is not None else None,
-        "shadow_brier": round(float(shadow_brier), 6) if shadow_brier is not None else None,
-        "brier_reduction_pct": round(float(reduction * 100), 4) if reduction is not None else None,
-        "first_pass_rate_delta_pp": round(float(delta_pp), 4) if delta_pp is not None else None,
+        "first_pass_label_completeness": _safe_float(completeness, 6),
+        "baseline_brier": _safe_float(baseline_brier, 6),
+        "shadow_brier": _safe_float(shadow_brier, 6),
+        "brier_reduction_pct": reduction_pct_display,
+        "brier_reduction_pct_exact": (str(reduction_pct)
+                                      if reduction_pct is not None else None),
+        "brier_reduction_pct_overflow": reduction_pct_overflow,
+        "first_pass_rate_delta_pp": _safe_float(delta_pp, 4),
         "first_pass_rate_delta_pp_exact": str(delta_pp) if delta_pp is not None else None,
-        "empirical_first_pass_rate": round(float(empirical_rate), 6) if empirical_rate is not None else None,
-        "predicted_prob_delta_pp": round(float(predicted_delta_pp), 4) if predicted_delta_pp is not None else None,
+        "empirical_first_pass_rate": _safe_float(empirical_rate, 6),
+        "predicted_prob_delta_pp": _safe_float(predicted_delta_pp, 4),
         "violations": violations,
         "eligible_for_bounded_tuning": eligible,
         "auto_enabled": False,
@@ -479,7 +516,8 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
     natural weeks.
     """
     cleaned = clean(samples)
-    extra = len(list(violations))
+    extra_events = list(violations)
+    extra = len(extra_events)
     parsed_window = _window(window)
     if baseline_ref is not None:
         baseline_ref = _probability(baseline_ref, "baseline_ref")
@@ -533,6 +571,36 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
         summary["auto_enabled"] = False
         summary["live_impact"] = 0
         pools.append(summary)
+    if extra_events:
+        # Standalone/global hard violations must never disappear even when no
+        # sample pool was built (empty samples or all rows excluded).
+        pools.append({
+            "rule_version": RULE_VERSION,
+            "pool": "__global__",
+            "stratum": "all",
+            "complete_weeks": 0,
+            "valid_samples": 0,
+            "calibration_samples": 0,
+            "holdout_samples": 0,
+            "first_pass_label_completeness": 0.0,
+            "baseline_brier": None,
+            "shadow_brier": None,
+            "brier_reduction_pct": None,
+            "brier_reduction_pct_exact": None,
+            "brier_reduction_pct_overflow": False,
+            "first_pass_rate_delta_pp": None,
+            "first_pass_rate_delta_pp_exact": None,
+            "empirical_first_pass_rate": None,
+            "predicted_prob_delta_pp": None,
+            "violations": len(extra_events),
+            "violation_events": [str(event) for event in extra_events],
+            "eligible_for_bounded_tuning": False,
+            "auto_enabled": False,
+            "live_impact": 0,
+            "reasons": ["hard_gate_violation"],
+            "strata": [],
+            "defects": [],
+        })
     if parsed_window is None:
         valid_samples = len(cleaned["valid"])
     else:
@@ -547,8 +615,10 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
         "excluded": dict(cleaned["excluded"]),
         "excluded_count": cleaned["excluded_count"],
         "defects": list(cleaned["defects"]),
+        "global_violations": [str(event) for event in extra_events],
         "pools": pools,
         "eligible_pools": [p["pool"] for p in pools if p["eligible_for_bounded_tuning"]],
+        "circuit_breaker": circuit_breaker(pools, extra_events),
         "auto_enabled": False,
         "live_impact": 0,
     }
@@ -556,12 +626,15 @@ def evaluate(samples, *, holdout_size=DEFAULT_HOLDOUT_SIZE, violations=(),
 
 def _delta_exact(report):
     exact = report.get("first_pass_rate_delta_pp_exact")
-    if exact is not None:
-        return Fraction(str(exact))
-    delta = report.get("first_pass_rate_delta_pp")
-    if delta is None:
+    raw = exact if exact is not None else report.get("first_pass_rate_delta_pp")
+    if raw is None:
         return None
-    return Fraction(str(delta))
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError("malformed delta")
+    try:
+        return Fraction(str(raw))
+    except (ValueError, ZeroDivisionError, TypeError, OverflowError):
+        raise ValueError("malformed delta")
 
 
 def _breach_reasons(report):
@@ -572,10 +645,12 @@ def _breach_reasons(report):
             "first_pass_drop:" + str(report.get("pool", "?")) + ":"
             + str(report.get("stratum", "?"))
         )
-    try:
-        violations = int(report.get("violations") or 0)
-    except (TypeError, ValueError):
-        violations = 1
+    if "violations" in report:
+        violations = report["violations"]
+        if type(violations) is not int or violations < 0:
+            raise ValueError("malformed violations")
+    else:
+        violations = 0
     if violations > 0:
         reasons.append(
             "violation:" + str(report.get("pool", "?")) + ":"
@@ -589,28 +664,54 @@ def circuit_breaker(reports=(), violations=()):
 
     Accepts pool reports (pool-level and nested ``strata``) or plain stratum
     reports. Any violation count or any stratum whose exact unrounded delta
-    falls below -3.0pp trips the kill switch.
+    falls below -3.0pp trips the kill switch. Malformed input fails closed:
+    the breaker trips with ``malformed_breaker_input`` and never raises.
     """
     reasons = []
     seen = set()
-    for report in reports:
+
+    def add(reason):
+        if reason not in seen:
+            seen.add(reason)
+            reasons.append(reason)
+
+    try:
+        reports_list = list(reports)
+    except TypeError:
+        add("malformed_breaker_input")
+        reports_list = []
+    for report in reports_list:
         if not isinstance(report, dict):
-            raise ValueError("invalid report")
+            add("malformed_breaker_input")
+            continue
         stack = [report]
         while stack:
             current = stack.pop()
-            strata = current.get("strata")
-            if isinstance(strata, (list, tuple)):
-                stack.extend(s for s in strata if isinstance(s, dict))
-            for reason in _breach_reasons(current):
-                if reason not in seen:
-                    seen.add(reason)
-                    reasons.append(reason)
-    for event in violations:
+            if not isinstance(current, dict):
+                add("malformed_breaker_input")
+                continue
+            if "strata" in current:
+                strata = current["strata"]
+                if not isinstance(strata, list):
+                    add("malformed_breaker_input")
+                else:
+                    for stratum in strata:
+                        if not isinstance(stratum, dict):
+                            add("malformed_breaker_input")
+                        else:
+                            stack.append(stratum)
+            try:
+                for reason in _breach_reasons(current):
+                    add(reason)
+            except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+                add("malformed_breaker_input")
+    if not isinstance(violations, (list, tuple)):
+        add("malformed_breaker_input")
+        violations_list = []
+    else:
+        violations_list = list(violations)
+    for event in violations_list:
         code = str(event)
         if code:
-            reason = "violation:" + code
-            if reason not in seen:
-                seen.add(reason)
-                reasons.append(reason)
+            add("violation:" + code)
     return {"trip_kill_switch": bool(reasons), "reasons": reasons}
