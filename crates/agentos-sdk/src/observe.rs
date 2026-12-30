@@ -147,11 +147,26 @@ fn spoof_fields(input: &Value) -> Vec<String> {
     found.into_iter().take(32).collect()
 }
 
+fn hidden_format(c: char) -> bool {
+    matches!(c,
+        '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{FEFF}')
+}
+
+fn valid_text(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 1024
+        && !s.trim().is_empty()
+        && !s.chars().any(|c| c.is_control() || hidden_format(c))
+}
+
 fn non_empty(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| valid_text(s))
 }
 
 fn call_id(input: &Value) -> std::result::Result<Option<&str>, &'static str> {
@@ -195,9 +210,15 @@ fn safe_target(raw: &str) -> bool {
         || raw.len() > 1024
         || raw.starts_with('~')
         || raw.split(['/', '\\']).any(|seg| seg == "~")
-        || raw
-            .chars()
-            .any(|c| c.is_whitespace() || c == '=' || c.is_control())
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || c == '='
+                || c == '\u{FF1D}'
+                || c == '\u{FF1A}'
+                || c == '?'
+                || c.is_control()
+                || hidden_format(c)
+        })
         || SENSITIVE_LABELS.iter().any(|label| raw.contains(label))
     {
         return false;
@@ -280,11 +301,19 @@ fn emit_ambiguous(
 }
 
 pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
+    hook_checked(db, agent, input, false)
+}
+
+pub fn hook_checked(
+    db: &Store,
+    agent: &str,
+    input: &Value,
+    duplicate_keys: bool,
+) -> Result<HookDecision> {
     name(agent)?;
     if !crate::registry::enabled(db, agent)? {
         return Ok(HookDecision::Ignore);
     }
-    let raw_marker = input.get("__agentos_duplicate_keys").is_some();
     let phase = match phase_of(input) {
         Ok(p) => p,
         Err(code) => {
@@ -346,7 +375,7 @@ pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
     if !spoof.is_empty() {
         detail["spoof_fields_ignored"] = json!(spoof);
     }
-    if raw_marker {
+    if duplicate_keys {
         return emit_ambiguous(db, &scope, detail, "duplicate_json_keys");
     }
     let tool = match tool_of(input) {
@@ -366,7 +395,16 @@ pub fn hook(db: &Store, agent: &str, input: &Value) -> Result<HookDecision> {
         .unwrap_or(&input["toolCall"]["args"]);
     for key in ["file_path", "path", "TargetFile", "AbsolutePath"] {
         if let Some(v) = args[key].as_str() {
-            if safe_target(v) {
+            let safe = safe_target(v)
+                && dir
+                    .join(v)
+                    .strip_prefix(&policy.root)
+                    .ok()
+                    .is_some_and(|rel| {
+                        rel.to_str().is_some_and(safe_target)
+                            && files::relpath(rel.to_str().unwrap_or("")).is_ok_and(safe_target)
+                    });
+            if safe {
                 let candidate = dir.join(v);
                 if let Some(path) = candidate
                     .strip_prefix(&policy.root)

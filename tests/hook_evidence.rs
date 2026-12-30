@@ -1059,3 +1059,248 @@ fn f6_spoof_fields_are_case_insensitive_nested_and_bounded() {
         .is_some_and(|items| items.iter().any(|v| v == "kind"));
     assert!(!found, "{:?}", claude[0]);
 }
+
+#[test]
+fn f3_r3_nested_cwd_and_extended_boundaries_never_store_target() {
+    let c = Case::new();
+    let sub = c.ws.join("out");
+    fs::create_dir_all(&sub).unwrap();
+    let sub = sub.canonicalize().unwrap();
+    let bad = [
+        "~/合成/secret.txt",
+        "out/Bearer token.txt",
+        "out/API_KEY=abc",
+        "out/ACCESS_TOKEN=xyz",
+        "样例/密钥/item.txt",
+        "out/value＝M",
+        "out/value：M",
+        "out/page?M",
+        "out/\u{200b}M",
+        "out/\u{202e}M",
+        "out/\u{2060}M",
+        "out/\u{feff}M",
+    ];
+    for (i, rel) in bad.iter().enumerate() {
+        for (phase, cwd, path) in [("PreToolUse", &c.ws, *rel), ("PostToolUse", &c.ws, *rel)] {
+            let payload = json!({
+                "cwd": cwd,
+                "hook_event_name": phase,
+                "tool_name": "Write",
+                "tool_use_id": format!("b-{i}-{phase}"),
+                "tool_input": {"path": path}
+            });
+            c.os.intercept("codex", &payload).unwrap();
+        }
+        // cwd=W/P + path=item.txt must match cwd=W + path=P/item.txt.
+        let (parent, tail) = rel.rsplit_once('/').unwrap();
+        let nested_cwd = c.ws.join(parent);
+        fs::create_dir_all(&nested_cwd).unwrap();
+        let nested_cwd = nested_cwd.canonicalize().unwrap();
+        for phase in ["PreToolUse", "PostToolUse"] {
+            let payload = json!({
+                "cwd": nested_cwd,
+                "hook_event_name": phase,
+                "tool_name": "Write",
+                "tool_use_id": format!("n-{i}-{phase}"),
+                "tool_input": {"path": tail}
+            });
+            c.os.intercept("codex", &payload).unwrap();
+        }
+    }
+    let events = c.events("codex");
+    let text = json!(events).to_string();
+    for e in &events {
+        if let Some(t) = e["detail"].get("target") {
+            panic!("stored target {:?} for {:?}", t, e["detail"]);
+        }
+    }
+    for needle in [
+        "~/合成",
+        "secret.txt",
+        "Bearer token",
+        "API_KEY",
+        "ACCESS_TOKEN",
+        "密钥",
+        "样例",
+        "value＝M",
+        "value：M",
+        "page?M",
+        "\u{200b}",
+        "\u{202e}",
+        "\u{2060}",
+        "\u{feff}",
+    ] {
+        assert!(!text.contains(needle), "leaked {needle}");
+    }
+    assert!(events.iter().all(|e| e["detail"].get("target").is_none()));
+    assert!(
+        events
+            .iter()
+            .all(|e| e["detail"]["target_redacted"] == true)
+    );
+
+    // Positive control: both cwd spellings yield the same safe relative target.
+    for (cwd, path, id) in [
+        (&c.ws, "out/report.txt", "ok-1"),
+        (&c.ws, "src/main.rs", "ok-2"),
+        (&sub, "report.txt", "ok-3"),
+    ] {
+        let payload = json!({
+            "cwd": cwd,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_use_id": id,
+            "tool_input": {"path": path}
+        });
+        c.os.intercept("codex", &payload).unwrap();
+        let events = c.events("codex");
+        let target = events[0]["detail"]["target"].as_str().unwrap();
+        assert!(
+            target == "out/report.txt" || target == "src/main.rs",
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn f4_r3_identifier_validation_and_byte_limit() {
+    let c = Case::new();
+    let bad = [
+        "\u{200b}".to_string(),
+        "\u{0000}".to_string(),
+        "\u{007f}".to_string(),
+        "a\tb".to_string(),
+        "a\nb".to_string(),
+        "a\u{0000}b".to_string(),
+        "a\u{007f}b".to_string(),
+        "a".repeat(1025),
+        "中".repeat(342),
+    ];
+    for (i, id) in bad.iter().enumerate() {
+        c.hook("codex", "PreToolUse", "Read", Some(id));
+        c.hook("codex", "PostToolUse", "Read", Some(id));
+        let events = c.events("codex");
+        assert_eq!(events.len(), (i + 1) * 2, "case {i}");
+        let pair = &events[..2];
+        assert!(
+            pair.iter().all(|e| e["detail"]["pair"] == "uncorrelated"),
+            "case {i}: {pair:?}"
+        );
+        assert_eq!(pair[0]["status"], "unknown", "case {i}");
+        assert_eq!(c.pending(), Vec::<Value>::new(), "case {i}");
+    }
+    // Exactly 1024 bytes is a valid identifier and pairs normally.
+    let ok = "a".repeat(1024);
+    c.hook("claude", "PreToolUse", "Read", Some(&ok));
+    assert_eq!(c.pending().len(), 1);
+    c.hook("claude", "PostToolUse", "Read", Some(&ok));
+    assert_eq!(c.pending(), Vec::<Value>::new());
+    let events = c.events("claude");
+    assert_eq!(events[0]["status"], "returned");
+    assert_eq!(events[0]["detail"]["pair"], "closed");
+    assert_eq!(events[0]["detail"]["tool"], "Read");
+    assert!(!json!(events).to_string().contains(&ok));
+}
+
+#[test]
+fn f5_r3_cli_decoded_duplicate_keys_and_positive_control() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let c = Case::new();
+    let invoke_raw = |raw: String| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agentos-runtime"))
+            .arg("--home")
+            .arg(c.os.home())
+            .args(["hook", "--agent", "codex"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let ws = c.ws.display();
+    // Three decoded-equivalent duplicate key groups must be flagged.
+    for (i, dup_pair) in [
+        r#""\u4e2d":1,"中":2"#,
+        r#""\ud83d\ude00":1,"😀":2"#,
+        r#""ab\n":1,"ab\u000a":2"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("dupg-{i}");
+        let pre = format!(
+            r#"{{"cwd":"{ws}","hook_event_name":"PreToolUse","tool_name":"Read","tool_use_id":"{id}","extra":{{{dup_pair}}}}}"#
+        );
+        let out = invoke_raw(pre);
+        assert!(out.status.success(), "case {dup_pair}");
+        assert_eq!(
+            c.pending().len(),
+            0,
+            "duplicate pre opened pending: {dup_pair}"
+        );
+        let post = format!(
+            r#"{{"cwd":"{ws}","hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"{id}","extra":{{{dup_pair}}}}}"#
+        );
+        let out = invoke_raw(post);
+        assert!(out.status.success());
+        let events = c.events("codex");
+        assert_eq!(events[0]["status"], "unknown", "case {}", dup_pair);
+        assert_eq!(events[0]["detail"]["ambiguity"], "duplicate_json_keys");
+    }
+    // Three distinct-key pairs must not be flagged and must pair normally.
+    for (i, distinct_pair) in [
+        r#""ab":1,"a\nb":2"#,
+        r#""\ud83d\ude00":1,"\ud83d\ude01":2"#,
+        r#""tool_use_\tid":1,"tool_use_id":2"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("okg-{i}");
+        let pre = format!(
+            r#"{{"cwd":"{ws}","hook_event_name":"PreToolUse","tool_name":"Read","tool_use_id":"{id}","extra":{{{distinct_pair}}}}}"#
+        );
+        assert!(invoke_raw(pre).status.success(), "case {distinct_pair}");
+        assert_eq!(c.pending().len(), 1, "false duplicate: {distinct_pair}");
+        let post = format!(
+            r#"{{"cwd":"{ws}","hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"{id}","extra":{{{distinct_pair}}}}}"#
+        );
+        assert!(invoke_raw(post).status.success());
+        assert_eq!(c.pending().len(), 0);
+        let events = c.events("codex");
+        let returned = events.iter().filter(|e| e["status"] == "returned").count();
+        assert!(returned >= 1, "case {distinct_pair}: {events:?}");
+    }
+    // A client payload carrying the old in-band marker with false must not
+    // trigger isolation: it is an ordinary payload key.
+    let id = "normal-marker";
+    let pre = format!(
+        r#"{{"cwd":"{ws}","hook_event_name":"PreToolUse","tool_name":"Read","tool_use_id":"{id}","__agentos_duplicate_keys":false}}"#
+    );
+    assert!(invoke_raw(pre).status.success());
+    assert_eq!(c.pending().len(), 1);
+    let post = format!(
+        r#"{{"cwd":"{ws}","hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"{id}","__agentos_duplicate_keys":false}}"#
+    );
+    assert!(invoke_raw(post).status.success());
+    assert_eq!(c.pending(), Vec::<Value>::new());
+    let events = c.events("codex");
+    let returned = events
+        .iter()
+        .filter(|e| e["detail"]["correlation"].is_string() && e["status"] == "returned")
+        .count();
+    assert!(returned >= 1);
+    assert!(
+        events
+            .iter()
+            .filter(|e| e["status"] == "unknown")
+            .all(|e| e["detail"]["ambiguity"] == "duplicate_json_keys")
+    );
+}

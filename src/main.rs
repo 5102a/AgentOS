@@ -337,14 +337,12 @@ fn dispatch(a: Action, os: &AgentOs) -> Result<Value> {
         Action::Integration { agent } => hooks::integration(&agent, os.home()),
         Action::Hook { agent } => {
             if let Ok(raw) = stdin(8 * 1024 * 1024)
-                && let Ok(mut payload) = serde_json::from_slice::<Value>(&raw)
+                && let Ok((payload, duplicate)) = hooks::decode_checked(&raw)
             {
-                if hooks::duplicate_keys(&raw)
-                    && let Some(map) = payload.as_object_mut()
-                {
-                    map.insert("__agentos_duplicate_keys".into(), json!(true));
-                }
-                return Ok(hooks::response(&agent, os.intercept(&agent, &payload)?));
+                return Ok(hooks::response(
+                    &agent,
+                    os.hook_checked(&agent, &payload, duplicate)?,
+                ));
             }
             Ok(Value::Null)
         }

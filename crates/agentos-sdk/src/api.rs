@@ -82,6 +82,16 @@ impl AgentOs {
     pub fn intercept(&self, agent: &str, payload: &Value) -> Result<crate::HookDecision> {
         observe::hook(&self.db, agent, payload)
     }
+    /// Same as `intercept`, with an out-of-band flag recording that the raw
+    /// JSON payload had duplicate object keys before decoding.
+    pub fn hook_checked(
+        &self,
+        agent: &str,
+        payload: &Value,
+        duplicate_keys: bool,
+    ) -> Result<crate::HookDecision> {
+        observe::hook_checked(&self.db, agent, payload, duplicate_keys)
+    }
     /// Inspect with None, replace with Some(names), clear with Some(vec![]).
     pub fn gate(&self, space: &str, agent: &str, blocked: Option<Vec<String>>) -> Result<Value> {
         observe::gate(&self.db, space, agent, blocked)
