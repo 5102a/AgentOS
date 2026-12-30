@@ -183,13 +183,48 @@ fn linux_stat(pid: i32) -> Option<(i32, u64, bool)> {
     let start = fields.get(19)?.parse::<u64>().ok()?;
     Some((ppid, start, fields.first() == Some(&"Z")))
 }
+/// Convert Linux `/proc/{pid}/stat` `starttime` (clock ticks since boot) to
+/// Unix seconds using `/proc/stat` `btime` and `_SC_CLK_TCK`. Returns `None`
+/// on a zero clock rate or arithmetic overflow so callers fail closed.
+#[cfg(any(target_os = "linux", test))]
+fn linux_starttime_to_unix_secs(btime: u64, ticks: u64, hz: u64) -> Option<u64> {
+    if hz == 0 {
+        return None;
+    }
+    btime.checked_add(ticks / hz)
+}
 #[cfg(target_os = "linux")]
-fn proc_info(pid: i32) -> Option<ProcInfo> {
-    let (_, start, zombie) = linux_stat(pid)?;
+fn linux_btime() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    stat.lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+#[cfg(target_os = "linux")]
+fn linux_clock() -> Result<(u64, u64)> {
+    let btime = linux_btime().ok_or(Error("process_scan_failed"))?;
+    // SAFETY: query-only sysconf call.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return Err(Error("process_scan_failed"));
+    }
+    Ok((btime, hz as u64))
+}
+#[cfg(target_os = "linux")]
+fn linux_proc_info(pid: i32) -> Option<ProcInfo> {
+    let (_, ticks, zombie) = linux_stat(pid)?;
+    let (btime, hz) = linux_clock().ok()?;
+    let start = linux_starttime_to_unix_secs(btime, ticks, hz)?;
     Some(ProcInfo {
         start: (start, 0),
         zombie,
     })
+}
+#[cfg(target_os = "linux")]
+fn proc_info(pid: i32) -> Option<ProcInfo> {
+    linux_proc_info(pid)
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn proc_info(_pid: i32) -> Option<ProcInfo> {
@@ -309,21 +344,40 @@ fn parse_procargs2_environ(buf: &[u8], needle: &[u8]) -> bool {
     while i < buf.len() && buf[i] != 0 {
         i += 1;
     }
-    while i < buf.len() && buf[i] == 0 {
-        i += 1;
-    }
-    for _ in 0..argc {
-        while i < buf.len() && buf[i] != 0 {
-            i += 1;
+    // The kernel pads exec_path with NULs up to a 4-byte boundary before
+    // argv. Greedy NUL skipping would swallow an empty argv[0] sitting on
+    // that boundary and shift every later argument/environ entry, so try the
+    // alignment-aware parse first and keep the greedy parse as fallback for
+    // buffers built without 4-byte padding.
+    let greedy = {
+        let mut g = i;
+        while g < buf.len() && buf[g] == 0 {
+            g += 1;
         }
-        if i >= buf.len() {
-            return false;
-        }
-        i += 1;
+        g
+    };
+    let mut aligned = i;
+    while aligned < buf.len() && buf[aligned] == 0 && aligned % 4 != 0 {
+        aligned += 1;
     }
-    // environ starts after any remaining NUL padding; exact NUL-delimited match.
-    let rest = &buf[i..];
-    rest.split(|&b| b == 0).any(|entry| entry == needle)
+    let parse_from = |start: usize| -> Option<bool> {
+        let mut p = start;
+        for _ in 0..argc {
+            while p < buf.len() && buf[p] != 0 {
+                p += 1;
+            }
+            if p >= buf.len() {
+                return None;
+            }
+            p += 1;
+        }
+        let rest = &buf[p..];
+        Some(rest.split(|&b| b == 0).any(|entry| entry == needle))
+    };
+    parse_from(aligned)
+        .filter(|&found| found)
+        .or_else(|| parse_from(greedy))
+        .unwrap_or(false)
 }
 #[cfg(target_os = "macos")]
 fn procargs2(pid: i32) -> Result<Vec<u8>> {
@@ -520,9 +574,28 @@ impl Sentinel {
             let _ = std::fs::remove_dir(&dir);
             return Err(Error("io_error"));
         }
-        // SAFETY: fd is a fresh owned descriptor.
-        let file_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let st = std::fs::metadata(&path).map_err(|_| Error("io_error"))?;
+        // SAFETY: fd is a fresh owned descriptor. Close the creation handle
+        // immediately and reopen read-only: descendants inherit a descriptor
+        // that can never write into the sentinel vnode.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        // SAFETY: cpath is NUL-terminated and still valid.
+        let ro = unsafe { libc::open(cpath.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if ro < 0 {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(Error("io_error"));
+        }
+        // SAFETY: ro is a fresh owned descriptor.
+        let file_fd = unsafe { OwnedFd::from_raw_fd(ro) };
+        let st = match std::fs::metadata(&path) {
+            Ok(st) => st,
+            Err(_) => {
+                drop(file_fd);
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_dir(&dir);
+                return Err(Error("io_error"));
+            }
+        };
         let id = [st.dev(), st.ino()];
         let (read_raw, write_raw) = {
             let mut fds = [0i32; 2];
@@ -543,7 +616,14 @@ impl Sentinel {
         // SAFETY: read_raw/write_raw are valid descriptors owned by us.
         let read_end = unsafe { OwnedFd::from_raw_fd(read_raw) };
         let write_end = unsafe { OwnedFd::from_raw_fd(write_raw) };
-        let _ = nonblock(&read_end);
+        if let Err(e) = nonblock(&read_end) {
+            drop(file_fd);
+            drop(read_end);
+            drop(write_end);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e);
+        }
         Ok(Self {
             dir,
             path,
@@ -564,12 +644,18 @@ impl Sentinel {
         self.file_fd = None;
         self.write_end = None;
     }
-    /// True once every holder of the write end has exited (EOF).
+    /// True once every holder of the write end has exited (EOF). Draining is
+    /// capped in bytes and time so a descendant flooding the pipe cannot
+    /// stall cleanup indefinitely; any unread byte means a holder remains.
     fn eof(&self) -> bool {
+        const MAX_DRAIN_BYTES: usize = 64 * 1024;
+        const MAX_DRAIN_TIME: Duration = Duration::from_millis(50);
         let Some(read) = &self.read_end else {
             return true;
         };
-        let mut b = [0u8; 64];
+        let deadline = Instant::now() + MAX_DRAIN_TIME;
+        let mut drained = 0usize;
+        let mut b = [0u8; 256];
         loop {
             // SAFETY: read is a valid nonblocking pipe read end.
             let n = unsafe { libc::read(read.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
@@ -583,7 +669,10 @@ impl Sentinel {
                 }
                 return false;
             }
-            // Drain any bytes and keep checking; EOF is a 0 read.
+            drained += n as usize;
+            if drained >= MAX_DRAIN_BYTES || Instant::now() >= deadline {
+                return false;
+            }
         }
     }
 }
@@ -649,8 +738,18 @@ fn marked_pids(needle: &[u8], owner: u32, run_start: (u64, u64)) -> Result<Vec<P
     Ok(found)
 }
 #[cfg(target_os = "linux")]
-fn marked_pids(needle: &[u8], owner: u32, _run_start: (u64, u64)) -> Result<Vec<Proc>> {
+fn marked_pids(needle: &[u8], owner: u32, run_start: (u64, u64)) -> Result<Vec<Proc>> {
     use std::os::unix::fs::MetadataExt;
+    // Fail closed up front: without btime or the clock rate we cannot compare
+    // boot-relative starttime ticks against the run's wall-clock start.
+    let (btime, hz) = linux_clock()?;
+    let proc_info = |pid: i32| -> Option<ProcInfo> {
+        let (_, ticks, zombie) = linux_stat(pid)?;
+        Some(ProcInfo {
+            start: (linux_starttime_to_unix_secs(btime, ticks, hz)?, 0),
+            zombie,
+        })
+    };
     let mut found = Vec::new();
     let self_pid = std::process::id() as i32;
     let entries = std::fs::read_dir("/proc").map_err(|_| Error("process_scan_failed"))?;
@@ -670,10 +769,11 @@ fn marked_pids(needle: &[u8], owner: u32, _run_start: (u64, u64)) -> Result<Vec<
         match std::fs::metadata(format!("/proc/{pid}")) {
             Ok(meta) if meta.uid() == owner => {}
             Ok(_) => continue,
-            Err(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(Error("process_scan_failed")),
         }
         if let Some(info) = proc_info(pid)
-            && (info.zombie || info.start.0 < _run_start.0.saturating_sub(1))
+            && (info.zombie || info.start.0 < run_start.0.saturating_sub(1))
         {
             continue;
         }
@@ -712,6 +812,7 @@ struct Group {
     run_start: (u64, u64),
     scan_incomplete: bool,
     reaped: bool,
+    settled: bool,
     sentinel_id: Option<[u64; 2]>,
     sentinel: Option<Sentinel>,
 }
@@ -731,6 +832,7 @@ impl Group {
             run_start,
             scan_incomplete: false,
             reaped: false,
+            settled: false,
             sentinel_id,
             sentinel,
         }
@@ -970,8 +1072,12 @@ pub fn execute(policy: &Policy, spec: &Tool) -> Result<(Value, Value)> {
     // scan was incomplete.
     group.track_marked();
     group.kill_all();
-    group.settle()?;
+    let settled = group.settle();
+    // settle() already killed and waited to its deadline; never repeat it
+    // from Drop even when it reports survivors.
+    group.settled = true;
     group.root = 0;
+    settled?;
     let end = Instant::now();
     while end.elapsed() < Duration::from_millis(100)
         && (stdout.drain(&mut out)? | stderr.drain(&mut err)?)
@@ -995,7 +1101,7 @@ pub fn execute(policy: &Policy, spec: &Tool) -> Result<(Value, Value)> {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if self.root > 0 {
+        if self.root > 0 && !self.settled {
             self.track_marked();
             self.kill_all();
             if !self.reaped {
@@ -1068,6 +1174,20 @@ mod tests {
         // Malformed/empty buffers never panic and never match.
         assert!(!parse_procargs2_environ(b"", needle));
         assert!(!parse_procargs2_environ(&[0u8; 3], needle));
+        // Empty argv[0] on the 4-byte aligned boundary must still consume one
+        // argument slot so the env entry after it stays aligned.
+        let mut b = Vec::new();
+        b.extend_from_slice(&2i32.to_ne_bytes());
+        b.extend_from_slice(b"/usr/bin/perl\0\0"); // 13 bytes + 2 = 15, next boundary 20 (4+12=16? padded)
+        // Pad to 4-byte boundary from the buffer start.
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b.push(0); // argv[0] = ""
+        b.extend_from_slice(b"-e\0"); // argv[1]
+        b.push(0);
+        b.extend_from_slice(b"AGENTOS_EXEC_RUN=abc\0");
+        assert!(parse_procargs2_environ(&b, needle));
     }
     #[cfg(target_os = "macos")]
     #[test]

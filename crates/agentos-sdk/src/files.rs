@@ -123,7 +123,30 @@ fn parent<'a>(p: &Policy, path: &'a str) -> Result<Parent<'a>> {
         leaf,
     })
 }
+/// Test-only fault bitmask for deterministic classification checks.
+#[cfg(test)]
+mod fault {
+    use std::cell::Cell;
+    pub const POST_PUBLISH: u8 = 1 << 0;
+    pub const RESTORE_RENAME: u8 = 1 << 1;
+    pub const RESTORE_UNLINK: u8 = 1 << 2;
+    pub const REMOVE_TMP: u8 = 1 << 3;
+    pub const PRE_PUBLISH: u8 = 1 << 4;
+    thread_local! {
+        static BITS: Cell<u8> = const { Cell::new(0) };
+    }
+    pub fn set(bits: u8) {
+        BITS.with(|b| b.set(bits));
+    }
+    pub fn on(bit: u8) -> bool {
+        BITS.with(|b| b.get() & bit != 0)
+    }
+}
 fn remove_tmp(dir: &File, tmp: &str) -> Result<()> {
+    #[cfg(test)]
+    if fault::on(fault::REMOVE_TMP) {
+        return Err(Error("cleanup_failed"));
+    }
     match unlinkat(dir, tmp, AtFlags::empty()) {
         Ok(()) => Ok(()),
         Err(e) if e == rustix::io::Errno::NOENT => Ok(()),
@@ -167,33 +190,64 @@ fn restore(dir: &File, leaf: &str, old: Option<(&[u8], u32)>, published: [u64; 2
             if write.is_err() {
                 return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
             }
+            #[cfg(test)]
+            if fault::on(fault::RESTORE_RENAME) {
+                // Simulate renameat failure whose rb cleanup succeeds.
+                return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
+            }
             if renameat(dir, &rb, dir, leaf).is_err() {
                 return Err(rollback_residue(unlinkat(dir, &rb, AtFlags::empty())));
             }
             dir.sync_all().map_err(|_| Error("rollback_failed"))
         }
         None => {
+            #[cfg(test)]
+            if fault::on(fault::RESTORE_UNLINK) {
+                return Err(Error("rollback_failed"));
+            }
             unlinkat(dir, leaf, AtFlags::empty()).map_err(|_| Error("rollback_failed"))?;
             dir.sync_all().map_err(|_| Error("rollback_failed"))
         }
     }
 }
-/// Map the result of deleting a rollback temp file to an explicit error:
-/// a leftover temp file is never silently discarded.
-fn rollback_residue(res: std::result::Result<(), rustix::io::Errno>) -> Error {
-    match res {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => Error("rollback_failed"),
-        Err(_) => Error("publish_cleanup_failed"),
-    }
+/// Map a failure while restoring or withdrawing the published final name.
+/// Whatever the residue cleanup outcome, the final name itself could not be
+/// put back: that is always `rollback_failed`, never a mere temp residue.
+fn rollback_residue(_res: std::result::Result<(), rustix::io::Errno>) -> Error {
+    Error("rollback_failed")
 }
 /// Classify cleanup/rollback failures after a publish attempt. Pre-publish
-/// residue is `cleanup_failed`; any failure after the final name may have
-/// been committed (including double-link or failed rollback) is distinct.
+/// residue is `cleanup_failed`; a published final name that was restored with
+/// only a temp name left is `publish_cleanup_failed`; failure to restore or
+/// withdraw the final name (double-link residue, failed renameat) is
+/// `rollback_failed`.
+/// Final error for a failed `put()`: prefer the three-state classification
+/// whenever any cleanup or rollback step failed; otherwise keep the original
+/// error (e.g. `stale_version`, `already_exists`, `workspace_changed`).
+fn put_failure_error(
+    published: bool,
+    cleanup_failed: bool,
+    rollback_failed: bool,
+    original: Error,
+) -> Error {
+    if rollback_failed || cleanup_failed {
+        classify_failure(published, cleanup_failed, rollback_failed)
+    } else {
+        original
+    }
+}
+
 fn classify_failure(published: bool, cleanup_failed: bool, rollback_failed: bool) -> Error {
-    if rollback_failed || (published && cleanup_failed) {
-        Error("publish_cleanup_failed")
+    if !published {
+        if cleanup_failed {
+            Error("cleanup_failed")
+        } else {
+            Error("workspace_changed")
+        }
+    } else if rollback_failed {
+        Error("rollback_failed")
     } else if cleanup_failed {
-        Error("cleanup_failed")
+        Error("publish_cleanup_failed")
     } else {
         Error("workspace_changed")
     }
@@ -269,6 +323,10 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
         // Refuse to publish if the parent chain was moved or replaced while
         // staging content.
         anchored(p, &pieces, &chain, &dir)?;
+        #[cfg(test)]
+        if fault::on(fault::PRE_PUBLISH) {
+            return Err(Error("workspace_changed"));
+        }
         if let Some(expected) = previous {
             check(digest(read_at(&dir, leaf)?.0) == expected, "stale_version")?;
             // Re-anchor immediately before the replacing rename.
@@ -290,6 +348,10 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
             remove_tmp(&dir, &tmp)?;
         }
         // Confirm the directory we published into is still the trusted parent.
+        #[cfg(test)]
+        if fault::on(fault::POST_PUBLISH) {
+            return Err(Error("workspace_changed"));
+        }
         if anchored(p, &pieces, &chain, &dir).is_err() {
             return Err(Error("workspace_changed"));
         }
@@ -315,7 +377,12 @@ pub fn put(p: &Policy, path: &str, content: &str, previous: Option<&str>) -> Res
             }
         }
         if rollback_failed || cleanup_failed {
-            return Err(classify_failure(published, cleanup_failed, rollback_failed));
+            return Err(put_failure_error(
+                published,
+                cleanup_failed,
+                rollback_failed,
+                e,
+            ));
         }
         return Err(e);
     }
@@ -501,9 +568,9 @@ mod tests {
         );
         assert_eq!(
             rollback_residue(Err(rustix::io::Errno::PERM)),
-            Error("publish_cleanup_failed")
+            Error("rollback_failed")
         );
-        assert_ne!(
+        assert_eq!(
             rollback_residue(Err(rustix::io::Errno::IO)),
             Error("rollback_failed")
         );
@@ -520,7 +587,23 @@ mod tests {
         );
         assert_eq!(
             classify_failure(true, false, true),
+            Error("rollback_failed")
+        );
+        assert_eq!(
+            put_failure_error(true, false, true, Error("workspace_changed")),
+            Error("rollback_failed")
+        );
+        assert_eq!(
+            put_failure_error(true, true, false, Error("workspace_changed")),
             Error("publish_cleanup_failed")
+        );
+        assert_eq!(
+            put_failure_error(false, true, false, Error("already_exists")),
+            Error("cleanup_failed")
+        );
+        assert_eq!(
+            put_failure_error(false, false, false, Error("stale_version")),
+            Error("stale_version")
         );
         assert_eq!(
             classify_failure(true, false, false),
@@ -548,6 +631,58 @@ mod tests {
         }
         assert!(remove_tmp(&dir, tmp).is_ok());
         assert!(remove_tmp(&dir, "final").is_ok());
+    }
+    #[test]
+    fn put_end_to_end_classifies_cleanup_publish_and_rollback_failures() {
+        // 1. Pre-publish staging cleanup failure -> cleanup_failed.
+        let (_b, p, root) = setup(true);
+        fault::set(fault::PRE_PUBLISH | fault::REMOVE_TMP);
+        let e = put(&p, "out/item", "new", None).unwrap_err();
+        assert_eq!(e, Error("cleanup_failed"));
+        assert!(!root.join("out/item").exists());
+
+        // 2. Published then restored, only trailing temp cleanup fails ->
+        //    publish_cleanup_failed.
+        fault::set(fault::POST_PUBLISH | fault::REMOVE_TMP);
+        let e = put(&p, "out/item", "new", None).unwrap_err();
+        assert_eq!(e, Error("publish_cleanup_failed"));
+        assert!(!root.join("out/item").exists());
+
+        // 3. clean_fail: published update whose rollback renameat fails while
+        //    the rollback temp unlink succeeds -> rollback_failed.
+        fault::set(0);
+        let sha = put(&p, "out/item", "old", None).unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        fault::set(fault::POST_PUBLISH | fault::RESTORE_RENAME);
+        let e = put(&p, "out/item", "new", Some(&sha)).unwrap_err();
+        assert_eq!(e, Error("rollback_failed"));
+        assert_eq!(fs::read_to_string(root.join("out/item")).unwrap(), "new");
+
+        // 4. D3 B2: double-name/double-link residue (final name would not be
+        //    withdrawn and temp unlink also fails) -> rollback_failed, not
+        //    publish_cleanup_failed.
+        fault::set(0);
+        let other = &setup(true);
+        let (_b2, p2, root2) = other;
+        fault::set(fault::POST_PUBLISH | fault::RESTORE_UNLINK | fault::REMOVE_TMP);
+        let e = put(p2, "out/twin", "new", None).unwrap_err();
+        assert_eq!(e, Error("rollback_failed"));
+        assert!(root2.join("out/twin").exists());
+        fault::set(0);
+        let _ = fs::remove_file(root2.join("out/twin"));
+        for entry in fs::read_dir(root2.join("out")).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".agentos-")
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
     #[test]
     fn remove_tmp_reports_cleanup_failed_without_swallowing() {
