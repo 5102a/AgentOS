@@ -53,9 +53,22 @@ MODEL = re.compile(r"couldn't use (?P<model>[^\s]+)")
 WORKER_SUBJECTS = ("Worker stopped on an error", "Worker failed on an error")
 
 
+def self_session_id():
+    """The bot chat's own Orca session id. Orca identifies a chat only by the
+    session id its own environment carries, so launchd-run guard sets it here."""
+    sid = os.environ.get("ORCA_AGENT_SESSION_ID")
+    if sid:
+        return sid
+    conf = store.load(ROOT / "settings.json", {}) or {}
+    raw = conf.get("self_handle") or DEFAULT_SELF
+    return raw.removeprefix("orca_session_id:")
+
+
 def orca(*args):
     exe = ORCA if Path(ORCA).is_file() else "orca"
-    out = subprocess.run([exe, *args], capture_output=True, text=True)
+    env = dict(os.environ)
+    env["ORCA_AGENT_SESSION_ID"] = self_session_id()
+    out = subprocess.run([exe, *args], capture_output=True, text=True, env=env)
     if out.returncode != 0:
         raise RuntimeError(f"orca {' '.join(args[:3])}: {out.stderr.strip()[:200]}")
     return json.loads(out.stdout)
@@ -78,14 +91,6 @@ def bots():
 def worker_show(dispatch):
     res = orca("orchestration", "worker-show", "--dispatch", dispatch, "--json")
     return res.get("result") or {}
-
-
-def self_handle():
-    sid = os.environ.get("ORCA_AGENT_SESSION_ID")
-    if sid:
-        return f"orca_session_id:{sid}"
-    conf = store.load(ROOT / "settings.json", {}) or {}
-    return conf.get("self_handle") or DEFAULT_SELF
 
 
 def _newer(msg, since):
@@ -226,7 +231,6 @@ def _apply_bot(a, handled, state, state_path):
             "--type", a["original_type"] if a["original_type"] in ("handoff", "question") else "handoff",
             "--subject", a["original_subject"],
             "--body", a["original_body"],
-            "--from", self_handle(),
             "--json",
         )
     except Exception as e:  # noqa: BLE001 - keep going, retry on the next tick
@@ -268,7 +272,7 @@ def _apply_worker(a, handled, state, state_path):
                 "orchestration", "worker-start", "--environment", "local",
                 "--task", a["task"], "--retry-of", retry_of,
                 "--agent", c["agent"], "--model", c["model"], "--effort", c["effort"],
-                "--from", self_handle(), "--json",
+                "--json",
             ]
             if a.get("run"):
                 args += ["--run", a["run"]]

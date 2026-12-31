@@ -83,6 +83,7 @@ def main(argv=None):
         return 2
 
     tried = []
+    last_rc = 1
     for hop, cand in enumerate(chain[: args.max_hops + 1]):
         values = {
             "model": cand["model"],
@@ -107,6 +108,7 @@ def main(argv=None):
             continue
         started = time.time()
         proc = subprocess.run(argv2, env=env, capture_output=True, text=True)
+        last_rc = proc.returncode
         sys.stdout.write(proc.stdout or "")
         sys.stderr.write(proc.stderr or "")
         if proc.returncode == 0:
@@ -131,7 +133,7 @@ def main(argv=None):
         })
         if hop + 1 >= len(chain) or hop >= args.max_hops:
             break
-    return 1
+    return last_rc if not args.dry_run else 1
 
 
 if __name__ == "__main__":
