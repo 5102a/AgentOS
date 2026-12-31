@@ -51,6 +51,13 @@ def cmd_quota(args):
         store.refresh(ROOT, conf, force=getattr(args, "refresh", False))
         q = store.states(ROOT)
     if getattr(args, "tick", False) or getattr(args, "event", False):
+        if getattr(args, "tick", False):
+            try:
+                import guard
+
+                guard.main(["--apply", "--quiet"])
+            except Exception:  # noqa: BLE001 - guard failure must never break quota tick
+                pass
         return 0
     if args.json:
         print(json.dumps({"mode": "observe", "at": int(time.time()), "quota": q}, ensure_ascii=False))

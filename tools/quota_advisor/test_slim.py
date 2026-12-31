@@ -160,5 +160,60 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(runner.classify("tests failed: assertion error"))
 
 
+
+class GuardTests(unittest.TestCase):
+    def test_notice_parse_and_apply(self):
+        import tempfile
+        import time as _t
+        from unittest import mock
+
+        import guard
+
+        now = int(_t.time())
+        notice = {
+            "id": "msg_notice1",
+            "type": "status",
+            "subject": "Re: 做点事",
+            "body": "质量与独立验收's turn failed: Codex couldn't use gpt-6.3-astra. Pick another model and send again. It ended without answering your handoff.",
+            "created_at": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(now + 5)),
+        }
+        orig = {"id": "msg_orig1", "type": "handoff", "subject": "做点事", "body": "请处理", "payload": "{}"}
+        full = {**notice, "payload": '{"aboutRequest":"msg_orig1"}', "thread_id": "msg_orig1"}
+        calls = []
+
+        def fake_orca(*args):
+            calls.append(tuple(args))
+            if args[:2] == ("bot", "list"):
+                return {"result": {"bots": [{"name": "质量与独立验收", "agent": "codex"}]}}
+            if args[:2] == ("orchestration", "inbox"):
+                if "--id" in args:
+                    mid = args[args.index("--id") + 1]
+                    return {"result": {"messages": [full if mid == "msg_notice1" else orig]}}
+            return {"result": {}}
+
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(guard, "ROOT", Path(d)), \
+             mock.patch.object(guard, "orca", fake_orca), \
+             mock.patch.object(guard, "inbox", lambda limit=200: [notice]), \
+             mock.patch.object(guard, "bots", lambda: {"质量与独立验收": {"name": "质量与独立验收", "agent": "codex"}}), \
+             mock.patch.object(guard.store, "states", lambda root=None: snapshot()):
+            rc = guard.main(["--apply", "--quiet"])
+            self.assertEqual(rc, 0)
+            state = json.loads((Path(d) / "guard-state.json").read_text())
+            self.assertIn("msg_notice1", state["handled"])
+            self.assertEqual(state["handled"]["msg_notice1"]["from"], "gpt-6.3-astra")
+            sets = [c for c in calls if c[:2] == ("bot", "set")]
+            sends = [c for c in calls if c[:2] == ("orchestration", "send")]
+            self.assertEqual(len(sets), 1)
+            self.assertEqual(sets[0][sets[0].index("--bot") + 1], "质量与独立验收")
+            self.assertEqual(len(sends), 1)
+            self.assertIn("bot:质量与独立验收", sends[0])
+            self.assertEqual(sends[0][sends[0].index("--subject") + 1], "做点事")
+            # second run: already handled, nothing sent
+            calls.clear()
+            guard.main(["--apply", "--quiet"])
+            self.assertEqual([c for c in calls if c[:2] == ("orchestration", "send")], [])
+
+
 if __name__ == "__main__":
     unittest.main()
