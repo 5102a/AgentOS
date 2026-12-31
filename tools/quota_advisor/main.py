@@ -55,7 +55,7 @@ def cmd_quota(args):
             try:
                 import guard
 
-                guard.main(["--apply", "--quiet"])
+                guard.main(["--apply", "--quiet", "--cached"])
             except Exception:  # noqa: BLE001 - guard failure must never break quota tick
                 pass
         return 0
