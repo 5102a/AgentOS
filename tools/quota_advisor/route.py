@@ -5,8 +5,10 @@ Rules (owner-approved, 2026-12-31):
   every applicable window must stay >= 20% (the rest is kept for bots).
   When no subscription pool qualifies, unlimited zero-fee pools (go02-05, omp)
   are used immediately. Otherwise wait.
-- Bot: codex / agy may use the reserved (<20%) segment; Claude (third) is for
-  bots only; unlimited pools remain the final fallback.
+- Bot: codex / agy may use the reserved (<20%) segment; Claude (third, via the
+  Antigravity subscription's third-party bucket) is for bots and for independent
+  review seats only, with the same >=20% worker floor; unlimited pools remain
+  the final fallback. Review still excludes the author's vendor.
 - Cross-vendor avoidance for review: exclude the author's vendor.
 - No wallet billing, no paid fallback. wallet_enabled is only a warning.
 """
@@ -197,7 +199,7 @@ def chain(
     effort = EFFORT.get(role, "high")
 
     order = list(SUBSCRIPTION)
-    if role == "bot":
+    if role in ("bot", "review"):
         order += list(BOT_EXTRA)
     go = sorted(
         GO,
@@ -216,8 +218,8 @@ def chain(
             continue
         if harness and harness != "auto" and meta["agent"] != harness:
             continue
-        if meta.get("bot_only") and role != "bot":
-            blocked[pool] = "仅 Bot 可用"
+        if meta.get("bot_only") and role not in ("bot", "review"):
+            blocked[pool] = "仅 Bot 与独立评审可用"
             continue
         if author_vendor and meta["vendor"] == author_vendor:
             blocked[pool] = f"原厂回避（作者 {author}）"

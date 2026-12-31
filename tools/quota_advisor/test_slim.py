@@ -80,9 +80,19 @@ class ChainTests(unittest.TestCase):
         self.assertIn("third", pools)
         self.assertEqual([c["model"] for c in chain if c["pool"] == "third"][0], "claude-opus-5-5")
 
-    def test_third_is_bot_only(self):
+    def test_third_is_for_bot_and_review_only(self):
         chain, blocked = router.chain(role="default", size="small", q=snapshot())
         self.assertNotIn("third", [c["pool"] for c in chain])
+        chain, _ = router.chain(role="review", size="medium", author="omp", q=snapshot())
+        self.assertIn("third", [c["pool"] for c in chain])
+        self.assertEqual([c["model"] for c in chain if c["pool"] == "third"], ["claude-opus-5-5", "claude-sonnet-5-5"])
+        chain, blocked = router.chain(role="review", size="medium", author="claude", q=snapshot())
+        self.assertNotIn("third", [c["pool"] for c in chain])
+        self.assertIn("原厂回避", blocked["third"])
+        # review seats keep the worker floor and never dip into the reserved segment
+        chain, blocked = router.chain(role="review", size="medium", author="omp", q=snapshot(third=row(23.0, 100.0)))
+        self.assertNotIn("third", [c["pool"] for c in chain])
+        self.assertIn("20", blocked["third"])
 
     def test_cross_vendor_review_excludes_author_vendor(self):
         chain, blocked = router.chain(role="review", size="medium", author="codex", q=snapshot())
