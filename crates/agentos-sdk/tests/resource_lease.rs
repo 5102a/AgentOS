@@ -285,7 +285,12 @@ fn an_expired_lease_is_reclaimed_by_a_higher_generation() {
         .unwrap();
     assert_eq!((new.fencing_token, new.generation), (2, 2));
     assert_ne!(new.lease_id, old.lease_id);
-    // The takeover outranks every other answer for a dead record.
+    // The takeover outranks every other answer for a dead record, including
+    // the replay of the expired grant key.
+    code(
+        r.acquire(&request("holder-old", "idem-expired-0001", 1)),
+        "stale_generation",
+    );
     for token in [old.fencing_token, new.fencing_token] {
         code(r.verify(&old.lease_id, token), "stale_generation");
         code(r.release(&old.lease_id, token), "stale_generation");
@@ -339,6 +344,11 @@ fn revoke_ends_the_lease_at_once_and_rejects_every_replay() {
         .acquire(&request("holder-b", "idem-after-revoke-0002", 3600))
         .unwrap();
     assert_eq!(second.generation, 3);
+    // The takeover turns the replay of the revoked grant key stale too.
+    code(
+        r.acquire(&request("holder-a", "idem-revoked-0001", 3600)),
+        "stale_generation",
+    );
     assert_eq!(
         r.verify(&second.lease_id, second.fencing_token).unwrap(),
         second
@@ -1777,6 +1787,20 @@ fn a_bound_key_is_kept_and_never_grants_again() {
     );
     assert_eq!(r.lease(&first.lease_id).unwrap(), released);
     assert!(r.active("slot-build-01").unwrap().is_none());
+    // A takeover turns the grant replay stale, like every other call on a
+    // dead record; a conflicting parameter stays a conflict.
+    let next = r
+        .acquire(&request("holder-b", "idem-keep-0004", 300))
+        .unwrap();
+    code(
+        r.acquire(&request("holder-a", "idem-keep-0001", 300)),
+        "stale_generation",
+    );
+    code(
+        r.acquire(&request("holder-a", "idem-keep-0001", 301)),
+        "idempotency_conflict",
+    );
+    assert_eq!(r.active("slot-build-01").unwrap(), Some(next));
 }
 
 #[test]
@@ -2350,6 +2374,12 @@ fn a_takeover_outranks_every_other_answer_for_a_dead_lease() {
     // While the resource is free, both repeats are simply not active.
     code(r.revoke(&a.lease_id), "lease_not_active");
     code(r.release(&a.lease_id, a.fencing_token), "lease_not_active");
+    // While the resource is free, the replay of the revoked grant key is not
+    // active either.
+    code(
+        r.acquire(&request("holder-a", "idem-take-0001", 60)),
+        "lease_not_active",
+    );
     let b = r
         .acquire(&request("holder-b", "idem-take-0002", 60))
         .unwrap();
@@ -2358,6 +2388,10 @@ fn a_takeover_outranks_every_other_answer_for_a_dead_lease() {
         code(r.release(&a.lease_id, token), "stale_generation");
     }
     code(r.revoke(&a.lease_id), "stale_generation");
+    code(
+        r.acquire(&request("holder-a", "idem-take-0001", 60)),
+        "stale_generation",
+    );
     assert_eq!(r.lease(&a.lease_id).unwrap(), revoked);
     // A released lease keeps its idempotent replay until a takeover.
     let d = r
@@ -2573,7 +2607,8 @@ fn every_call_on_a_taken_over_lease_is_stale_whatever_state_it_ended_in() {
             _ => thread::sleep(Duration::from_millis(1300)),
         }
         // Before a takeover a released record replays its own release, and
-        // every other call on a dead record is simply not active.
+        // every other call on a dead record is simply not active, including
+        // the replay of the grant key.
         if end == "released" {
             assert!(r.release(&lease.lease_id, token).is_ok());
         } else {
@@ -2581,6 +2616,13 @@ fn every_call_on_a_taken_over_lease_is_stale_whatever_state_it_ended_in() {
         }
         code(r.revoke(&lease.lease_id), "lease_not_active");
         code(r.verify(&lease.lease_id, token), "lease_not_active");
+        code(
+            r.acquire(&LeaseRequest {
+                resource_id: "slot-matrix",
+                ..request("holder-a", &format!("idem-matrix-{n:04}"), ttl)
+            }),
+            "lease_not_active",
+        );
         code(
             r.renew(&lease.lease_id, token, 120, &format!("idem-mat-r{n:04}")),
             "lease_not_active",
@@ -2594,6 +2636,13 @@ fn every_call_on_a_taken_over_lease_is_stale_whatever_state_it_ended_in() {
         code(r.release(&lease.lease_id, token), "stale_generation");
         code(r.revoke(&lease.lease_id), "stale_generation");
         code(r.verify(&lease.lease_id, token), "stale_generation");
+        code(
+            r.acquire(&LeaseRequest {
+                resource_id: "slot-matrix",
+                ..request("holder-a", &format!("idem-matrix-{n:04}"), ttl)
+            }),
+            "stale_generation",
+        );
         code(
             r.renew(&lease.lease_id, token, 120, &format!("idem-mat-s{n:04}")),
             "stale_generation",
@@ -2662,6 +2711,215 @@ fn a_reason_that_hides_behind_a_placeholder_blank_is_refused() {
         );
     }
     assert!(r.active("slot-build-01").unwrap().is_none());
+}
+
+#[test]
+fn a_reason_that_hides_behind_a_format_or_tag_character_is_refused() {
+    let c = Case::new();
+    let r = &c.registry;
+    for (n, reason) in [
+        "build\u{E0041}",
+        "build\u{E0042}",
+        "\u{E0041}",
+        "\u{061C}",
+        "build\u{FE0F}",
+        "\u{180B}",
+        "\u{1D173}",
+        "\u{E0001}",
+        "\u{E0020}",
+        "\u{E007F}",
+        "\u{FFF0}",
+        "\u{1BCA0}",
+        "build\u{180F}slot",
+        "build\u{FE00}slot",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        code(
+            r.acquire(&LeaseRequest {
+                reason: Some(reason),
+                ..request("holder-a", &format!("idem-format-{n:04}"), 60)
+            }),
+            "invalid_reason",
+        );
+    }
+    assert!(r.active("slot-build-01").unwrap().is_none());
+    // Ordinary visible text still passes.
+    assert!(
+        r.acquire(&LeaseRequest {
+            reason: Some("build slot for 构建"),
+            ..request("holder-a", "idem-format-ok01", 60)
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_forged_or_misderived_terminal_key_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let lease = r
+        .acquire(&request("holder-a", "idem-forge-0001", 60))
+        .unwrap();
+    let ended = r.release(&lease.lease_id, lease.fencing_token).unwrap();
+    let id = ended.lease_id.as_str();
+    let grant = lease.idempotency_key.clone();
+    let real = ended.idempotency_key.clone();
+    let good = snapshot(&dir);
+    // Rewrite the terminal key in every place it appears, keeping the shape
+    // and the binding intact.
+    let swap = |v: &mut Value, forged: &str| {
+        let term = v["leases"][id]["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let binding = v["idempotency"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&term)
+            .unwrap();
+        v["idempotency"]
+            .as_object_mut()
+            .unwrap()
+            .insert(forged.into(), binding);
+        v["leases"][id]["idempotency_key"] = json!(forged);
+        v["leases"][id]["keys"] = json!([grant.clone(), forged]);
+    };
+    for forged in [
+        // Shape-valid but never derived.
+        format!("term-rel-{}", "0".repeat(32)),
+        // Derived with the wrong role.
+        terminal_key(id, ended.generation, true, 0),
+        // Derived at a later nonce than the first free candidate.
+        terminal_key(id, ended.generation, false, 1),
+        // Derived for a later generation than the lease reached.
+        terminal_key(id, ended.generation + 1, false, 0),
+    ] {
+        let mut v = good.clone();
+        swap(&mut v, &forged);
+        restore(&dir, &v);
+        code(r.active("slot-build-01"), "invalid_lease_state");
+        code(r.lease(id), "invalid_lease_state");
+        code(r.verify(id, lease.fencing_token), "invalid_lease_state");
+    }
+    // The genuine derivation still loads.
+    restore(&dir, &good);
+    assert_eq!(r.lease(id).unwrap(), ended);
+    assert_eq!(r.lease(id).unwrap().idempotency_key, real);
+}
+
+#[test]
+fn a_binding_chain_that_starts_at_generation_zero_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let lease = r
+        .acquire(&request("holder-a", "idem-zero-0001", 60))
+        .unwrap();
+    let lease = r
+        .renew(&lease.lease_id, lease.fencing_token, 120, "idem-zero-0002")
+        .unwrap();
+    let id = lease.lease_id.as_str();
+    let good = snapshot(&dir);
+    // A grant bound at generation 0 with the rest of the chain consistent
+    // (renewal at 1, lease at 1, anchor at 1) is refused by the lower bound.
+    let mut v = good.clone();
+    v["idempotency"]["idem-zero-0001"]["generation"] = json!(0);
+    v["idempotency"]["idem-zero-0002"]["generation"] = json!(1);
+    v["leases"][id]["generation"] = json!(1);
+    v["leases"][id]["fencing_token"] = json!(1);
+    v["resources"]["slot-build-01"]["generation"] = json!(1);
+    restore(&dir, &v);
+    code(r.active("slot-build-01"), "invalid_lease_state");
+    code(r.lease(id), "invalid_lease_state");
+    code(
+        r.verify(&lease.lease_id, lease.fencing_token),
+        "invalid_lease_state",
+    );
+    // A lone grant bound at generation 0 is refused too.
+    let single = LeaseRegistry::open(base.path().join("single")).unwrap();
+    let one = single
+        .acquire(&request("holder-a", "idem-zero-0003", 60))
+        .unwrap();
+    let mut v = snapshot(&base.path().join("single"));
+    v["idempotency"]["idem-zero-0003"]["generation"] = json!(0);
+    restore(&base.path().join("single"), &v);
+    code(single.active("slot-build-01"), "invalid_lease_state");
+    code(single.lease(&one.lease_id), "invalid_lease_state");
+    restore(&dir, &good);
+    assert_eq!(r.verify(id, lease.fencing_token).unwrap(), lease);
+}
+
+#[test]
+fn binding_generations_are_bounded_at_both_ceilings() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let lease = r
+        .acquire(&request("holder-a", "idem-bound-0001", 60))
+        .unwrap();
+    let key = lease.idempotency_key.clone();
+    let id = lease.lease_id.as_str();
+    let good = snapshot(&dir);
+    let at = |generation: u64| {
+        let mut v = good.clone();
+        v["resources"]["slot-build-01"]["generation"] = json!(generation);
+        v["leases"][id]["generation"] = json!(generation);
+        v["leases"][id]["fencing_token"] = json!(generation);
+        v["idempotency"][key.as_str()]["generation"] = json!(generation);
+        v
+    };
+    // The last generation an active lease may hold is accepted.
+    restore(&dir, &at(MAX_ACTIVE_GENERATION));
+    assert_eq!(
+        r.verify(&lease.lease_id, MAX_ACTIVE_GENERATION)
+            .unwrap()
+            .generation,
+        MAX_ACTIVE_GENERATION
+    );
+    // One above it, the contract ceiling itself, and one past the contract
+    // ceiling are all refused for a live lease.
+    for generation in [
+        MAX_ACTIVE_GENERATION + 1,
+        MAX_GENERATION,
+        MAX_GENERATION + 1,
+    ] {
+        restore(&dir, &at(generation));
+        code(r.active("slot-build-01"), "invalid_lease_state");
+        code(r.lease(id), "invalid_lease_state");
+        code(r.verify(id, generation), "invalid_lease_state");
+    }
+    // A binding past the contract ceiling is refused even when the lease and
+    // the anchor stay within it.
+    let mut v = good.clone();
+    v["idempotency"][key.as_str()]["generation"] = json!(MAX_GENERATION + 1);
+    restore(&dir, &v);
+    code(r.active("slot-build-01"), "invalid_lease_state");
+    code(r.lease(id), "invalid_lease_state");
+    // A terminated lease's terminal binding may sit on MAX_GENERATION, and
+    // one past it is refused.
+    let mut v = good.clone();
+    v["resources"]["slot-build-01"]["generation"] = json!(MAX_ACTIVE_GENERATION);
+    v["leases"][id]["generation"] = json!(MAX_ACTIVE_GENERATION);
+    v["leases"][id]["fencing_token"] = json!(MAX_ACTIVE_GENERATION);
+    v["idempotency"][key.as_str()]["generation"] = json!(MAX_ACTIVE_GENERATION);
+    restore(&dir, &v);
+    let ended = r.release(id, MAX_ACTIVE_GENERATION).unwrap();
+    assert_eq!(ended.generation, MAX_GENERATION);
+    let ended_good = snapshot(&dir);
+    let term = ended.idempotency_key.clone();
+    let mut v = ended_good.clone();
+    v["idempotency"][term.as_str()]["generation"] = json!(MAX_GENERATION + 1);
+    v["leases"][id]["generation"] = json!(MAX_GENERATION + 1);
+    v["leases"][id]["fencing_token"] = json!(MAX_GENERATION + 1);
+    v["resources"]["slot-build-01"]["generation"] = json!(MAX_GENERATION + 1);
+    restore(&dir, &v);
+    code(r.active("slot-build-01"), "invalid_lease_state");
+    code(r.lease(id), "invalid_lease_state");
+    restore(&dir, &ended_good);
+    assert_eq!(r.lease(id).unwrap(), ended);
 }
 
 #[test]

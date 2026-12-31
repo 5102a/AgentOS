@@ -456,20 +456,28 @@ fn terminal_key(lease_id: &str, generation: u64, revoked: bool, nonce: u64) -> R
     ]))?);
     Ok(format!("term-{kind}-{}", &hash[..32]))
 }
-/// Whether `key` has the shape a derived terminal key always has: the role
-/// prefix and a 32-character hex digest, 41 bytes whatever the nonce was.
-/// The nonce of a derivation is unbounded — an external grant may already
-/// hold any number of the candidates — so the derivation itself is not
-/// replayed here. The binding beside it still pins the lease, the generation
-/// and the terminal fingerprint, which no other key can satisfy.
-fn is_terminal_key(revoked: bool, key: &str) -> bool {
-    let prefix = if revoked { "term-rev-" } else { "term-rel-" };
-    key.strip_prefix(prefix).is_some_and(|hash| {
-        hash.len() == 32
-            && hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+/// Whether `key` is the key `terminal_key` derives for this lease, generation
+/// and role at some nonce. The derivation picks the lowest nonce whose
+/// candidate no key in `idempotency` holds yet, so every skipped nonce is an
+/// occupied key and the replay stops at the first free candidate: at most one
+/// step per bound key, never past `bound`.
+fn is_derived_terminal_key(
+    lease_id: &str,
+    generation: u64,
+    revoked: bool,
+    key: &str,
+    occupied: &BTreeMap<String, Binding>,
+) -> Result<bool> {
+    for nonce in 0..=occupied.len() as u64 {
+        let candidate = terminal_key(lease_id, generation, revoked, nonce)?;
+        if candidate == key {
+            return Ok(true);
+        }
+        if !occupied.contains_key(&candidate) {
+            return Ok(false);
+        }
+    }
+    Ok(false)
 }
 /// The bytes one live lease keeps free below the ceiling for its own
 /// termination.
@@ -654,7 +662,13 @@ impl State {
             "invalid_lease_state",
         )?;
         check(
-            is_terminal_key(revoked, &l.keys[n - 1]),
+            is_derived_terminal_key(
+                &l.lease_id,
+                term.generation,
+                revoked,
+                &l.keys[n - 1],
+                &self.idempotency,
+            )?,
             "invalid_lease_state",
         )
     }
@@ -1110,7 +1124,9 @@ impl LeaseRegistry {
                     .leases
                     .get(&b.lease_id)
                     .ok_or(Error("invalid_lease_state"))?;
-                check(lease.live(at)?, "lease_not_active")?;
+                if !lease.live(at)? {
+                    return Err(Self::dead(state, lease));
+                }
                 check(b.generation == lease.generation, "stale_generation")?;
                 return Ok(lease.clone());
             }
@@ -1302,9 +1318,10 @@ impl LeaseRegistry {
             .is_some_and(|a| a.generation > lease.generation)
     }
     /// Why a lease that is no longer live cannot be used: a takeover outranks
-    /// every other answer for a dead record, so `release`, `revoke`, `renew`
-    /// and `verify` all answer `stale_generation` once a later lease holds the
-    /// resource, and `lease_not_active` while it is still free.
+    /// every other answer for a dead record, so `release`, `revoke`, `renew`,
+    /// `verify` and an `acquire` replay of a bound key all answer
+    /// `stale_generation` once a later lease holds the resource, and
+    /// `lease_not_active` while it is still free.
     fn dead(state: &State, lease: &Lease) -> Error {
         if Self::taken_over(state, lease) {
             Error("stale_generation")
@@ -1573,22 +1590,31 @@ fn identifier<'a>(text: &'a str, code: &'static str) -> Result<&'a str> {
 /// or an issuer may not hide behind. A text that carries none of them still
 /// has to show at least one visible character once whitespace is stripped.
 fn hidden(text: &str) -> bool {
+    // Unicode `Default_Ignorable_Code_Point` ranges, so every tag, variation
+    // selector, bidirectional control and musical formatting character is
+    // refused together, plus the placeholder blanks that are not ignorable.
     let invisible = |c: char| {
         c.is_control()
             || matches!(
                 c,
                 '\u{00AD}'
                     | '\u{034F}'
+                    | '\u{061C}'
                     | '\u{115F}'..='\u{1160}'
                     | '\u{17B4}'..='\u{17B5}'
-                    | '\u{180E}'
+                    | '\u{180B}'..='\u{180F}'
                     | '\u{200B}'..='\u{200F}'
                     | '\u{202A}'..='\u{202E}'
                     | '\u{2060}'..='\u{206F}'
                     | '\u{2800}'
                     | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
                     | '\u{FEFF}'
                     | '\u{FFA0}'
+                    | '\u{FFF0}'..='\u{FFF8}'
+                    | '\u{1BCA0}'..='\u{1BCA3}'
+                    | '\u{1D173}'..='\u{1D17A}'
+                    | '\u{E0000}'..='\u{E0FFF}'
             )
     };
     text.chars().any(invisible) || !text.chars().any(|c| !c.is_whitespace() && !invisible(c))
