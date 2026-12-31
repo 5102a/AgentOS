@@ -597,6 +597,17 @@ impl State {
                 (MIN_TTL_SECONDS..=MAX_TTL_SECONDS).contains(&b.ttl_seconds),
                 "invalid_lease_state",
             )?;
+            // A bound generation is bounded before anything is added to it, so
+            // a snapshot that claims `u64::MAX` is refused instead of
+            // overflowing the replay below.
+            check(
+                b.generation >= 1 && b.generation <= MAX_GENERATION,
+                "invalid_lease_state",
+            )?;
+            // Only the terminal binding may sit on the last generation.
+            if i < live {
+                check(b.generation <= MAX_ACTIVE_GENERATION, "invalid_lease_state")?;
+            }
             Ok(b)
         };
         let first = binding(0)?;

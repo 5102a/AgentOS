@@ -974,7 +974,7 @@ fn one_resource_id_is_exclusive_whatever_its_type() {
     // The takeover outranks every other answer for the dead record.
     code(
         r.verify(&slot.lease_id, slot.fencing_token),
-        "lease_not_active",
+        "stale_generation",
     );
     assert_eq!(
         r.release(&slot.lease_id, slot.fencing_token).unwrap_err().0,
@@ -2437,4 +2437,265 @@ fn the_terminal_receipt_at_the_last_generation_passes_the_frozen_validator() {
     assert_eq!(ended.generation, MAX_GENERATION);
     receipts.push(chain.receipt(&ended));
     assert_all_accepted(&receipts);
+}
+
+#[test]
+fn a_terminal_key_is_derived_past_every_candidate_another_grant_holds() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let mut chain = Chain::new();
+    let mut receipts = vec![];
+    for (n, revoke) in [false, true].into_iter().enumerate() {
+        let lease = r
+            .acquire(&LeaseRequest {
+                resource_id: "slot-derive",
+                ..request("holder-target", &format!("idem-derive-{n:04}"), 60)
+            })
+            .unwrap();
+        receipts.push(chain.receipt(&lease));
+        // The generation the terminal transition advances to.
+        let advanced = lease.generation + 1;
+        // Ordinary grants on other resources already hold the first ten
+        // derivations of both roles.
+        for i in 0..10u64 {
+            for kind in [false, true] {
+                let key = terminal_key(&lease.lease_id, advanced, kind, i);
+                r.acquire(&LeaseRequest {
+                    resource_id: &format!("slot-taken-{n}-{i}-{}", u8::from(kind)),
+                    ..request("holder-taken", &key, 60)
+                })
+                .unwrap();
+            }
+        }
+        let ended = if revoke {
+            r.revoke(&lease.lease_id).unwrap()
+        } else {
+            r.release(&lease.lease_id, lease.fencing_token).unwrap()
+        };
+        assert_eq!(ended.generation, advanced);
+        for i in 0..10u64 {
+            assert_ne!(
+                ended.idempotency_key,
+                terminal_key(&lease.lease_id, advanced, revoke, i)
+            );
+        }
+        assert_eq!(
+            ended.idempotency_key,
+            terminal_key(&lease.lease_id, advanced, revoke, 10)
+        );
+        assert_eq!(ended.idempotency_key.len(), 41);
+        receipts.push(chain.receipt(&ended));
+        // Reloading the snapshot re-audits the key the transition derived.
+        assert_eq!(r.lease(&lease.lease_id).unwrap(), ended);
+        assert_eq!(
+            LeaseRegistry::open(&dir)
+                .unwrap()
+                .lease(&lease.lease_id)
+                .unwrap(),
+            ended
+        );
+    }
+    assert_all_accepted(&receipts);
+}
+
+#[test]
+fn a_binding_that_claims_the_last_generation_is_refused_without_overflow() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    // One lease with a renewal, one released without any.
+    let live = r.acquire(&request("holder-a", "grant-rr", 60)).unwrap();
+    let live = r
+        .renew(&live.lease_id, live.fencing_token, 120, "grant-rr-renew")
+        .unwrap();
+    let ended = r
+        .acquire(&LeaseRequest {
+            resource_id: "slot-build-02",
+            ..request("holder-b", "grant-ss", 60)
+        })
+        .unwrap();
+    r.release(&ended.lease_id, ended.fencing_token).unwrap();
+    let good = snapshot(&dir);
+    for key in ["grant-rr", "grant-ss"] {
+        let mut v = good.clone();
+        v["idempotency"][key]["generation"] = json!(u64::MAX);
+        restore(&dir, &v);
+        code(r.active("slot-build-01"), "invalid_lease_state");
+        code(r.lease(&live.lease_id), "invalid_lease_state");
+        code(
+            r.verify(&live.lease_id, live.fencing_token),
+            "invalid_lease_state",
+        );
+        code(
+            r.acquire(&request("holder-c", "idem-overflow-0001", 60)),
+            "invalid_lease_state",
+        );
+        code(
+            r.release(&live.lease_id, live.fencing_token),
+            "invalid_lease_state",
+        );
+        code(
+            r.renew(
+                &live.lease_id,
+                live.fencing_token,
+                180,
+                "idem-overflow-0002",
+            ),
+            "invalid_lease_state",
+        );
+    }
+    restore(&dir, &good);
+    assert_eq!(r.verify(&live.lease_id, live.fencing_token).unwrap(), live);
+}
+
+#[test]
+fn every_call_on_a_taken_over_lease_is_stale_whatever_state_it_ended_in() {
+    for (n, end) in ["released", "revoked", "expired"].into_iter().enumerate() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("leases");
+        let r = LeaseRegistry::open(&dir).unwrap();
+        let ttl = if end == "expired" { 1 } else { 60 };
+        let lease = r
+            .acquire(&LeaseRequest {
+                resource_id: "slot-matrix",
+                ..request("holder-a", &format!("idem-matrix-{n:04}"), ttl)
+            })
+            .unwrap();
+        let token = lease.fencing_token;
+        match end {
+            "released" => {
+                r.release(&lease.lease_id, token).unwrap();
+            }
+            "revoked" => {
+                r.revoke(&lease.lease_id).unwrap();
+            }
+            _ => thread::sleep(Duration::from_millis(1300)),
+        }
+        // Before a takeover a released record replays its own release, and
+        // every other call on a dead record is simply not active.
+        if end == "released" {
+            assert!(r.release(&lease.lease_id, token).is_ok());
+        } else {
+            code(r.release(&lease.lease_id, token), "lease_not_active");
+        }
+        code(r.revoke(&lease.lease_id), "lease_not_active");
+        code(r.verify(&lease.lease_id, token), "lease_not_active");
+        code(
+            r.renew(&lease.lease_id, token, 120, &format!("idem-mat-r{n:04}")),
+            "lease_not_active",
+        );
+        // A later lease takes the resource over.
+        r.acquire(&LeaseRequest {
+            resource_id: "slot-matrix",
+            ..request("holder-b", &format!("idem-mat-t{n:04}"), 60)
+        })
+        .unwrap();
+        code(r.release(&lease.lease_id, token), "stale_generation");
+        code(r.revoke(&lease.lease_id), "stale_generation");
+        code(r.verify(&lease.lease_id, token), "stale_generation");
+        code(
+            r.renew(&lease.lease_id, token, 120, &format!("idem-mat-s{n:04}")),
+            "stale_generation",
+        );
+    }
+}
+
+#[test]
+fn a_leap_second_is_refused_like_the_frozen_validator_refuses_it() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let lease = r
+        .acquire(&request("holder-a", "idem-leap-0001", 300))
+        .unwrap();
+    let good = snapshot(&dir);
+    for text in [
+        "2099-12-31T23:59:60Z",
+        "2099-12-31T23:59:60.500Z",
+        "2099-12-31T23:59:61Z",
+    ] {
+        let mut v = good.clone();
+        v["leases"][lease.lease_id.as_str()]["acquired_at"] = json!(text);
+        restore(&dir, &v);
+        code(r.active("slot-build-01"), "invalid_lease_state");
+        code(
+            r.verify(&lease.lease_id, lease.fencing_token),
+            "invalid_lease_state",
+        );
+        code(
+            r.release(&lease.lease_id, lease.fencing_token),
+            "invalid_lease_state",
+        );
+    }
+    restore(&dir, &good);
+    let receipt = r
+        .verify(&lease.lease_id, lease.fencing_token)
+        .unwrap()
+        .receipt(&context(1))
+        .unwrap();
+    assert_all_accepted(&[receipt]);
+}
+
+#[test]
+fn a_reason_that_hides_behind_a_placeholder_blank_is_refused() {
+    let c = Case::new();
+    let r = &c.registry;
+    for (n, reason) in [
+        "\u{2065}",
+        "\u{3164}",
+        "\u{2800}",
+        " \u{2065} ",
+        "\u{2065}\u{3164}\u{2800}",
+        " \u{3164}\t\u{2800} ",
+        "build\u{2065}slot",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        code(
+            r.acquire(&LeaseRequest {
+                reason: Some(reason),
+                ..request("holder-a", &format!("idem-blank-{n:04}"), 60)
+            }),
+            "invalid_reason",
+        );
+    }
+    assert!(r.active("slot-build-01").unwrap().is_none());
+}
+
+#[test]
+fn a_lock_file_that_opened_up_is_refused_on_every_path() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("leases");
+    let r = LeaseRegistry::open(&dir).unwrap();
+    let lease = r
+        .acquire(&request("holder-a", "idem-lock-0001", 300))
+        .unwrap();
+    let lock = dir.join("leases.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o640)).unwrap();
+    code(r.active("slot-build-01"), "unsafe_state_file");
+    code(r.lease(&lease.lease_id), "unsafe_state_file");
+    code(
+        r.verify(&lease.lease_id, lease.fencing_token),
+        "unsafe_state_file",
+    );
+    code(
+        r.acquire(&request("holder-b", "idem-lock-0002", 300)),
+        "unsafe_state_file",
+    );
+    code(
+        r.renew(&lease.lease_id, lease.fencing_token, 600, "idem-lock-0003"),
+        "unsafe_state_file",
+    );
+    code(
+        r.release(&lease.lease_id, lease.fencing_token),
+        "unsafe_state_file",
+    );
+    code(r.revoke(&lease.lease_id), "unsafe_state_file");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        r.verify(&lease.lease_id, lease.fencing_token).unwrap(),
+        lease
+    );
 }
