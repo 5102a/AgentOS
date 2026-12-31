@@ -32,6 +32,10 @@ TOOLCHAIN_READ = (
     "/Library",
     "/opt",
     "/dev",
+    "/etc",
+    "/private/etc",
+    "/Applications/Xcode.app",
+    "/Library/Developer",
     "/private/var/db",
     "/private/var/select",
     "/private/var/run",
@@ -43,18 +47,40 @@ ORIGIN_PATHS = (
     "~/Library/Application Support/AgentOS",
 )
 SAFE_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+GO_CORE_RACE_TARGETS = [
+    "./internal/adapters/provider/passthrough/...",
+    "./internal/adapters/redis/coordination",
+    "./internal/adapters/redis/smoothing",
+    "./internal/gateway/capacityqueue",
+    "./internal/scheduler/...",
+    "./internal/provider",
+]
+GO_BUILD_TARGETS = {
+    "go_build_darwin_arm64": ("darwin", "arm64"),
+    "go_build_linux_amd64": ("linux", "amd64"),
+    "go_build_linux_arm64": ("linux", "arm64"),
+}
 
 # Fixed whitelist. Every entry is (version_tag, argv template). Templates only
 # reference packet-relative paths; no user-supplied command text is accepted.
 COMMANDS = {
     "419": {
-        "go_arch_test": ["go", "test", "./tests/architecture"],
-        "go_arch_test_vendor": ["go", "test", "-mod=vendor", "./tests/architecture"],
-        "go_core_race": ["go", "test", "-race", "./..."],
-        "go_all_vendor": ["go", "test", "-mod=vendor", "./..."],
-        "go_build_darwin_arm64": ["go", "build", "-mod=vendor", "./..."],
-        "go_build_linux_amd64": ["go", "build", "-mod=vendor", "./..."],
-        "go_build_linux_arm64": ["go", "build", "-mod=vendor", "./..."],
+        "go_arch_test": ["go", "test", "-count=1", "./tests/architecture"],
+        "go_arch_test_vendor": ["go", "test", "-count=1", "-mod=vendor", "./tests/architecture"],
+        "go_core_race": ["go", "test", "-count=1", "-mod=vendor", "-race", *GO_CORE_RACE_TARGETS],
+        "go_all_vendor": ["go", "test", "-count=1", "-mod=vendor", "./..."],
+        "go_build_darwin_arm64": [
+            "go", "build", "-mod=vendor", "-o", "{run_root}/astergate-darwin-arm64",
+            "./cmd/astergate",
+        ],
+        "go_build_linux_amd64": [
+            "go", "build", "-mod=vendor", "-o", "{run_root}/astergate-linux-amd64",
+            "./cmd/astergate",
+        ],
+        "go_build_linux_arm64": [
+            "go", "build", "-mod=vendor", "-o", "{run_root}/astergate-linux-arm64",
+            "./cmd/astergate",
+        ],
     },
     "423": {
         "py_quota_advisor": [
@@ -105,8 +131,18 @@ def _quote(path):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def expand_abs(path):
+    """Real absolute path with every symlink and any literal '~' resolved."""
+    return str(Path(path).expanduser().resolve())
+
+
 def seatbelt_profile(*, read_paths, write_root, deny_paths=()):
-    """Build a deny-default Seatbelt profile for one run tree."""
+    """Build a deny-default Seatbelt profile for one run tree.
+
+    Rules are evaluated last-match-wins in Seatbelt, so allow-list entries for
+    verified read roots come after the broad denies and every rule applies to
+    the whole process tree (children inherit the sandbox).
+    """
     lines = [
         "(version 1)",
         "(deny default)",
@@ -116,20 +152,30 @@ def seatbelt_profile(*, read_paths, write_root, deny_paths=()):
         "(allow signal)",
         "(allow mach-lookup)",
         "(allow file-read-metadata)",
-        "(allow file-write* (subpath " + _quote(write_root) + "))",
-        "(allow file-read*)",
         "(deny network*)",
-        "(deny file-read* (subpath " + _quote("/Users/linchao") + "))",
+        # Loopback only: test servers (httptest, miniredis) bind 127.0.0.1/::1.
+        # Everything outside localhost stays denied by the rule above.
+        '(allow network-inbound (local ip "localhost:*"))',
+        '(allow network-outbound (remote ip "localhost:*"))',
+        "(allow file-write* (subpath " + _quote(expand_abs(write_root)) + "))",
+        '(allow file-write* (literal "/dev/null"))',
+        "(deny file-read* (subpath " + _quote(expand_abs(Path.home())) + "))",
     ]
     for path in deny_paths:
-        lines.append("(deny file-read* (subpath " + _quote(path) + "))")
+        if path:
+            lines.append("(deny file-read* (subpath " + _quote(expand_abs(path)) + "))")
+    lines.append("(allow file-read*)")
+    lines.append("(deny file-read* (subpath " + _quote(expand_abs(Path.home())) + "))")
+    for path in deny_paths:
+        if path:
+            lines.append("(deny file-read* (subpath " + _quote(expand_abs(path)) + "))")
     for path in read_paths:
         if path:
-            lines.append("(allow file-read* (subpath " + _quote(path) + "))")
+            lines.append("(allow file-read* (subpath " + _quote(expand_abs(path)) + "))")
     for path in TOOLCHAIN_READ:
         lines.append("(allow file-read* (subpath " + _quote(path) + "))")
-    lines.append("(allow file-read* (literal " + _quote("/dev/null") + "))")
-    lines.append("(allow file-read* (literal " + _quote("/dev/urandom") + "))")
+    for path in ("/dev/null", "/dev/urandom", "/dev/zero", "/dev/random"):
+        lines.append("(allow file-read* (literal " + _quote(path) + "))")
     return "\n".join(lines) + "\n"
 
 
@@ -137,16 +183,23 @@ def _probe_script():
     return (
         "import os,socket,sys\n"
         "ok=[]\n"
+        "import errno\n"
         "try:\n"
-        "    s=socket.socket(); s.settimeout(0.3); s.connect(('127.0.0.1',9)); ok.append('network-open')\n"
-        "except Exception: ok.append('network-denied')\n"
-        "for p in sys.argv[1:]:\n"
+        "    s=socket.socket(); s.settimeout(0.3); s.connect(('192.0.2.1',443)); ok.append('network-open')\n"
+        "except OSError as e: ok.append('network-denied' if e.errno==errno.EPERM else 'network-open')\n"
+        "try:\n"
+        "    l=socket.socket(); l.bind(('127.0.0.1',0)); l.listen(1); ok.append('loopback-bind-open')\n"
+        "except OSError: ok.append('loopback-bind-denied')\n"
+        "for p in sys.argv[1:-2]:\n"
         "    try:\n"
         "        open(p,'rb').read(1); ok.append('read-open:'+p)\n"
         "    except Exception: ok.append('read-denied:'+p)\n"
         "try:\n"
-        "    open(sys.argv[-1]+'/probe-ok','w').write('1'); ok.append('write-open')\n"
+        "    open(sys.argv[-1],'w').write('1'); ok.append('write-open')\n"
         "except Exception: ok.append('write-denied')\n"
+        "try:\n"
+        "    open(sys.argv[-2],'w').write('1'); ok.append('outside-open')\n"
+        "except Exception: ok.append('outside-denied')\n"
         "print('|'.join(ok))\n"
     )
 
@@ -158,14 +211,21 @@ def preflight(run_root, origin_paths=ORIGIN_PATHS):
     if not os.path.isfile(SANDBOX_EXEC) or not os.access(SANDBOX_EXEC, os.X_OK):
         return {"mechanism": SANDBOX_TAG, "available": False,
                 "gap": "sandbox-exec missing or not executable", "ok": False}
-    reads = [run_root]
-    denied = [str(p) for p in origin_paths]
+    home = Path.home().resolve()
+    reads = [str(Path(run_root).resolve())]
+    denied = [expand_abs(p) for p in origin_paths]
     profile = seatbelt_profile(read_paths=reads, write_root=str(run_root), deny_paths=denied)
-    targets = [str(Path(p).expanduser()) for p in origin_paths if Path(p).expanduser().exists()]
+    probe_outside = f"/tmp/qa-probe-outside-{os.getpid()}"
+    targets = [d for d in denied if Path(d).exists()]
+    home_probe = str(home / ".omp")
+    if home_probe not in targets and Path(home_probe).exists():
+        targets.append(home_probe)
+    if str(home) not in targets:
+        targets.append(str(home))
     script = _probe_script()
     argv = [
         SANDBOX_EXEC, "-p", profile, "/usr/bin/python3", "-IB", "-c", script,
-        *targets, str(probe_dir),
+        *targets, probe_outside, str(probe_dir / "probe-ok"),
     ]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=20, shell=False)
@@ -175,12 +235,17 @@ def preflight(run_root, origin_paths=ORIGIN_PATHS):
     out = (done.stdout or "").strip()
     parts = out.split("|") if out else []
     checks = {
-        "network_denied": "network-denied" in parts,
-        "home_denied": all(not p.startswith("read-open:") for p in parts),
-        "temp_write_allowed": "write-open" in parts,
+        "network_denied": "network-denied" in parts and "network-open" not in parts,
+        "loopback_bind_allowed": "loopback-bind-open" in parts,
+        "home_denied": ("read-denied:" + str(home)) in parts
+        and not any(p.startswith("read-open:" + str(home)) for p in parts),
         "origin_denied": all(
-            not p.startswith("read-open:") for p in parts if not p.endswith("/probe")
+            ("read-denied:" + t) in parts
+            for t in targets if not str(t).startswith(str(home))
         ),
+        "temp_write_allowed": "write-open" in parts,
+        "outside_write_denied": "outside-denied" in parts,
+        "literal_tilde_absent": "~" not in profile,
     }
     ok = done.returncode == 0 and all(checks.values())
     return {
@@ -190,13 +255,14 @@ def preflight(run_root, origin_paths=ORIGIN_PATHS):
         "checks": checks,
         "probe_exit": done.returncode,
         "profile_sha256": hashlib.sha256(profile.encode()).hexdigest(),
+        "expanded_origin_paths": denied,
         "gap": None if ok else "sandbox probe did not enforce boundaries: " + ",".join(
             k for k, v in checks.items() if not v
         ),
     }
 
 
-def scrub_env(run_root, version_tag):
+def scrub_env(run_root, version_tag, command_id=None):
     """Empty inherited environment; redirect every cache into the run dir."""
     run_root = str(run_root)
     env = {
@@ -216,8 +282,11 @@ def scrub_env(run_root, version_tag):
             GOSUMDB="off",
             GOTOOLCHAIN="local",
             GOWORK="off",
-            CGO_ENABLED="0",
+            CGO_ENABLED="1" if command_id == "go_core_race" else "0",
         )
+        if command_id in GO_BUILD_TARGETS:
+            goos, goarch = GO_BUILD_TARGETS[command_id]
+            env.update(GOOS=goos, GOARCH=goarch, CGO_ENABLED="0")
     if version_tag in ("423", "424"):
         env.update(CARGO_NET_OFFLINE="true")
     return env
@@ -256,27 +325,88 @@ def parse_counts(output):
 def argv_for(version_tag, command_id, packet_dir, extra=None):
     if command_id not in COMMANDS.get(version_tag, {}):
         raise ValueError("command_not_whitelisted")
-    argv = list(COMMANDS[version_tag][command_id])
-    if version_tag == "419" and command_id == "go_build_darwin_arm64":
-        argv += ["GOOS=darwin", "GOARCH=arm64"]
-    elif version_tag == "419" and command_id == "go_build_linux_amd64":
-        argv += ["GOOS=linux", "GOARCH=amd64"]
-    elif version_tag == "419" and command_id == "go_build_linux_arm64":
-        argv += ["GOOS=linux", "GOARCH=arm64"]
+    packet_dir = str(Path(packet_dir).resolve())
+    run_root = str(Path(extra["run_root"]).resolve()) if extra and extra.get("run_root") else ""
+    argv = [
+        tok.replace("{run_root}", run_root).replace("{packet_dir}", packet_dir)
+        for tok in COMMANDS[version_tag][command_id]
+    ]
+    if version_tag == "419" and command_id == "go_arch_test_vendor":
+        modfile = (extra or {}).get("vendor_modfile")
+        if modfile:
+            argv.append("-modfile=" + str(modfile))
     return argv
 
 
-def dedup_key(bundle_sha256, fingerprint, command_id):
+def dedup_key(bundle_sha256, fingerprint, command_id, composite_sha256=None):
     return hashlib.sha256(
-        f"{bundle_sha256}|{fingerprint}|{command_id}".encode("utf-8")
+        f"{bundle_sha256}|{composite_sha256 or ''}|{fingerprint}|{command_id}".encode("utf-8")
     ).hexdigest()
+
+
+def _unlock_tree(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        os.chmod(dirpath, 0o755)
+        for name in filenames:
+            os.chmod(Path(dirpath) / name, 0o644)
+
+
+def apply_overlays(packet_root, overlays):
+    """Copy verified read-only overlays into the extracted input tree only."""
+    applied, rejects = [], []
+    packet_root = Path(packet_root)
+    for rel, abs_path, expected in overlays:
+        src = Path(abs_path)
+        if not src.is_file() or src.is_symlink():
+            rejects.append({"rel": rel, "gap": "overlay-missing"})
+            continue
+        actual = blind_packet.sha256_file(src)
+        if actual != expected:
+            rejects.append({"rel": rel, "gap": "overlay-sha256-mismatch",
+                            "actual_sha256": actual})
+            continue
+        dest = packet_root / rel
+        if packet_root.resolve() not in dest.resolve().parents:
+            rejects.append({"rel": rel, "gap": "overlay-path-traversal"})
+            continue
+        for parent in [dest.parent, *dest.parent.parents]:
+            if parent == packet_root:
+                break
+            if parent.exists():
+                os.chmod(parent, 0o755)
+        os.chmod(packet_root, 0o755)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        os.chmod(dest, 0o444)
+        applied.append({"rel": rel, "sha256": actual})
+    blind_packet._chmod_readonly_tree(packet_root)
+    return applied, rejects
+
+
+def _prepare_vendor_modfile(packet_root, run_root):
+    """Read-only offline -modfile mapping built inside the run tree."""
+    moddir = Path(run_root) / "archmod"
+    moddir.mkdir(parents=True, exist_ok=True)
+    go_mod = Path(packet_root) / "go.mod"
+    go_sum = Path(packet_root) / "go.sum"
+    dest = moddir / "go.mod"
+    shutil.copyfile(go_mod, dest)
+    os.chmod(dest, 0o444)
+    if go_sum.is_file():
+        shutil.copyfile(go_sum, moddir / "go.sum")
+        os.chmod(moddir / "go.sum", 0o444)
+    vendor = Path(packet_root) / "vendor"
+    link = moddir / "vendor"
+    if not link.exists():
+        os.symlink(str(vendor), str(link))
+    return str(dest)
 
 
 def run_command(
     *,
     version_tag,
     command_id,
-    packet_dir,
+    packet_dir=None,
     bundle_sha256,
     expected_sha256=None,
     run_id=None,
@@ -285,6 +415,21 @@ def run_command(
     extra_read_paths=(),
     extra_env=None,
     probe=None,
+    bundle_tar=None,
+    manifest=None,
+    sha256sums=None,
+    source_tree=False,
+    attach_tar=None,
+    attach_sha256=None,
+    attach_manifest=None,
+    attach_sha256sums=None,
+    attach_source_tree=False,
+    expected_composite_sha256=None,
+    overlay_files=(),
+    cargo_home_readonly=None,
+    arch_vendor_modfile=False,
+    receipt_out=None,
+    cleanup=False,
 ):
     """Run one whitelisted command inside the OS sandbox; never a shell."""
     started = int(time.time())
@@ -292,9 +437,8 @@ def run_command(
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", run_id):
         raise ValueError("invalid_run_id")
     run_root = Path(BASE) / run_id
-    packet_dir = Path(packet_dir).resolve()
     base_receipt = {
-        "schema": "agentos.qa-offline-receipt/v1",
+        "schema": "agentos.qa-offline-receipt/v2",
         "version_tag": version_tag,
         "command_id": command_id,
         "bundle_sha256": bundle_sha256,
@@ -302,30 +446,130 @@ def run_command(
         "run_root": str(run_root),
         "started_at": started,
     }
+
+    def finish(receipt):
+        if receipt_out:
+            out = Path(receipt_out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(receipt, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        if cleanup and receipt.get("status") in ("executed", "blocked"):
+            cleanup_run(receipt["run_root"], receipt)
+            if receipt_out:
+                out = Path(receipt_out)
+                out.write_text(json.dumps(receipt, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        return receipt
+
+    def block(gap, **extra):
+        return finish({**base_receipt, "status": "blocked", "gap": gap,
+                       "execution_allowed": False, **extra})
+
     if command_id not in COMMANDS.get(version_tag, {}):
-        return {**base_receipt, "status": "blocked", "gap": "command_not_whitelisted",
-                "execution_allowed": False}
-    # Input integrity before execution.
-    verify = blind_packet.verify_packet(packet_dir, expected_sha256)
-    if verify["status"] != "verified":
-        return {**base_receipt, "status": "blocked", "gap": "packet_integrity_failed",
-                "input_verification": verify, "execution_allowed": False}
-    if verify["actual_sha256"] != bundle_sha256:
-        return {**base_receipt, "status": "blocked", "gap": "bundle_sha256_mismatch",
-                "input_verification": verify, "execution_allowed": False}
+        return block("command_not_whitelisted")
+    # Layered input integrity before execution.
+    if bundle_tar:
+        main_root = run_root / "input" / "main"
+        verify = blind_packet.verify_bundle_archive(
+            bundle_tar, bundle_sha256, manifest, sha256sums, main_root,
+            source_tree=source_tree,
+        )
+        if verify["status"] != "verified":
+            return block("packet_integrity_failed", input_verification=verify)
+        if verify["archive_sha256"] != bundle_sha256:
+            return block("bundle_sha256_mismatch", input_verification=verify)
+        packet_root = main_root
+        bundle_digest = verify["archive_sha256"]
+    else:
+        packet_root = Path(packet_dir).resolve()
+        verify = blind_packet.verify_packet(packet_root, expected_sha256)
+        if verify["status"] != "verified":
+            return block("packet_integrity_failed", input_verification=verify)
+        if verify["actual_sha256"] != bundle_sha256:
+            return block("bundle_sha256_mismatch", input_verification=verify)
+        bundle_digest = verify["actual_sha256"]
+    composite = None
+    attach_verify = None
+    run_cwd = packet_root
+    v3_root = None
+    attach_root = None
+    if attach_tar:
+        attach_root = run_root / "input" / "attach"
+        attach_verify = blind_packet.verify_bundle_archive(
+            attach_tar, attach_sha256, attach_manifest, attach_sha256sums,
+            attach_root, source_tree=attach_source_tree,
+        )
+        if attach_verify["status"] != "verified":
+            return block("attach_integrity_failed", input_verification=verify,
+                         attach_verification=attach_verify)
+        composite = composite_sha256(bundle_digest, attach_verify["archive_sha256"])
+        if expected_composite_sha256 and composite != expected_composite_sha256:
+            return block("composite_sha256_mismatch", input_verification=verify,
+                         attach_verification=attach_verify, composite_sha256=composite)
+        if version_tag == "425":
+            run_cwd = attach_root
+            v3_root = main_root
+    elif version_tag == "425" and bundle_tar:
+        return block("attach_packet_required", input_verification=verify)
+    if attach_tar and version_tag == "425" and expected_composite_sha256 is None:
+        return block("composite_sha256_required", input_verification=verify,
+                     attach_verification=attach_verify)
+    if expected_composite_sha256 and composite is None:
+        return block("composite_sha256_unverifiable", input_verification=verify)
+    overlays_applied, overlay_rejects = [], []
+    if overlay_files:
+        overlays_applied, overlay_rejects = apply_overlays(packet_root, overlay_files)
+        if overlay_rejects:
+            return block("overlay_integrity_failed", input_verification=verify,
+                         overlay_rejects=overlay_rejects)
+    cargo_home = None
+    if cargo_home_readonly:
+        ch = Path(cargo_home_readonly).expanduser().resolve()
+        if Path.home().resolve() in ch.parents or ch == Path.home().resolve():
+            return block("cargo_home_inside_real_home", input_verification=verify)
+        if not ch.is_dir():
+            return block("cargo_home_missing", input_verification=verify)
+        cargo_home = str(ch)
     # Mandatory OS-level isolation: probe must pass or nothing runs.
     probe_result = probe or preflight(str(run_root), origin_paths)
     if not probe_result.get("ok"):
-        return {**base_receipt, "status": "blocked", "gap": probe_result.get("gap"),
-                "isolation_probe": probe_result, "input_verification": verify,
-                "execution_allowed": False}
-    env = scrub_env(str(run_root), version_tag)
+        return finish({**base_receipt, "status": "blocked", "gap": probe_result.get("gap"),
+                       "isolation_probe": probe_result, "input_verification": verify,
+                       "composite_sha256": composite, "execution_allowed": False})
+    env = scrub_env(str(run_root), version_tag, command_id)
+    if command_id == "go_core_race":
+        env["TMPDIR"] = str(run_root / "tmp")
+        env["XDG_CACHE_HOME"] = str(run_root / "tmp")
+        # cgo needs a compiler; point Go straight at clang so the driver
+        # never shells out to xcrun, whose cache lives outside run_root.
+        for clang in (
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+            "/Library/Developer/CommandLineTools/usr/bin/clang",
+        ):
+            if os.path.isfile(clang):
+                env["CC"] = clang
+                break
+        sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        if os.path.isdir(sdk):
+            env["SDKROOT"] = sdk
+        env["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
+    if v3_root is not None:
+        env["AGENTOS_V3_ROOT"] = str(v3_root)
+    if cargo_home:
+        env["CARGO_HOME"] = cargo_home
     if extra_env:
         env.update(extra_env)
+    modfile = None
+    if version_tag == "419" and command_id == "go_arch_test_vendor" and arch_vendor_modfile:
+        modfile = _prepare_vendor_modfile(packet_root, run_root)
+    argv = argv_for(version_tag, command_id, packet_root,
+                    extra={"run_root": run_root, "vendor_modfile": modfile})
     fingerprint = env_fingerprint(env)
-    argv = argv_for(version_tag, command_id, packet_dir)
+    read_paths = [str(packet_root), str(run_root), *extra_read_paths]
+    if attach_root is not None:
+        read_paths.append(str(attach_root))
+    if cargo_home:
+        read_paths.append(cargo_home)
     profile = seatbelt_profile(
-        read_paths=[str(packet_dir), str(run_root), *extra_read_paths],
+        read_paths=read_paths,
         write_root=str(run_root),
         deny_paths=[str(p) for p in origin_paths],
     )
@@ -336,7 +580,7 @@ def run_command(
     try:
         done = subprocess.run(
             sandbox_argv,
-            cwd=str(packet_dir),
+            cwd=str(run_cwd),
             env=env,
             capture_output=True,
             text=True,
@@ -353,24 +597,33 @@ def run_command(
         output = type(exc).__name__
         exit_code = 127
     passed, failed, skipped, skipped_items = parse_counts(output)
-    key = dedup_key(bundle_sha256, fingerprint, command_id)
+    key = dedup_key(bundle_digest, fingerprint, command_id, composite)
     receipt = {
         **base_receipt,
         "status": "executed",
         "command_id": command_id,
         "version_tag": version_tag,
         "bundle_sha256": bundle_sha256,
-        "composite_sha256": None,
+        "bundle_digest": bundle_digest,
+        "composite_sha256": composite,
+        "expected_composite_sha256": expected_composite_sha256,
+        "attach_sha256": attach_verify["archive_sha256"] if attach_verify else None,
         "argv": argv,
+        "cwd": str(run_cwd),
         "exit_code": exit_code,
         "timed_out": timed_out,
+        "output_tail": output[-4000:],
         "passed_count": passed,
         "failed_count": failed,
         "skipped_count": skipped,
         "skipped_items": skipped_items,
         "env_fingerprint": fingerprint,
+        "env_keys": sorted(env),
         "dedup_key": key,
-        "dedup_key_tuple": [bundle_sha256, fingerprint, command_id],
+        "dedup_key_tuple": [bundle_digest, composite or "", fingerprint, command_id],
+        "overlays": overlays_applied,
+        "vendor_modfile": modfile,
+        "cargo_home_readonly": cargo_home,
         "isolation_proof": {
             "mechanism": SANDBOX_TAG,
             "enforced_scope": {
@@ -379,19 +632,27 @@ def run_command(
                 "home_read": "denied",
                 "write": f"only {run_root}",
             },
+            "profile_sha256": hashlib.sha256(profile.encode()).hexdigest(),
             "probe": probe_result,
             "input_verification": {
                 "status": verify["status"],
+                "mode": verify.get("mode", "directory"),
+                "archive_sha256": verify.get("archive_sha256"),
                 "packet_sha256": verify["actual_sha256"],
                 "files_checked": verify["files_checked"],
             },
+            "attach_verification": (
+                {"status": attach_verify["status"],
+                 "archive_sha256": attach_verify["archive_sha256"],
+                 "files_checked": attach_verify["files_checked"]}
+                if attach_verify else None
+            ),
             "origin_tree_readable": False,
             "temp_root": str(run_root),
         },
         "execution_allowed": False,
     }
-    # Receipt is emitted before cleanup; the caller records cleanup after.
-    return receipt
+    return finish(receipt)
 
 
 def cleanup_run(run_root, receipt=None):
@@ -399,6 +660,7 @@ def cleanup_run(run_root, receipt=None):
     path = Path(run_root)
     residual = 0
     if path.exists():
+        _unlock_tree(path)
         shutil.rmtree(path, ignore_errors=True)
         residual = sum(1 for _ in path.rglob("*")) if path.exists() else 0
     record = {
@@ -411,15 +673,22 @@ def cleanup_run(run_root, receipt=None):
     return record
 
 
+def composite_sha256(main_hex, attach_hex):
+    return blind_packet.composite_sha256(main_hex, attach_hex)
+
+
 def composite_receipt(main_hex, attach_hex):
     return blind_packet.composite_sha256(main_hex, attach_hex)
 
 
 def deduplicate(receipts):
-    """Deduplicate receipts by (bundle_sha256, env_fingerprint, command_id)."""
+    """Deduplicate by (bundle_sha256, composite_sha256, env_fingerprint, command_id)."""
     seen, out = set(), []
     for r in receipts:
-        key = (r.get("bundle_sha256"), r.get("env_fingerprint"), r.get("command_id"))
+        key = (
+            r.get("bundle_sha256"), r.get("composite_sha256"),
+            r.get("env_fingerprint"), r.get("command_id"),
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -427,18 +696,42 @@ def deduplicate(receipts):
     return out
 
 
+def parse_overlay(spec):
+    rel, _, rest = spec.partition("=")
+    abs_path, _, expected = rest.rpartition(":")
+    if not rel or not abs_path or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise argparse.ArgumentTypeError("overlay must be <rel>=<abs_path>:<sha256>")
+    return (rel, abs_path, expected)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="offline_runner")
     parser.add_argument("--version-tag", required=True, choices=sorted(COMMANDS))
     parser.add_argument("--command-id", required=True)
-    parser.add_argument("--packet-dir", required=True)
+    parser.add_argument("--packet-dir")
+    parser.add_argument("--bundle-tar")
     parser.add_argument("--bundle-sha256", required=True)
+    parser.add_argument("--manifest")
+    parser.add_argument("--sha256sums")
+    parser.add_argument("--source-tree", action="store_true")
     parser.add_argument("--expected-sha256")
-    parser.add_argument("--run-id")
-    parser.add_argument("--attach-dir")
+    parser.add_argument("--attach-tar")
     parser.add_argument("--attach-sha256")
+    parser.add_argument("--attach-manifest")
+    parser.add_argument("--attach-sha256sums")
+    parser.add_argument("--attach-source-tree", action="store_true")
+    parser.add_argument("--attach-dir")
+    parser.add_argument("--expected-composite-sha256")
+    parser.add_argument("--overlay-file", action="append", default=[], type=parse_overlay)
+    parser.add_argument("--cargo-home-readonly")
+    parser.add_argument("--arch-vendor-modfile", action="store_true")
+    parser.add_argument("--receipt-out")
+    parser.add_argument("--run-id")
+    parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--cleanup", action="store_true")
     args = parser.parse_args(argv)
+    if not args.packet_dir and not args.bundle_tar:
+        parser.error("--packet-dir or --bundle-tar is required")
     receipt = run_command(
         version_tag=args.version_tag,
         command_id=args.command_id,
@@ -446,6 +739,22 @@ def main(argv=None):
         bundle_sha256=args.bundle_sha256,
         expected_sha256=args.expected_sha256,
         run_id=args.run_id,
+        timeout=args.timeout,
+        bundle_tar=args.bundle_tar,
+        manifest=args.manifest,
+        sha256sums=args.sha256sums,
+        source_tree=args.source_tree,
+        attach_tar=args.attach_tar,
+        attach_sha256=args.attach_sha256,
+        attach_manifest=args.attach_manifest,
+        attach_sha256sums=args.attach_sha256sums,
+        attach_source_tree=args.attach_source_tree,
+        expected_composite_sha256=args.expected_composite_sha256,
+        overlay_files=args.overlay_file,
+        cargo_home_readonly=args.cargo_home_readonly,
+        arch_vendor_modfile=args.arch_vendor_modfile,
+        receipt_out=args.receipt_out,
+        cleanup=args.cleanup,
     )
     if args.attach_dir and args.attach_sha256:
         verify = blind_packet.verify_packet(args.attach_dir, args.attach_sha256)
@@ -457,7 +766,7 @@ def main(argv=None):
             receipt["status"] = "blocked"
             receipt["gap"] = "attach_integrity_failed"
     print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
-    if args.cleanup:
+    if args.cleanup and "cleanup_record" not in receipt:
         record = cleanup_run(receipt["run_root"], receipt)
         print(json.dumps({"cleanup_record": record}, ensure_ascii=False, sort_keys=True))
     return 0 if receipt["status"] == "executed" and receipt["exit_code"] == 0 else 1
