@@ -18,6 +18,7 @@ import degradation
 import gemini_meter
 import hybrid
 import jury
+import omp_client
 import outcomes
 import planning
 import policy
@@ -100,6 +101,28 @@ def inventory(config, root, *, source=None):
             continue
         binding = a.get("binding") or {}
         model = binding.get("model")
+        view = None
+        if name == "omp" and config.get("omp_config") and config.get("omp_models"):
+            try:
+                view = omp_client.load(
+                    private(Path(config["omp_config"])).decode("utf-8"),
+                    private(Path(config["omp_models"])).decode("utf-8"),
+                )
+            except (OSError, ValueError, TypeError, PermissionError):
+                view = None
+        if name == "omp" and view is not None:
+            ok, _ = omp_client.verify_binding(model, view)
+            matched = ok is not None and view["bindings"].get(ok) == model
+            effort_ok = matched and (
+                binding.get("effort") in view["efforts"].get(ok, [])
+            )
+            clients[name] = {
+                "model": model if matched else None,
+                "effort": binding.get("effort") if effort_ok else None,
+                "omp_view": view,
+                "matches": matched,
+            }
+            continue
         clients[name] = {
             "model": model,
             "effort": binding.get("effort"),

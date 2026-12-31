@@ -10,6 +10,7 @@ import threading
 import time
 
 import decision
+import omp_client
 import outcomes
 import policy
 from receipts import allowed_efforts, bound_model, same_binding
@@ -713,6 +714,12 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
             blocked[m] = rule.get("reason", "未授权")
             continue
         binding = inv["clients"][client]["model"]
+        view = inv["clients"][client].get("omp_view") if client == "omp" else None
+        if view is not None:
+            denied = omp_client.validate_entry(m, model, view)
+            if denied or omp_client.verify_binding(binding, view)[0] != m:
+                blocked[m] = denied or "客户端绑定未核实"
+                continue
         bindings = model.get("bindings")
         if not isinstance(bindings, (list, tuple)) or not (
             any(same_binding(binding, item) for item in bindings)
@@ -730,7 +737,10 @@ def build(screen, inv, q, now, profile, text="", focus=None, deterministic=None)
             ]
         else:
             slots = [client]
-        efforts = allowed_efforts(model, m) if client == "omp" else model["efforts"]
+        if view is not None:
+            efforts = tuple(view["efforts"].get(m, ()))
+        else:
+            efforts = allowed_efforts(model, m) if client == "omp" else model["efforts"]
         levels = [e for e in LEVELS if e in efforts]
         if lock.get("effort") and lock["effort"] not in efforts:
             blocked[m] = "不支持指定强度"
