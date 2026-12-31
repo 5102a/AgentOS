@@ -45,6 +45,18 @@ def cmd_quota(args):
         args.cached = True
     if getattr(args, "resume", False):
         (ROOT / "paused").unlink(missing_ok=True)
+    if (ROOT / "paused").exists() and (getattr(args, "tick", False) or getattr(args, "event", False)):
+        # Paused by the owner: no probes, no guard. Keep the heartbeat so the
+        # watchdog does not report a false stall while paused.
+        if getattr(args, "tick", False):
+            try:
+                store.save(
+                    ROOT / "tick-state.json",
+                    {"at": int(time.time()), "guard": "paused", "pid": __import__("os").getpid()},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
     if getattr(args, "cached", False):
         q = store.states(ROOT)
     else:
@@ -187,8 +199,22 @@ def cmd_feedback(args):
         "at": int(time.time()),
         "project": args.project,
         "task": args.task,
-        "rest": args.rest,
     }
+    rest = list(args.rest or [])
+    fields = {}
+    i = 0
+    while i < len(rest):
+        token = rest[i]
+        if token.startswith("--"):
+            key = token[2:].replace("-", "_")
+            if i + 1 < len(rest) and not rest[i + 1].startswith("--"):
+                fields[key] = rest[i + 1]
+                i += 2
+                continue
+            fields[key] = True
+        i += 1
+    rec.update(fields)
+    rec["rest"] = rest
     path = ROOT / "outcomes.jsonl"
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")

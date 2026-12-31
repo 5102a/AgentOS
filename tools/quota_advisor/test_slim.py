@@ -127,6 +127,87 @@ class ChainTests(unittest.TestCase):
         self.assertIn("已过期", blocked["codex"])
 
 
+class SlimFixTests(unittest.TestCase):
+    def test_require_matches_pool_name(self):
+        q = snapshot(codex=row(78), agy=row(60.0, 90.0), omp=unlimited(99.9, None))
+        chain, _ = router.chain(role="default", size="small", require="agy", q=q)
+        self.assertTrue(chain)
+        self.assertTrue(all(c["pool"] == "agy" for c in chain))
+        chain, _ = router.chain(role="default", size="small", require="omp", q=q)
+        self.assertTrue(chain)
+        self.assertTrue(all(c["pool"] == "omp" for c in chain))
+
+    def test_omp_models_are_verified_unlimited_only(self):
+        models = router.POOLS["omp"]["models"]
+        self.assertFalse(any("minimax" in m for m in models))
+        self.assertFalse(any("kimi" in m for m in models))
+        self.assertTrue(all("deepseek-v4.1-flash-1214" in m or "glm-5.4" in m for m in models))
+
+    def test_run_literal_braces_placeholder_and_dry_run_rc(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        out = io.StringIO()
+        with mock.patch.object(runner.store, "states", lambda root=None: snapshot()), \
+             redirect_stdout(out):
+            rc = runner.main(["--cached", "--dry-run", "--role", "default", "--size", "small",
+                              "--", "echo", '{"a":1}', "{model}", "{effort}"])
+        self.assertEqual(rc, 0)
+        lines = [json.loads(x) for x in out.getvalue().strip().splitlines()]
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertEqual(lines[0]["argv"][1], '{"a":1}')
+        self.assertEqual(lines[0]["argv"][2], "gpt-6-luna")
+        self.assertEqual(lines[0]["argv"][3], "high")
+        self.assertEqual(lines[1]["candidate"]["pool"], "codex")
+        self.assertEqual(lines[1]["candidate"]["model"], "gpt-5.6-luna")
+
+    def test_run_harness_filter_is_applied(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        out = io.StringIO()
+        with mock.patch.object(runner.store, "states", lambda root=None: snapshot(codex=row(5), agy=row(5.0, 50.0))), \
+             redirect_stdout(out):
+            rc = runner.main(["--cached", "--dry-run", "--role", "default", "--size", "small",
+                              "--harness", "omp", "--", "echo", "{pool}"])
+        self.assertEqual(rc, 0)
+        lines = [json.loads(x) for x in out.getvalue().strip().splitlines()]
+        self.assertTrue(lines)
+        self.assertTrue(all(l["candidate"]["agent"] == "omp" for l in lines))
+
+    def test_feedback_records_flags(self):
+        import tempfile
+        from unittest import mock
+
+        import main as m
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "ROOT", Path(d)):
+            rc = m.main(["feedback", "proj", "task1", "--result", "pass", "--model", "gpt-6-luna",
+                         "--effort", "high", "--pool", "codex", "--type", "build", "--reworks", "0"])
+            self.assertEqual(rc, 0)
+            rec = json.loads((Path(d) / "outcomes.jsonl").read_text().strip())
+        self.assertEqual((rec["project"], rec["task"], rec["result"], rec["model"], rec["pool"]), ("proj", "task1", "pass", "gpt-6-luna", "codex"))
+        self.assertEqual(rec["reworks"], "0")
+
+    def test_paused_tick_skips_guard_and_keeps_heartbeat(self):
+        import tempfile
+        from unittest import mock
+
+        import main as m
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "ROOT", Path(d)), \
+             mock.patch.object(m.store, "refresh", lambda *a, **k: (_ for _ in ()).throw(AssertionError("refresh called while paused"))), \
+             mock.patch.object(m.store, "states", lambda root=None: {}):
+            (Path(d) / "paused").write_text("paused")
+            rc = m.main(["quota", "--tick"])
+            self.assertEqual(rc, 0)
+            tick = json.loads((Path(d) / "tick-state.json").read_text())
+        self.assertEqual(tick["guard"], "paused")
+        self.assertIn("at", tick)
+
+
 class ParserTests(unittest.TestCase):
     def test_codex_accepts_monthly_window(self):
         raw = {

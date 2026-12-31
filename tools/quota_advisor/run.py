@@ -30,6 +30,7 @@ import route as router  # noqa: E402
 import store  # noqa: E402
 
 ROOT = HERE
+PLACEHOLDER = re.compile(r"\{(model|effort|agent|harness|pool)\}")
 
 FAILURES = (
     ("model_unavailable", re.compile(r"couldn'?t use|model[^\n]{0,40}(not found|unavailable|is not available|does not exist|unknown|unsupported)|no such model|model_not_found|invalid model|requested model", re.I)),
@@ -77,7 +78,8 @@ def main(argv=None):
         except Exception:  # noqa: BLE001 - stale snapshot is still usable
             pass
     q = store.states(ROOT)
-    chain, blocked = router.chain(role=args.role, size=args.size, author=args.author, q=q)
+    harness = None if args.harness in (None, "", "auto") else args.harness
+    chain, blocked = router.chain(role=args.role, size=args.size, author=args.author, harness=harness, q=q)
     if not chain:
         print("没有可用候选：" + json.dumps(blocked, ensure_ascii=False), file=sys.stderr)
         return 2
@@ -92,8 +94,8 @@ def main(argv=None):
             "harness": cand["harness"],
             "pool": cand["pool"],
         }
-        argv2 = [a.format(**values) for a in cmd]
-        if not any("{" in a for a in cmd):
+        argv2 = [PLACEHOLDER.sub(lambda m, v=values: v[m.group(1)], a) for a in cmd]
+        if not any(PLACEHOLDER.search(a) for a in cmd):
             argv2 = argv2 + ["--model", cand["model"], "--effort", cand["effort"]]
         env = dict(os.environ)
         env.update(
@@ -133,7 +135,7 @@ def main(argv=None):
         })
         if hop + 1 >= len(chain) or hop >= args.max_hops:
             break
-    return last_rc if not args.dry_run else 1
+    return 0 if args.dry_run else last_rc
 
 
 if __name__ == "__main__":

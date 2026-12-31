@@ -35,11 +35,11 @@ POOLS = {
     "omp": {
         "agent": "omp",
         "vendor": "deepseek",
+        # Only models on the verified 90-day unlimited list. minimax-m4 is disabled
+        # (91.5% SSE stream breaks) and kimi-k3.2-flash-eco is not on the unlimited list.
         "models": [
             "astergate-local/anthropic-compat/deepseek-v4.1-flash-1214",
             "astergate-local/anthropic-compat/glm-5.4",
-            "astergate-local/anthropic-compat/kimi-k3.2-flash-eco",
-            "astergate-local/anthropic-compat/minimax-m4",
         ],
     },
     "go02": {
@@ -181,7 +181,7 @@ def chain(
         meta = POOLS[pool]
         row = q.get(pool, {})
         state = row.get("state", "缺少读数")
-        if require and meta["agent"] != require:
+        if require and pool != require:
             continue
         if harness and harness != "auto" and meta["agent"] != harness:
             continue
