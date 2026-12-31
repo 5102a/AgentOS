@@ -32,10 +32,10 @@ import store  # noqa: E402
 ROOT = HERE
 
 FAILURES = (
-    ("model_unavailable", re.compile(r"couldn'?t use|model[^\n]{0,40}(not found|unavailable|does not exist|unknown|unsupported)|no such model|model_not_found|invalid model", re.I)),
-    ("rate_limited", re.compile(r"\b429\b|rate.?limit|too many requests|insufficient quota|quota exceeded|额度耗尽|exhausted", re.I)),
-    ("overload", re.compile(r"\b529\b|\b503\b|overloaded|over capacity|service unavailable", re.I)),
-    ("stream_broken", re.compile(r"stream ended before message_stop|unexpected end of (stream|data)|connection reset|ECONNRESET|broken pipe", re.I)),
+    ("model_unavailable", re.compile(r"couldn'?t use|model[^\n]{0,40}(not found|unavailable|is not available|does not exist|unknown|unsupported)|no such model|model_not_found|invalid model|requested model", re.I)),
+    ("rate_limited", re.compile(r"\b429\b|rate.?limit|too many requests|insufficient quota|quota exceeded|额度耗尽|exhausted|usage limit", re.I)),
+    ("overload", re.compile(r"\b529\b|\b503\b|overloaded|over capacity|service unavailable|no eligible upstream account", re.I)),
+    ("stream_broken", re.compile(r"stream ended before message_stop|stream envelope error|content_block_start before message_start|unexpected end of (stream|data)|connection reset|ECONNRESET|broken pipe|upstream attempt budget|ended its turn with an error", re.I)),
     ("endpoint_unreachable", re.compile(r"connection refused|ECONNREFUSED|ENOTFOUND|network is unreachable|connect timed out", re.I)),
 )
 

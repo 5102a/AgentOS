@@ -214,6 +214,180 @@ class GuardTests(unittest.TestCase):
             guard.main(["--apply", "--quiet"])
             self.assertEqual([c for c in calls if c[:2] == ("orchestration", "send")], [])
 
+class GuardWorkerTests(unittest.TestCase):
+    def _run(self, messages, show_state, bots_map, fake_extra=None):
+        import tempfile
+        import time as _t
+        from unittest import mock
+
+        import guard
+
+        calls = []
+
+        def fake_orca(*args):
+            calls.append(tuple(args))
+            if args[:2] == ("orchestration", "worker-show"):
+                return {"result": show_state}
+            if args[:2] == ("orchestration", "worker-start"):
+                return {"result": {"dispatchId": "ctx_new1"}}
+            if args[:2] == ("orchestration", "send"):
+                return {"result": {"messageId": "msg_sent1"}}
+            if args[:2] == ("bot", "set"):
+                return {"result": {}}
+            if args[:2] == ("orchestration", "inbox"):
+                if "--id" in args:
+                    return {"result": {"messages": [fake_extra.get(args[args.index("--id") + 1])] if fake_extra else []}}
+            if args[:2] == ("bot", "list"):
+                return {"result": {"bots": bots_map}}
+            return {"result": {}}
+
+        d = tempfile.mkdtemp()
+        with mock.patch.object(guard, "ROOT", Path(d)), \
+             mock.patch.object(guard, "orca", fake_orca), \
+             mock.patch.object(guard, "inbox", lambda limit=200: messages), \
+             mock.patch.object(guard, "bots", lambda: {b["name"]: b for b in bots_map}), \
+             mock.patch.object(guard.store, "states", lambda root=None: snapshot()):
+            rc = guard.main(["--apply", "--quiet"])
+            state = json.loads((Path(d) / "guard-state.json").read_text())
+        return rc, calls, state
+
+    def test_worker_escalation_retries_with_next_model(self):
+        import time as _t
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        err = 'Internal error: Provider request failed: 404 {"error":{"code":"model_not_found","message":"requested model is not available"}}'
+        msg = {
+            "id": "msg_esc1", "type": "escalation", "subject": "Worker stopped on an error without reporting",
+            "from": "structworker_x", "to": "run:run_x", "created_at": now,
+            "body": 'Worker structworker_x hit an error while running task "t" (task_t1).\nError: ' + err,
+        }
+        full = {**msg, "payload": json.dumps({
+            "taskId": "task_t1", "dispatchId": "ctx_bad1", "agent": "omp", "turnOutcome": "failure", "error": err,
+        })}
+        show = {
+            "dispatchId": "ctx_bad1", "taskId": "task_t1", "runId": "run_x", "state": "stopped",
+            "liveness": "exited", "terminalState": "released",
+            "settings": {"configured": {"model": "astergate-local/anthropic-compat/kimi-k3.2-flash-eco", "effort": "high"}},
+        }
+        rc, calls, state = self._run([msg], show, [], {"msg_esc1": full})
+        self.assertEqual(rc, 0)
+        starts = [c for c in calls if c[:2] == ("orchestration", "worker-start")]
+        self.assertEqual(len(starts), 1)
+        a = starts[0]
+        self.assertIn("--retry-of", a)
+        self.assertEqual(a[a.index("--retry-of") + 1], "ctx_bad1")
+        self.assertEqual(a[a.index("--task") + 1], "task_t1")
+        self.assertEqual(a[a.index("--run") + 1], "run_x")
+        self.assertIn("--environment", a)
+        self.assertIn("local", a)
+        # failed model is excluded; codex is the first eligible worker candidate here
+        self.assertEqual(a[a.index("--agent") + 1], "codex")
+        self.assertEqual(a[a.index("--model") + 1], "gpt-6-luna")
+        self.assertIn("msg_esc1", state["handled"])
+        self.assertEqual(state["worker_retries"]["task_t1"][0]["to_dispatch"], "ctx_new1")
+
+    def test_worker_safety_stop_and_live_are_skipped(self):
+        import time as _t
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        err = "Codex stopped this response after a safety check. Review your request and send again."
+        msg = {
+            "id": "msg_esc2", "type": "escalation", "subject": "Worker failed on an error",
+            "created_at": now, "body": "Error: " + err,
+        }
+        full = {**msg, "payload": json.dumps({
+            "taskId": "task_t2", "dispatchId": "ctx_bad2", "agent": "codex",
+            "failureKind": "providerSafetyStopped", "error": err,
+        })}
+        show = {"dispatchId": "ctx_bad2", "state": "failed", "liveness": "exited", "terminalState": "released",
+                "settings": {"configured": {"model": "gpt-6-luna"}}, "runId": "run_x"}
+        rc, calls, state = self._run([msg], show, [], {"msg_esc2": full})
+        self.assertEqual([c for c in calls if c[:2] == ("orchestration", "worker-start")], [])
+        self.assertNotIn("msg_esc2", state["handled"])
+
+        # a worker that is still running is not touched
+        msg2 = {**msg, "id": "msg_esc3", "subject": "Worker stopped on an error without reporting"}
+        full2 = {**full, "id": "msg_esc3", "payload": json.dumps({
+            "taskId": "task_t3", "dispatchId": "ctx_bad3", "agent": "omp", "error": "Provider request failed: 503 no eligible upstream account is currently available",
+        })}
+        show2 = {"dispatchId": "ctx_bad3", "state": "running", "liveness": "running", "terminalState": "active",
+                 "settings": {"configured": {"model": "astergate-local/anthropic-compat/deepseek-v4.1-flash-1214"}}, "runId": "run_x"}
+        rc, calls, state = self._run([msg2], show2, [], {"msg_esc3": full2})
+        self.assertEqual([c for c in calls if c[:2] == ("orchestration", "worker-start")], [])
+
+    def test_usage_limit_bot_switches_harness(self):
+        import time as _t
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        notice = {
+            "id": "msg_notice2", "type": "status", "subject": "Re: 帮忙",
+            "body": "内容运营与增长's turn failed: Antigravity hit its usage limit. Your handoff hasn't been handled yet; 内容运营与增长 continues on its own when the limit resets, so don't redo it.",
+            "created_at": now,
+        }
+        full = {**notice, "payload": '{"botRequestNotice":"msg_orig2"}', "thread_id": "msg_orig2"}
+        orig = {"id": "msg_orig2", "type": "handoff", "subject": "帮忙", "body": "请处理"}
+        rc, calls, state = self._run([notice], {}, [{"name": "内容运营与增长", "agent": "antigravity"}],
+                                     {"msg_notice2": full, "msg_orig2": orig})
+        sets = [c for c in calls if c[:2] == ("bot", "set")]
+        sends = [c for c in calls if c[:2] == ("orchestration", "send")]
+        self.assertEqual(len(sets), 1)
+        self.assertEqual(len(sends), 1)
+        # agy is at 4% but role=bot may use its reserved segment; a different harness (codex) comes first
+        chosen_agent = sets[0][sets[0].index("--agent") + 1]
+        self.assertNotEqual(chosen_agent, "antigravity")
+        self.assertEqual(state["handled"]["msg_notice2"]["kind"], "bot")
+
+
+
+class GuardLiveWorkerTests(unittest.TestCase):
+    def test_live_failed_worker_is_stopped_then_retried(self):
+        import tempfile
+        import time as _t
+        from unittest import mock
+
+        import guard
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        err = 'Internal error: Provider request failed: 404 {"error":{"code":"model_not_found","message":"requested model is not available"}}'
+        msg = {
+            "id": "msg_esc9", "type": "escalation", "subject": "Worker stopped on an error without reporting",
+            "created_at": now, "body": "Error: " + err,
+        }
+        full = {**msg, "payload": json.dumps({
+            "taskId": "task_live", "dispatchId": "ctx_live", "agent": "omp", "error": err,
+        })}
+        calls = []
+
+        def fake_orca(*args):
+            calls.append(tuple(args))
+            if args[:2] == ("orchestration", "worker-show"):
+                return {"result": {"dispatchId": "ctx_live", "taskId": "task_live", "runId": "run_l", "state": "ready",
+                                   "liveness": "live", "activity": "idle", "terminalState": "active",
+                                   "settings": {"configured": {"model": "astergate-local/anthropic-compat/kimi-k3.2-flash-eco"}}}}
+            if args[:2] == ("orchestration", "worker-stop"):
+                return {"result": {"dispatchId": "ctx_live", "state": "stopped"}}
+            if args[:2] == ("orchestration", "worker-start"):
+                return {"result": {"dispatchId": "ctx_new2"}}
+            if args[:2] == ("orchestration", "inbox"):
+                if "--id" in args:
+                    return {"result": {"messages": [full]}}
+            return {"result": {}}
+
+        d = tempfile.mkdtemp()
+        with mock.patch.object(guard, "ROOT", Path(d)), \
+             mock.patch.object(guard, "orca", fake_orca), \
+             mock.patch.object(guard, "inbox", lambda limit=200: [msg]), \
+             mock.patch.object(guard.store, "states", lambda root=None: snapshot()):
+            rc = guard.main(["--apply", "--quiet"])
+            state = json.loads((Path(d) / "guard-state.json").read_text())
+        self.assertEqual(rc, 0)
+        stops = [c for c in calls if c[:2] == ("orchestration", "worker-stop")]
+        starts = [c for c in calls if c[:2] == ("orchestration", "worker-start")]
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(len(starts), 1)
+        self.assertIn("ctx_live", stops[0])
+        self.assertEqual(state["handled"]["msg_esc9"]["new_dispatch"], "ctx_new2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,9 +8,16 @@ Three capabilities only:
 2. **Failover**: `agentos-model-run` runs a command on the first candidate and hops
    to the next candidate only on deterministic no-side-effect failures
    (model unavailable, rate limit, overload, broken stream, unreachable endpoint).
-3. **Bot turn guard**: `agentos-model-guard` watches Orca's orchestration inbox for
-   "<bot>'s turn failed: <Agent> couldn't use <model>" notices, switches that bot
-   to the next candidate with `orca bot set`, and resends the unanswered message.
+3. **Failure guard**: `agentos-model-guard` (run every 90s from the quota tick) watches
+   Orca's orchestration inbox for two kinds of notices:
+   - bot turn failures ("<bot>'s turn failed: ... couldn't use <model>" / "hit its usage
+     limit" / provider 404/429/5xx): switch the bot with `orca bot set` and resend the
+     unanswered message (max 3 switches per original message);
+   - worker failures ("Worker stopped on an error without reporting"): only model/provider
+     failures are retried; `worker-show` must prove the attempt exited (live-but-idle
+     workers on the dead model are stopped first); retry via
+     `orca orchestration worker-start --task <task> --retry-of <dispatch> --run <run> --agent ... --model ... --effort ...`
+     with the failed model excluded (max 2 retries per task). Safety stops are left alone.
 
 Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 
@@ -25,7 +32,7 @@ Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 | `main.py` | `agentos quota | route | feedback` CLI (exec'd by `agentos.py`) |
 | `run.py` | `agentos-model-run` (fallback runner) |
 | `guard.py` | `agentos-model-guard` (bot turn-failure switch + resend) |
-| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`) |
+| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 19 tests) |
 
 ## Rules
 
