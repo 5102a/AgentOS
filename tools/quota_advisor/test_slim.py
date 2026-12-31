@@ -389,5 +389,69 @@ class GuardLiveWorkerTests(unittest.TestCase):
         self.assertEqual(state["handled"]["msg_esc9"]["new_dispatch"], "ctx_new2")
 
 
+class WatchdogTests(unittest.TestCase):
+    def _autos(self, now, ok=True, disabled=False):
+        return [
+            {"name": "全组织报错会话与失败自动化自愈守卫", "enabled": not disabled,
+             "lastRunAt": (now - (120 if ok else 3600)) * 1000},
+            {"name": "本机算力资源预警事件触发器", "enabled": True, "lastRunAt": (now - 60) * 1000},
+            {"name": "每3小时配额耗尽检测与无限池兜底交接", "enabled": True, "lastRunAt": (now - 3600) * 1000},
+        ]
+
+    def test_healthy_is_quiet(self):
+        import tempfile
+        import watchdog
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tick-state.json").write_text(json.dumps({"at": now - 100, "guard": "ok"}))
+            got = []
+            alerts = watchdog.run(d, now, notify_fn=got.append, get_automations=lambda: self._autos(now))
+            self.assertEqual(alerts, [])
+            self.assertEqual(got, [])
+
+    def test_stale_tick_and_orca_down_alert_once(self):
+        import tempfile
+        import watchdog
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tick-state.json").write_text(json.dumps({"at": now - 700, "guard": "ok"}))
+
+            def down():
+                raise RuntimeError("connection refused")
+
+            got = []
+            alerts = watchdog.run(d, now, notify_fn=got.append, get_automations=down)
+            kinds = sorted(a["kind"] for a in alerts)
+            self.assertEqual(kinds, ["orca_unreachable", "tick_stalled"])
+            self.assertEqual(len(got), 1)
+            # same alerts again inside the renotify window: no second notification
+            watchdog.run(d, now + 60, notify_fn=got.append, get_automations=down)
+            self.assertEqual(len(got), 1)
+
+    def test_guard_error_and_disabled_automation(self):
+        import tempfile
+        import watchdog
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tick-state.json").write_text(json.dumps({"at": now - 10, "guard": "error"}))
+            alerts = watchdog.run(d, now, notify_fn=lambda t: None,
+                                  get_automations=lambda: self._autos(now, ok=False, disabled=True))
+            kinds = sorted(a["kind"] for a in alerts)
+            # a disabled automation is reported as disabled; the rest are still fresh
+            self.assertEqual(kinds, ["automation_disabled", "guard_error"])
+
+    def test_missing_heartbeat(self):
+        import tempfile
+        import watchdog
+
+        now = 1800000000
+        with tempfile.TemporaryDirectory() as d:
+            alerts = watchdog.run(d, now, notify_fn=lambda t: None, get_automations=lambda: self._autos(now))
+            self.assertEqual([a["kind"] for a in alerts], ["tick_stalled"])
+
+
 if __name__ == "__main__":
     unittest.main()

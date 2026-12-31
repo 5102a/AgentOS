@@ -320,7 +320,9 @@ def main(argv=None):
     if "since" not in state:
         # First run: only act on failures that happen from now on.
         state["since"] = int(time.time())
-        store.save(state_path, state)
+    state["last_run"] = int(time.time())
+    state["last_run_args"] = "apply" if args.apply else "dry"
+    store.save(state_path, state)
     if not args.cached:
         try:
             store.refresh(ROOT, store.load(ROOT / "settings.json", {}) or {}, early=80)

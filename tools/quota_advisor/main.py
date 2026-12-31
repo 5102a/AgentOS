@@ -52,11 +52,19 @@ def cmd_quota(args):
         q = store.states(ROOT)
     if getattr(args, "tick", False) or getattr(args, "event", False):
         if getattr(args, "tick", False):
+            gstate = "ok"
             try:
                 import guard
 
                 guard.main(["--apply", "--quiet", "--cached"])
             except Exception:  # noqa: BLE001 - guard failure must never break quota tick
+                gstate = "error"
+            try:
+                store.save(
+                    ROOT / "tick-state.json",
+                    {"at": int(time.time()), "guard": gstate, "pid": __import__("os").getpid()},
+                )
+            except Exception:  # noqa: BLE001
                 pass
         return 0
     if args.json:

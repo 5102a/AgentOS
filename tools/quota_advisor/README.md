@@ -32,7 +32,7 @@ Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 | `main.py` | `agentos quota | route | feedback` CLI (exec'd by `agentos.py`) |
 | `run.py` | `agentos-model-run` (fallback runner) |
 | `guard.py` | `agentos-model-guard` (bot turn-failure switch + resend) |
-| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 19 tests) |
+| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 23 tests) |
 
 ## Rules
 
@@ -53,5 +53,15 @@ Copy all files into `~/Library/Application Support/AgentOS/quota-advisor/` (priv
 dir, mode 0700). `settings.json` (paths only, never commit) and `quota.json` live there.
 Wrappers: `~/.local/bin/agentos-model-run` and `~/.local/bin/agentos-model-guard`.
 
-The LaunchAgent `local.agentos.quota-advisor` runs `main.py quota --tick` every 90s.
-`agentos start|update|status|release` triggers `main.py quota --event`.
+The LaunchAgent `local.agentos.quota-advisor` runs `main.py quota --tick` every 90s and
+writes `tick-state.json` (heartbeat + guard status). `agentos start|update|status|release`
+triggers `main.py quota --event`.
+
+## Watchdogs that watch each other
+
+| Side | Watcher | Interval | Watches |
+|---|---|---|---|
+| launchd | `main.py quota --tick` + `guard.py` | 90s | quota refresh, bot turn-failure switch/resend, worker failure retry; heartbeat in `tick-state.json` |
+| launchd | `watchdog.py` (`local.agentos.model-guard-watchdog`) | 600s | tick heartbeat stale >10m or guard error; Orca unreachable; critical Orca automations enabled and recently run (self-heal guard, host guard, 3h quota patrol); alerts via `watchdog-alerts.log` + macOS notification |
+| Orca | automation 报错会话与失败自动化自愈守卫 + `~/orca/bots/bot/skills/self-heal-precheck/precheck.py` | 15m (zero token) | failed/stuck automations, failed/ghost worktree sessions, AND `tick-state.json` missing/stale/guard error (`quota_guard_stalled`) |
+| Orca | 本机算力资源预警事件触发器 (`host-guard-precheck`) | 15m | CPU/GPU/memory/swap/disk and UU remote / screen sharing |
