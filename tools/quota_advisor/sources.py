@@ -174,13 +174,17 @@ def codex(raw):
         or bool(b.get("spendControlReached") or b.get("rateLimitReachedType"))
     }
     for window in (b["primary"], b.get("secondary")):
-        if window is None:
+        if not window:
             continue
-        k = {10080: ("week", "reset"), 300: ("short", "short_reset")}[
-            window["windowDurationMins"]
-        ]
+        mins = window.get("windowDurationMins") or 0
+        if mins >= 10080:
+            k = ("week", "reset")
+        elif 0 < mins <= 1440:
+            k = ("short", "short_reset")
+        else:
+            continue
         if k[0] in out:
-            raise ValueError()
+            continue
         out[k[0]] = 100 - number(window["usedPercent"], 100)
         out[k[1]] = number(window["resetsAt"])
     if "week" not in out:
@@ -208,7 +212,7 @@ def agy(raw):
                 b = buckets[prefix + "-" + kind]
                 if b["window"] != kind:
                     raise ValueError()
-                data[k] = 100 * number(b["remaining_fraction"], 1)
+                data[k] = round(100 * number(b["remaining_fraction"], 1), 4)
                 data[r] = stamp(b["reset_time"]) if b.get("reset_time") else None
             out[key] = data
         except (ValueError, KeyError, TypeError):
