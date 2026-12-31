@@ -15,13 +15,7 @@ from receipts import bare_model
 # Stable IDs are verified after alias parsing. Never derive the vendor from
 # a subscription, client, organization name supplied in a task or quota pool.
 VENDORS = {
-    hybrid.ASTRA: "openai",
-    "gemini-4-neon": "google",
-    "gemini-helium": "google",
-    "deepseek-v4.1-flash-1214": "deepseek",
-    "kimi-k3.2-flash": "moonshot",
-    "minimax-m4": "minimax",
-    "glm-5.4": "zhipu",
+    **policy.VENDORS,
     **dict.fromkeys(ultra_gift.MODELS, "anthropic"),
 }
 SOURCES = {"agy": "AGY 订阅", "codex": "Codex 订阅", "omp": "OMP Coding Plan"}
@@ -36,29 +30,13 @@ VENDOR_NAMES = frozenset(VENDORS.values())
 
 
 def author_vendor(author, inv=None):
-    """Vendor of the development author, from verified identifiers only.
+    """Vendor of the development author, from verified identifiers only."""
+    return policy.author_vendor(author, inv)
 
-    A channel name resolves through its own vendor or its verified binding; a
-    model ID or a vendor name must already be in the attribution table. Never
-    infer it from a pool, a subscription or an organization name. Anything else
-    stays unresolved so the caller refuses to allocate seats instead of
-    guessing a recusal.
-    """
-    if not isinstance(author, str) or not author:
-        return None
-    if author == "codex":
-        return "openai"
-    if author == "agy":
-        return "google"
-    if author == "omp":
-        client = (inv or {}).get("clients", {}).get("omp") or {}
-        if client.get("matches") is not True:
-            return None
-        return VENDORS.get(bare_model(client.get("model")))
-    name = bare_model(author)
-    if name in VENDORS:
-        return VENDORS[name]
-    return name if name in VENDOR_NAMES else None
+
+def author_vendors(author, inv=None):
+    """Every verified vendor of the actual author set; None if any unresolved."""
+    return policy.author_vendors(author, inv)
 
 
 def arguments(p):
@@ -124,13 +102,13 @@ def excluded(req, inv=None):
     """Vendors the panel must avoid. An author whose vendor cannot be verified
     contributes nothing here; callers must refuse to allocate instead."""
     vendors = set(req["exclude"])
-    vendor = (
-        req["author_vendor"]
-        if "author_vendor" in req
-        else author_vendor(req.get("author"), inv)
-    )
-    if vendor:
-        vendors.add(vendor)
+    if "author_vendors" in req:
+        vendors.update(req["author_vendors"] or ())
+    elif "author_vendor" in req:
+        if req["author_vendor"]:
+            vendors.add(req["author_vendor"])
+    else:
+        vendors.update(author_vendors(req.get("author"), inv) or ())
     return vendors
 
 
@@ -169,6 +147,11 @@ def empty(req, reason, inv=None):
             "author_client": req["author"],
             "author_excluded": bool(req["author"]),
             "author_vendor": req.get("author_vendor"),
+            "author_vendors": sorted(
+                req.get("author_vendors")
+                or author_vendors(req.get("author"), inv)
+                or ()
+            ),
             "excluded_vendors": sorted(excluded(req, inv)),
             "one_per_vendor": True,
             "vendor_policy": req["vendor_policy"],
@@ -384,7 +367,7 @@ def finalize(chosen, screen, project, inv, task):
         if row["selected"]:
             continue
         reasons = []
-        if vendor in panel["excluded_vendors"] or source == panel["author_client"]:
+        if vendor in panel["excluded_vendors"]:
             reasons.append("原作者或指定厂商回避")
         if project:
             if (
@@ -662,12 +645,18 @@ def choose(state, request, result, proof):
         entry = notes[m]
         if (
             part["client"] not in SOURCES
-            or part["client"] == request["author"]
+            or vendor in excluded(request)
             or m in ultra_gift.MODELS
             or part.get("confirmation_required")
         ):
             continue
-        if plan["band"] in ("partial", "secondary", "extended", "gift", "gift_hold"):
+        packet_only = bool(request.get("packet_only"))
+        if plan["band"] in ("partial", "secondary", "extended", "gift", "gift_hold") and not (
+            packet_only
+            and plan["band"] == "secondary"
+            and part["pool"] in ("omp", *primary)
+            and part["fit"] >= 55
+        ):
             entry["reason"] = "仅可专项辅助，未达到独立承担本任务的门槛"
             continue
         if part["effort"] not in hybrid.LEVELS:
@@ -690,7 +679,11 @@ def choose(state, request, result, proof):
             entry["reason"] = "缺少该渠道与型号的有效读图证据"
             continue
         if part["pool"] not in primary and (
-            part["fit"] < 55 or request["kind"] in ("review", "architecture")
+            part["fit"] < 55
+            or (
+                request["kind"] in ("review", "architecture")
+                and not request.get("packet_only")
+            )
         ):
             entry["reason"] = "仅可专项复核，不能单独承担完整评审"
             continue
@@ -846,8 +839,13 @@ def recommend(screen, inv, q, now, profile, root, text, focus, request):
     }
     # An author whose vendor cannot be verified cannot be recused from. Refuse
     # the whole panel instead of allocating seats that may share its vendor.
-    req["author_vendor"] = author_vendor(req.get("author"), inv)
-    if req.get("author") and not req["author_vendor"]:
+    req["author_vendors"] = sorted(
+        author_vendors(req.get("author"), inv) or ()
+    )
+    req["author_vendor"] = (
+        req["author_vendors"][0] if len(req["author_vendors"]) == 1 else None
+    )
+    if req.get("author") and not req["author_vendors"]:
         return empty(req, "原作者厂商无法核实，不能确认跨厂回避", inv)
     if re.search(
         r"一厂一席|(?:同一?|每家)(?:模型)?(?:原厂|厂商|厂)(?:只|仅|最多|限)(?:能|允许)?(?:占|选)?一席|禁止同厂补位",

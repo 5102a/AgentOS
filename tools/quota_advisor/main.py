@@ -247,7 +247,10 @@ def parser():
                 choices=["normal", "urgent", "background"],
                 default="normal",
             )
-            a.add_argument("--author", choices=CLIENTS, help="独立审查时的原作者")
+            a.add_argument(
+                "--author",
+                help="独立审查时的原作者：通道名、模型 ID、原厂名或逗号分隔的原厂集合",
+            )
             a.add_argument(
                 "--model", type=model_id, help="精确模型，未知型号只列替代，不换模"
             )
@@ -773,20 +776,12 @@ def calculate(args, root, conf, *, source=None):
             if (
                 chain
                 and screen["kind"] == "review"
-                and not jury.author_vendor(args.author, inv)
+                and not jury.author_vendors(args.author, inv)
             ):
                 failure["reason"] = "原作者厂商无法核实"
                 raise ValueError()
             if request["mode"] == "panel" and request["isolated"]:
                 advisory = jury.blind_fit(advisory, inv, args, q, now)
-            if args.read_only_packet:
-                advisory = {
-                    **advisory,
-                    "blockers": [
-                        *advisory["blockers"],
-                        "只读评审包单列，不进入项目席位",
-                    ],
-                }
             chosen = selection.recommend(
                 advisory,
                 inv,
@@ -800,6 +795,17 @@ def calculate(args, root, conf, *, source=None):
                 request=request,
                 online=online,
             )
+            if args.read_only_packet:
+                # The read-only packet is planned in its own lane; it never
+                # occupies project seats or widens native/tool access.
+                chosen = {
+                    **chosen,
+                    "selected": [],
+                    "candidates": [],
+                    "status": "wait",
+                    "shortfall": request["count"],
+                    "reason": "只读评审包单列，不进入项目席位",
+                }
             if (
                 args.task
                 and load(desk / "tasks" / args.project / args.task / "task.json")

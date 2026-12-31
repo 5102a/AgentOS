@@ -102,7 +102,7 @@ def spec(args):
         and args.project
         and args.task
         and not args.od_slot
-        and args.require in (None, "agy", "codex")
+        and args.require in (None, "agy", "codex", "omp")
     ):
         raise ValueError("只读评审包须指定项目、任务、panel、review、作者和订阅通道")
     if args.select == "panel":

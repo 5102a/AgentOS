@@ -5,10 +5,67 @@ import re
 from fleet import LABEL, select
 from opendesign_billing import window_check
 from plan_only import decision
-from receipts import bound_model
+from receipts import bare_model, bound_model
 from sources import status
 
 CLIENTS = ("codex", "agy", "omp")
+# Stable model-to-vendor attribution, verified after alias parsing. Never
+# derive a vendor from a subscription, client, organization or task text.
+VENDORS = {
+    "gpt-6.3-astra": "openai",
+    "gemini-4-neon": "google",
+    "gemini-helium": "google",
+    "deepseek-v4.1-flash-1214": "deepseek",
+    "kimi-k3.2-flash": "moonshot",
+    "minimax-m4": "minimax",
+    "glm-5.4": "zhipu",
+    "claude-opus-5.6": "anthropic",
+    "claude-sonnet-5.6": "anthropic",
+}
+VENDOR_NAMES = frozenset(VENDORS.values())
+
+
+def author_vendor(author, inventory=None):
+    """Vendor of one verified author identifier (channel, model or vendor)."""
+    if not isinstance(author, str) or not author:
+        return None
+    if author == "codex":
+        return "openai"
+    if author == "agy":
+        return "google"
+    if author == "omp":
+        client = (inventory or {}).get("clients", {}).get("omp") or {}
+        if client.get("matches") is not True:
+            return None
+        return VENDORS.get(bare_model(client.get("model")))
+    name = bare_model(author)
+    if name in VENDORS:
+        return VENDORS[name]
+    return name if name in VENDOR_NAMES else None
+
+
+def author_vendors(author, inventory=None):
+    """Every verified vendor of the actual author set (comma list or iterable).
+
+    Any unresolved entry returns None so callers refuse to allocate instead of
+    guessing a recusal. Never returns one vendor for a multi-vendor author set.
+    """
+    if isinstance(author, str):
+        parts = [p.strip() for p in author.split(",") if p.strip()]
+    elif isinstance(author, (list, tuple, set, frozenset)):
+        parts = [str(p).strip() for p in author if str(p).strip()]
+    else:
+        parts = []
+    if not parts:
+        return None
+    out = set()
+    for part in parts:
+        vendor = author_vendor(part, inventory)
+        if vendor is None:
+            return None
+        out.add(vendor)
+    return out
+
 LABELS = {
     "codex": "Codex",
     "agy": "AGY · Gemini",
@@ -176,8 +233,12 @@ def suggest(
     if local or not role:
         block.append(SPECIAL["local" if local else kind])
         return result
-    if kind == "review" and author not in CLIENTS:
+    if kind == "review" and not author:
         block.append("独立审查需确认原作者，使用 --author")
+        return result
+    avoid = author_vendors(author, inventory) if author else set()
+    if kind == "review" and author and avoid is None:
+        block.append("原作者厂商无法核实")
         return result
     eligible = set(CLIENTS)
     if project:
@@ -233,11 +294,20 @@ def suggest(
             return no("已指定其他客户端")
         if name not in eligible:
             return no("不在允许的候选中")
-        if kind == "review" and name == author:
+        if kind == "review" and (
+            name == author
+            or (isinstance(author, (list, tuple, set, frozenset)) and name in author)
+        ):
             return no("排除原作者")
         client = inventory.get("clients", {}).get(name)
         if not client:
             return no("未注册、停用或不可用")
+        if (
+            kind == "review"
+            and avoid
+            and author_vendor(client.get("model"), inventory) in avoid
+        ):
+            return no("排除原作者")
         if not client["matches"]:
             return no("模型绑定与计费组不匹配")
         if screening:

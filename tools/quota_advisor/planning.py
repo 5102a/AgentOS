@@ -78,11 +78,12 @@ def packet(args, request, task, inv, q, now, profile, root, screen):
     review = project_route.local_fit(review, inv, {"project": args.project})
     if request["isolated"]:
         review = jury.blind_fit(review, inv, args, q, now)
+    allowed = set(parent.get("agents", [])) & set(role.get("agents", []))
     review["reasons"] = {
-        c: v for c, v in review["reasons"].items() if c in hybrid.PRIMARY_POOLS
+        c: v for c, v in review["reasons"].items() if c in allowed
     }
     chosen = jury.recommend(
-        review, inv, q, now, profile, root, text, args.focus, request
+        review, inv, q, now, profile, root, text, args.focus, {**request, "packet_only": True}
     )
     panel = chosen["panel"]
     seats = [
@@ -97,8 +98,13 @@ def packet(args, request, task, inv, q, now, profile, root, screen):
         for plan in chosen["selected"]
         for r in plan["parts"]
     ]
+    avoid = jury.excluded({"author": args.author, "exclude": []}, inv)
     if any(
-        r["client"] not in hybrid.PRIMARY_POOLS or r["model"] not in DIRECTORY
+        r.get("model") not in jury.VENDORS
+        or r.get("vendor") in avoid
+        or r.get("client") not in policy.CLIENTS
+        or (inv.get("clients", {}).get(r.get("client")) or {}).get("matches")
+        is not True
         for r in seats
     ):
         return result
@@ -124,15 +130,27 @@ def packet(args, request, task, inv, q, now, profile, root, screen):
     result.update(
         status=chosen["status"],
         reason=chosen["reason"],
-        seats=seats,
+        seats=[
+            {
+                **r,
+                "native": False,
+                "project_read": False,
+                "origin_tree_access": False,
+                "tools": [],
+            }
+            for r in seats
+        ],
         shortfall=chosen["shortfall"],
         until=chosen.get("until"),
         role="reviewer",
         role_intersection=sorted(
-            set(parent["agents"]) & set(role["agents"]) & hybrid.PRIMARY_POOLS
+            set(parent["agents"]) & set(role["agents"])
         ),
         project_read=False,
         native=False,
+        origin_tree_access=False,
+        tools=[],
+        author_vendors=sorted(jury.author_vendors(args.author, inv) or set()),
     )
     return result
 
@@ -238,7 +256,7 @@ def advice(
     if pin and pin not in policy.ALIASES:
         p["conditions"].append("指定型号不在已核实目录，替代项必须另行确认")
     author = args.author or (task.get("agent") if kind == "review" else None)
-    unverified_author = bool(author) and jury.author_vendor(author, inv) is None
+    unverified_author = bool(author) and jury.author_vendors(author, inv) is None
     if kind == "review" and not args.author:
         if author:
             avoid.update(jury.excluded({"author": author, "exclude": []}, inv))
@@ -270,9 +288,16 @@ def advice(
     rows = p["ranked"]
     for r in seeds:
         if not dev and (
-            r["model"] not in DIRECTORY
+            r["model"] not in jury.VENDORS
             or jury.VENDORS[r["model"]] in avoid
-            or r["client"] != DIRECTORY[r["model"]][0]
+            or (
+                packet_result is None
+                and (
+                    r["model"] not in DIRECTORY
+                    or r["client"] != DIRECTORY[r["model"]][0]
+                )
+            )
+            or r["client"] not in policy.CLIENTS
         ):
             continue
         if r.get("stage") == "final":
