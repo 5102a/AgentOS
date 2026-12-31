@@ -8,11 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import opendesign_billing
-from sources import TTL, agy, codex, probe, status
+from sources import TTL, account_rows, agy, probe, status
 
 ROOT = Path(__file__).resolve().parent
 VELA_SLOTS = ("omp", "go02", "go03", "go04", "go05")
 KEYS = ("codex", "agy", "third", *VELA_SLOTS)
+ORCA = "/Applications/Orca.app/Contents/Resources/bin/orca"
 
 
 def load(path, default=None):
@@ -52,12 +53,35 @@ def _need(keys, old, now, early):
     return False
 
 
-def _probe_codex(conf, root):
-    return codex(probe([conf["codex"], "app-server"], root, rpc=True))
+def _summary(part):
+    """Top-level row mirrors the active account (keeps old quota.json shape)."""
+    accts = part.get("accounts") or []
+    act = next((a for a in accts if a.get("active")), accts[0] if accts else {})
+    return dict(act)
 
 
-def _probe_agy(conf, root):
-    return agy(probe([conf["agy"], "usage", "--json"], root))
+def _orca_accounts(conf, root, fresh_agy):
+    exe = conf.get("orca") or ORCA
+    if not os.path.isfile(exe):
+        exe = "orca"
+    data = account_rows(probe([exe, "account", "list", "--json"], root))
+    if fresh_agy:
+        try:
+            fresh = agy(probe([conf["agy"], "usage", "--json"], root))
+        except Exception:  # noqa: BLE001 - keep the Orca-stored reading
+            fresh = {}
+        if fresh:
+            now = int(time.time())
+            for pool in ("agy", "third"):
+                part = fresh.get(pool)
+                if not part:
+                    continue
+                for row in data[pool]["accounts"]:
+                    if row.get("active"):
+                        row.update(part)
+                        row["at"] = now
+                        row["ttl"] = TTL
+    return data
 
 
 def _probe_vela(root, slot):
@@ -71,29 +95,36 @@ def refresh(root, conf, *, force=False, early=0):
     root = Path(root)
     old = load(root / "quota.json", {}) or {}
     now = int(time.time())
+    need_cx = force or _need(("codex",), old, now, early)
+    need_ag = force or _need(("agy", "third"), old, now, early)
     jobs = {}
-    if force or _need(("codex",), old, now, early):
-        jobs[("codex",)] = lambda: _probe_codex(conf, root)
-    if force or _need(("agy", "third"), old, now, early):
-        jobs[("agy", "third")] = lambda: _probe_agy(conf, root)
+    if need_cx or need_ag:
+        jobs["accounts"] = lambda: _orca_accounts(conf, root, fresh_agy=need_ag)
     for slot in VELA_SLOTS:
         if force or _need((slot,), old, now, early):
-            jobs[(slot,)] = lambda s=slot: _probe_vela(root, s)
+            jobs[slot] = lambda s=slot: _probe_vela(root, s)
     updated = dict(old)
-    if jobs:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = {keys: pool.submit(fn) for keys, fn in jobs.items()}
-        for keys, fut in futures.items():
-            try:
-                values = fut.result()
-            except Exception:  # noqa: BLE001 - isolate provider failures
-                values = {}
-            for k in keys:
-                if k in values:
-                    updated[k] = {**values[k], "at": now, "ttl": TTL}
+    if not jobs:
+        return updated
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {key: pool.submit(fn) for key, fn in jobs.items()}
+    for key, fut in futures.items():
+        try:
+            values = fut.result()
+        except Exception:  # noqa: BLE001 - isolate provider failures
+            values = None
+        if key == "accounts":
+            for p in ("codex", "agy", "third"):
+                part = (values or {}).get(p) or {}
+                if part.get("accounts"):
+                    updated[p] = {**_summary(part), "accounts": part["accounts"], "active": part.get("active")}
                 else:
-                    updated[k] = {**old.get(k, {}), "error": now}
-        save(root / "quota.json", updated)
+                    updated[p] = {**old.get(p, {}), "error": now}
+        elif values and key in values:
+            updated[key] = {**values[key], "at": now, "ttl": TTL}
+        else:
+            updated[key] = {**old.get(key, {}), "error": now}
+    save(root / "quota.json", updated)
     return updated
 
 
@@ -101,4 +132,13 @@ def states(root=None):
     root = Path(root or ROOT)
     q = load(root / "quota.json", {}) or {}
     now = int(time.time())
-    return {k: {**v, "state": status(v, now)} for k, v in q.items()}
+    out = {}
+    for k, v in q.items():
+        if not isinstance(v, dict):
+            continue
+        row = {**v, "state": status(v, now)}
+        accts = row.get("accounts")
+        if isinstance(accts, list):
+            row["accounts"] = [{**a, "state": status(a, now)} for a in accts if isinstance(a, dict)]
+        out[k] = row
+    return out

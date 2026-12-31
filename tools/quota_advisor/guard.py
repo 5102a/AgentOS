@@ -224,6 +224,8 @@ def _apply_bot(a, handled, state, state_path):
         store.save(state_path, state)
         return
     try:
+        if c.get("needs_switch") and c.get("account"):
+            orca("account", "select", "--agent", c["agent"], "--account", str(c["account"]), "--json")
         orca("bot", "set", "--bot", a["bot"], "--agent", c["agent"], "--model", c["model"], "--effort", c["effort"], "--json")
         orca(
             "orchestration", "send",
@@ -239,6 +241,7 @@ def _apply_bot(a, handled, state, state_path):
     handled[a["notice"]] = {
         "at": int(time.time()), "kind": "bot", "bot": a["bot"], "original": a["original"],
         "from": a["failed_model"], "to": f"{c['agent']}/{c['model']}",
+        **({"account": c.get("account"), "switched_account": True} if c.get("needs_switch") else {}),
     }
     store.save(state_path, state)
     print(f"  ✓ {a['bot']} → {c['agent']}/{c['model']} ({c['effort']})，已重发 {a['original']}")
@@ -266,6 +269,12 @@ def _apply_worker(a, handled, state, state_path):
             print(f"  ✗ 停止旧 Worker 未确认 {a['dispatch']}：{stopped}", file=sys.stderr)
             return
     retry_of = a["dispatch"]
+    if c.get("needs_switch") and c.get("account"):
+        try:
+            orca("account", "select", "--agent", c["agent"], "--account", str(c["account"]), "--json")
+        except Exception as e:  # noqa: BLE001 - keep going, retry on the next tick
+            print(f"  ✗ 账号切换失败 {c.get('agent')}/{c.get('account')}：{e}", file=sys.stderr)
+            return
     for attempt in (0, 1):
         try:
             args = [

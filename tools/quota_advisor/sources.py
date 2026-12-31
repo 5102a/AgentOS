@@ -12,6 +12,7 @@ import urllib.request as http
 from datetime import datetime
 
 TTL = 120
+ORCA_TTL = 360  # Orca refreshes its account readings about every 5 minutes
 MANUAL_TTL = 86400
 
 
@@ -44,10 +45,10 @@ def status(item, now):
     if item.get("blocked"):
         return "服务限制"
     if (
-        not 0 <= now - item["at"] < item["ttl"]
+        not -600 <= now - item.get("at", 0) < (item.get("ttl") or 0)
         or now - item.get("generated", now) >= TTL
     ):
-        return "已过期"
+        return "未激活（旧读数）" if item.get("inactive") else "已过期"
     if any(
         item.get(key) is not None and item[key] <= now
         for key in ("reset", "short_reset", "until")
@@ -179,6 +180,8 @@ def codex(raw):
         mins = window.get("windowDurationMins") or 0
         if mins >= 10080:
             k = ("week", "reset")
+            if mins >= 40000 and "window" not in out:
+                out["window"] = "month"
         elif 0 < mins <= 1440:
             k = ("short", "short_reset")
         else:
@@ -189,6 +192,7 @@ def codex(raw):
         out[k[1]] = number(window["resetsAt"])
     if "week" not in out:
         raise ValueError()
+    out.setdefault("window", "week")
     return {"codex": out}
 
 
@@ -209,7 +213,11 @@ def agy(raw):
                 ("weekly", "week", "reset"),
                 ("5h", "short", "short_reset"),
             ):
-                b = buckets[prefix + "-" + kind]
+                b = buckets.get(prefix + "-" + kind)
+                if b is None:
+                    if k == "week":
+                        raise ValueError()
+                    continue
                 if b["window"] != kind:
                     raise ValueError()
                 data[k] = round(100 * number(b["remaining_fraction"], 1), 4)
@@ -218,6 +226,152 @@ def agy(raw):
         except (ValueError, KeyError, TypeError):
             pass
     return out
+
+
+def _secs(value):
+    v = number(value, 1e16)
+    return int(v // 1000) if v > 10**11 else int(v)
+
+
+def _remaining(used):
+    return round(100 - number(used, 100), 4)
+
+
+def _codex_reading(reading):
+    """One codex account rate-limit object (`orca account list --json` shape)."""
+    if (reading.get("status") or "ok") != "ok" or reading.get("error"):
+        raise ValueError()
+    windows = [reading[k] for k in ("weekly", "monthly", "session") if reading.get(k)]
+    if not windows:
+        raise ValueError()
+    weekly = [w for w in windows if 10080 <= (w.get("windowMinutes") or 0) < 40000]
+    monthly = [w for w in windows if (w.get("windowMinutes") or 0) >= 40000]
+    short = [w for w in windows if 0 < (w.get("windowMinutes") or 0) <= 1440]
+    if weekly:
+        w, out = weekly[0], {"window": "week"}
+    elif monthly:
+        w, out = monthly[0], {"window": "month"}
+    else:
+        raise ValueError()
+    out["plan"] = reading.get("planType") or "unknown"
+    out["week"] = _remaining(w["usedPercent"])
+    out["reset"] = _secs(w["resetsAt"])
+    if short:
+        s = short[0]
+        out["short"] = _remaining(s["usedPercent"])
+        out["short_reset"] = _secs(s["resetsAt"]) if s.get("resetsAt") else None
+    out["at"] = _secs(reading.get("updatedAt") or 0)
+    if (reading.get("extraUsage") or {}).get("enabled"):
+        out["extra_usage"] = True
+    return out
+
+
+def _agy_buckets(reading):
+    if (reading.get("status") or "ok") != "ok" or reading.get("error"):
+        raise ValueError()
+    buckets = {b.get("id"): b for b in reading.get("buckets") or []}
+    out = {}
+    for prefix, key in (("gemini", "agy"), ("3p", "third")):
+        data = {}
+        for kind, k, r in (("weekly", "week", "reset"), ("5h", "short", "short_reset")):
+            b = buckets.get(prefix + "-" + kind)
+            if not b:
+                continue
+            data[k] = _remaining(b["usedPercent"])
+            data[r] = _secs(b["resetsAt"]) if b.get("resetsAt") else None
+        if data:
+            out[key] = data
+    return out
+
+
+def account_rows(payload):
+    """Per-account quota rows from `orca account list --json`.
+
+    Codex: the system sign-in and every Orca-managed account (window labeled
+    month/week from windowMinutes). Antigravity: every signed-in account; only
+    the active one is read fresh, the others keep their last reading and are
+    marked inactive (stale until switched).
+    """
+    res = payload.get("result") if isinstance(payload, dict) and "result" in payload else payload
+    rl = res.get("rateLimits") or {}
+
+    cx = res.get("codex") or {}
+    active_cx = cx.get("activeAccountId") or "system"
+    readings = {}
+    if rl.get("codex"):
+        readings[active_cx] = rl["codex"]
+    for item in rl.get("inactiveCodexAccounts") or []:
+        aid = item.get("accountId")
+        if aid == "codex-system-default":
+            aid = "system"
+        if aid and item.get("rateLimits"):
+            readings.setdefault(aid, item["rateLimits"])
+    metas = []
+    sysdef = cx.get("systemDefault") or {}
+    if sysdef.get("hasAuth") or active_cx == "system" or "system" in readings:
+        metas.append({"id": "system", "email": sysdef.get("email"), "label": sysdef.get("email") or "system"})
+    for a in cx.get("accounts") or []:
+        metas.append({
+            "id": a["id"],
+            "email": a.get("email"),
+            "label": a.get("workspaceLabel") or a.get("email") or a["id"],
+        })
+    codex_rows = []
+    for m in metas:
+        try:
+            row = _codex_reading(readings.get(m["id"]) or {})
+        except (ValueError, KeyError, TypeError):
+            row = {"week": None, "at": 0}
+        row.update({
+            "id": m["id"],
+            "email": m.get("email"),
+            "label": m["label"],
+            "active": m["id"] == active_cx,
+            "inactive": m["id"] != active_cx,
+            "ttl": ORCA_TTL,
+        })
+        codex_rows.append(row)
+
+    ag = res.get("antigravity") or {}
+    active_ag = ag.get("activeAccountId") or ag.get("selectedAccountId")
+    people = {}
+    for a in ag.get("accounts") or []:
+        people[a["id"]] = {"email": a.get("email")}
+    stored = {}
+    for a in rl.get("antigravityAccounts") or []:
+        aid = a.get("accountId")
+        if not aid:
+            continue
+        people.setdefault(aid, {"email": a.get("email")})
+        stored[aid] = a.get("rateLimits") or {}
+    agy_rows, third_rows = [], []
+    for aid, meta in people.items():
+        reading = stored.get(aid) or {}
+        try:
+            buckets = _agy_buckets(reading)
+        except (ValueError, KeyError, TypeError):
+            buckets = {}
+        base = {
+            "id": aid,
+            "email": meta.get("email"),
+            "label": meta.get("email") or aid,
+            "active": aid == active_ag,
+            "inactive": aid != active_ag,
+            "at": _secs(reading.get("updatedAt") or 0),
+            "ttl": ORCA_TTL,
+        }
+        for key, dest in (("agy", agy_rows), ("third", third_rows)):
+            row = dict(base)
+            if buckets.get(key):
+                row.update(buckets[key])
+            else:
+                row["week"] = None
+            dest.append(row)
+    return {
+        "codex": {"active": active_cx, "accounts": codex_rows},
+        "agy": {"active": active_ag, "accounts": agy_rows},
+        "third": {"active": active_ag, "accounts": third_rows},
+    }
 
 
 class Direct(http.HTTPRedirectHandler):

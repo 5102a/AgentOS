@@ -221,6 +221,7 @@ class ParserTests(unittest.TestCase):
         out = sources.codex(raw)["codex"]
         self.assertEqual(out["week"], 78)
         self.assertEqual(out["reset"], 1801313800)
+        self.assertEqual(out["window"], "month")
 
     def test_codex_weekly_plus_short(self):
         raw = {
@@ -532,6 +533,279 @@ class WatchdogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             alerts = watchdog.run(d, now, notify_fn=lambda t: None, get_automations=lambda: self._autos(now))
             self.assertEqual([a["kind"] for a in alerts], ["tick_stalled"])
+
+
+def account_payload(now=None, cx_active="system", ag_active="agy-b"):
+    """Mirror of `orca account list --json` (codex system free monthly + managed Pro weekly,
+    three antigravity accounts, only the active one freshly read)."""
+    import time as _t
+
+    now = now or int(_t.time())
+    return {
+        "result": {
+            "codex": {
+                "accounts": [
+                    {"id": "cx-pro", "email": "linchao.5102@bytedance.com", "workspaceLabel": "Personal (Pro)"},
+                ],
+                "activeAccountId": None if cx_active == "system" else cx_active,
+                "systemDefault": {"hasAuth": True, "email": "lc5102a@hotmail.com"},
+            },
+            "antigravity": {
+                "accounts": [
+                    {"id": "agy-a", "email": "1015355299@qq.com"},
+                    {"id": "agy-h", "email": "lc5102a@hotmail.com"},
+                    {"id": "agy-b", "email": "bshkxa@gmail.com"},
+                ],
+                "activeAccountId": ag_active,
+                "selectedAccountId": ag_active,
+            },
+            "rateLimits": {
+                "codex": {
+                    "session": {"usedPercent": 74, "windowMinutes": 43200, "resetsAt": (now + 30 * 86400) * 1000},
+                    "weekly": None,
+                    "monthly": None,
+                    "planType": "free",
+                    "updatedAt": now * 1000,
+                    "status": "ok",
+                    "error": None,
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "cx-pro",
+                        "rateLimits": {
+                            "session": None,
+                            "weekly": {"usedPercent": 100, "windowMinutes": 10080, "resetsAt": (now + 5 * 86400) * 1000},
+                            "monthly": None,
+                            "extraUsage": {"balance": 13095.4, "unit": "credits", "enabled": True},
+                            "planType": "pro",
+                            "updatedAt": now * 1000,
+                            "status": "ok",
+                            "error": None,
+                        },
+                    }
+                ],
+                "antigravity": {
+                    "buckets": [
+                        {"id": "gemini-weekly", "usedPercent": 100, "windowMinutes": 10080, "resetsAt": (now + 5 * 86400) * 1000},
+                        {"id": "3p-weekly", "usedPercent": 96, "windowMinutes": 10080, "resetsAt": (now + 6 * 86400) * 1000},
+                        {"id": "3p-5h", "usedPercent": 91, "windowMinutes": 300, "resetsAt": (now + 4 * 3600) * 1000},
+                    ],
+                    "updatedAt": now * 1000,
+                    "status": "ok",
+                    "error": None,
+                },
+                "antigravityAccounts": [
+                    {
+                        "accountId": "agy-a", "email": "1015355299@qq.com", "active": False,
+                        "rateLimits": {
+                            "buckets": [
+                                {"id": "gemini-weekly", "usedPercent": 99, "windowMinutes": 10080, "resetsAt": (now + 3 * 86400) * 1000},
+                                {"id": "gemini-5h", "usedPercent": 0, "windowMinutes": 300, "resetsAt": (now - 3600) * 1000},
+                                {"id": "3p-weekly", "usedPercent": 4, "windowMinutes": 10080, "resetsAt": (now + 3 * 86400) * 1000},
+                                {"id": "3p-5h", "usedPercent": 3, "windowMinutes": 300, "resetsAt": None},
+                            ],
+                            "updatedAt": (now - 26 * 3600) * 1000, "status": "ok", "error": None,
+                        },
+                    },
+                    {
+                        "accountId": "agy-h", "email": "lc5102a@hotmail.com", "active": False,
+                        "rateLimits": {
+                            "buckets": [
+                                {"id": "gemini-weekly", "usedPercent": 100, "windowMinutes": 10080, "resetsAt": (now + 5 * 86400) * 1000},
+                                {"id": "3p-weekly", "usedPercent": 50, "windowMinutes": 10080, "resetsAt": (now + 6 * 86400) * 1000},
+                            ],
+                            "updatedAt": (now - 13 * 3600) * 1000, "status": "ok", "error": None,
+                        },
+                    },
+                    {
+                        "accountId": "agy-b", "email": "bshkxa@gmail.com", "active": True,
+                        "rateLimits": {
+                            "buckets": [
+                                {"id": "gemini-weekly", "usedPercent": 100, "windowMinutes": 10080, "resetsAt": (now + 5 * 86400) * 1000},
+                                {"id": "3p-weekly", "usedPercent": 96, "windowMinutes": 10080, "resetsAt": (now + 6 * 86400) * 1000},
+                                {"id": "3p-5h", "usedPercent": 91, "windowMinutes": 300, "resetsAt": (now + 4 * 3600) * 1000},
+                            ],
+                            "updatedAt": now * 1000, "status": "ok", "error": None,
+                        },
+                    },
+                ],
+            },
+        }
+    }
+
+
+class AccountTests(unittest.TestCase):
+    def test_account_rows_two_codex_accounts_and_month_window(self):
+        data = sources.account_rows(account_payload())
+        cx = {a["id"]: a for a in data["codex"]["accounts"]}
+        self.assertEqual(set(cx), {"system", "cx-pro"})
+        self.assertTrue(cx["system"]["active"])
+        self.assertEqual(cx["system"]["window"], "month")
+        self.assertEqual(cx["system"]["week"], 26)
+        self.assertEqual(cx["system"]["plan"], "free")
+        self.assertFalse(cx["cx-pro"]["active"])
+        self.assertEqual(cx["cx-pro"]["window"], "week")
+        self.assertEqual(cx["cx-pro"]["week"], 0)
+        self.assertTrue(cx["cx-pro"]["extra_usage"])
+        self.assertEqual(data["codex"]["active"], "system")
+
+    def test_account_rows_antigravity_per_account(self):
+        import time as _t
+
+        now = int(_t.time())
+        data = sources.account_rows(account_payload(now=now))
+        rows = {a["id"]: a for a in data["agy"]["accounts"]}
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows["agy-b"]["active"])
+        self.assertEqual(rows["agy-b"]["week"], 0)        # gemini weekly remaining
+        self.assertNotIn("short", rows["agy-b"])         # gemini-5h disabled on this account
+        self.assertEqual(sources.status(rows["agy-b"], now), "有效")
+        # inactive accounts whose reading is old are stale, not usable as-is
+        self.assertEqual(sources.status(rows["agy-a"], now), "未激活（旧读数）")
+        third = {a["id"]: a for a in data["third"]["accounts"]}
+        self.assertEqual(third["agy-a"]["week"], 96)
+        self.assertEqual(third["agy-b"]["week"], 4)
+        self.assertEqual(third["agy-b"]["short"], 9)
+
+    def test_route_codex_uses_active_account_then_switches(self):
+        import time as _t
+
+        now = int(_t.time())
+        data = sources.account_rows(account_payload(now=now))
+        q = snapshot()
+        q["codex"] = {**data["codex"]["accounts"][0], "accounts": data["codex"]["accounts"], "active": "system", "state": "有效"}
+        q["codex"]["accounts"] = [{**a, "state": sources.status(a, now)} for a in data["codex"]["accounts"]]
+        chain, _ = router.chain(role="default", size="small", q=q, now=now)
+        self.assertEqual(chain[0]["pool"], "codex")
+        self.assertEqual(chain[0]["account"], "system")
+        self.assertTrue(chain[0]["account_active"])
+        self.assertFalse(chain[0]["needs_switch"])
+
+        # system exhausted, managed Pro fresh with quota -> switch
+        data["codex"]["accounts"][0].update({"week": 0})
+        data["codex"]["accounts"][1].update({"week": 80, "extra_usage": False})
+        q["codex"]["accounts"] = [{**a, "state": sources.status(a, now)} for a in data["codex"]["accounts"]]
+        q["codex"]["state"] = "有效"
+        chain, _ = router.chain(role="default", size="small", q=q, now=now)
+        codex = [c for c in chain if c["pool"] == "codex"]
+        self.assertTrue(codex)
+        self.assertEqual(codex[0]["account"], "cx-pro")
+        self.assertTrue(codex[0]["needs_switch"])
+        self.assertEqual(codex[0]["account_active"], False)
+
+    def test_route_stale_antigravity_account_is_switchable_candidate(self):
+        import time as _t
+
+        now = int(_t.time())
+        data = sources.account_rows(account_payload(now=now))
+        q = snapshot(codex=row(0))
+        for key in ("agy", "third"):
+            accts = [{**a, "state": sources.status(a, now)} for a in data[key]["accounts"]]
+            q[key] = {"accounts": accts, "active": data[key]["active"], "state": "有效"}
+        chain, _ = router.chain(role="bot", size="medium", q=q, now=now)
+        third = [c for c in chain if c["pool"] == "third"]
+        # active bshkxa 3p weekly 4% remaining qualifies for bots
+        self.assertTrue(third)
+        self.assertEqual(third[0]["account"], "agy-b")
+        self.assertFalse(third[0]["needs_switch"])
+        # qq account's old 3p reading (96% remaining) is a switchable fallback
+        self.assertTrue(any(c["account"] == "agy-a" and c["needs_switch"] and c["stale"] for c in third))
+        # gemini pool: active is 0%, qq 1% (<=1) -> nothing usable
+        agy = [c for c in chain if c["pool"] == "agy"]
+        self.assertEqual(agy, [])
+
+    def test_extra_usage_and_switch_warnings(self):
+        import time as _t
+
+        now = int(_t.time())
+        data = sources.account_rows(account_payload(now=now))
+        q = snapshot()
+        accts = [{**a, "state": sources.status(a, now)} for a in data["codex"]["accounts"]]
+        accts[0]["week"] = 0
+        accts[1]["week"] = 80
+        q["codex"] = {**accts[1], "accounts": accts, "active": "system"}
+        chain, _ = router.chain(role="default", size="small", q=q, now=now)
+        codex = [c for c in chain if c["pool"] == "codex"][0]
+        self.assertTrue(any("extraUsage" in w for w in codex["warnings"]))
+        self.assertTrue(any("切换账号" in w for w in codex["warnings"]))
+
+    def test_guard_switches_account_before_bot_set(self):
+        import tempfile
+        import time as _t
+        from unittest import mock
+
+        import guard
+
+        now = int(_t.time())
+        data = sources.account_rows(account_payload(now=now))
+        q = snapshot(codex=row(0), agy=row(0), third=row(0))
+        accts = [{**a, "state": sources.status(a, now)} for a in data["codex"]["accounts"]]
+        accts[0]["week"] = 0
+        accts[1]["week"] = 80
+        q["codex"] = {**accts[1], "accounts": accts, "active": "system"}
+        notice = {
+            "id": "msg_notice3", "type": "status", "subject": "Re: 干活",
+            "body": "质量与独立验收's turn failed: Codex couldn't use gpt-6-luna. Pick another model and send again. It ended without answering your handoff.",
+            "created_at": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(now + 5)),
+        }
+        full = {**notice, "payload": '{"aboutRequest":"msg_orig3"}', "thread_id": "msg_orig3"}
+        orig = {"id": "msg_orig3", "type": "handoff", "subject": "干活", "body": "请处理"}
+        calls = []
+
+        def fake_orca(*args):
+            calls.append(tuple(args))
+            if args[:2] == ("orchestration", "inbox"):
+                if "--id" in args:
+                    mid = args[args.index("--id") + 1]
+                    return {"result": {"messages": [full if mid == "msg_notice3" else orig]}}
+            return {"result": {}}
+
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(guard, "ROOT", Path(d)), \
+             mock.patch.object(guard, "orca", fake_orca), \
+             mock.patch.object(guard, "inbox", lambda limit=200: [notice]), \
+             mock.patch.object(guard, "bots", lambda: {"质量与独立验收": {"name": "质量与独立验收", "agent": "codex"}}), \
+             mock.patch.object(guard.store, "states", lambda root=None: q):
+            rc = guard.main(["--apply", "--quiet"])
+            self.assertEqual(rc, 0)
+            state = json.loads((Path(d) / "guard-state.json").read_text())
+        seq = [c[:2] for c in calls if c[:2] in (("account", "select"), ("bot", "set"), ("orchestration", "send"))]
+        self.assertEqual(seq[0], ("account", "select"))
+        self.assertIn(("bot", "set"), seq)
+        sel = [c for c in calls if c[:2] == ("account", "select")][0]
+        self.assertEqual(sel[sel.index("--agent") + 1], "codex")
+        self.assertEqual(sel[sel.index("--account") + 1], "cx-pro")
+        self.assertEqual(state["handled"]["msg_notice3"]["account"], "cx-pro")
+
+    def test_main_quota_prints_per_account_lines(self):
+        import io
+        import tempfile
+        import time as _t
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        import main as m
+
+        now = int(_t.time())
+        data = sources.account_rows(account_payload(now=now))
+        q = snapshot()
+        for key in ("codex", "agy", "third"):
+            accts = [{**a, "state": sources.status(a, now)} for a in data[key]["accounts"]]
+            summary = {**accts[0], "accounts": accts, "active": data[key]["active"]}
+            summary["state"] = sources.status(summary, now)
+            q[key] = summary
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "ROOT", Path(d)), \
+             mock.patch.object(m.store, "states", lambda root=None: q):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = m.main(["quota", "--cached"])
+        self.assertEqual(rc, 0)
+        text = buf.getvalue()
+        self.assertIn("月余 26.00%", text)
+        self.assertIn("Personal (Pro)", text)
+        self.assertIn("extraUsage 已开启", text)
+        self.assertIn("bshkxa@gmail.com", text)
+        self.assertIn("未激活", text)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,8 @@ Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 | `main.py` | `agentos quota | route | feedback` CLI (exec'd by `agentos.py`) |
 | `run.py` | `agentos-model-run` (fallback runner) |
 | `guard.py` | `agentos-model-guard` (bot turn-failure switch + resend) |
-| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 23 tests) |
+| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 36 tests) |
+| `accounts.py` | `orca account select` wrapper: switch the Orca-selected account of an agent when a candidate needs a different account |
 
 ## Rules
 
@@ -46,6 +47,23 @@ Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 - Review excludes the author's vendor (`codex`→openai, `agy`→google, `omp`→deepseek,
   `claude`→anthropic).
 - Model lists per pool live in `route.POOLS`; failed models are excluded by name.
+- Accounts (2027-01-01): codex and antigravity read per-account quota from
+  `orca account list --json`.
+  - Codex has two accounts: the system sign-in (currently a free plan, monthly
+    window) and the Orca-managed Pro account (weekly window). The window label
+    follows `windowMinutes` (>= 40000 min = month). The Pro account's `extraUsage`
+    is a paid top-up and is never used; its presence is only a warning.
+  - Antigravity has several signed-in accounts that switch among themselves
+    (`orca account select --agent antigravity --account <id>`; there is no
+    `system` default). Only the active account's reading is fresh; inactive
+    accounts keep their last reading and are marked `未激活（旧读数）`. An inactive
+    account is only trusted conservatively: a window whose reset time has already
+    passed counts as full again, and the last reading must be under 7 days old.
+  - Routing emits one candidate per account (fields `account`, `account_label`,
+    `account_active`, `needs_switch`, `stale`, `window`, `plan`); active accounts
+    come first. `run.py` and `guard.py` call `orca account select` when the chosen
+    candidate is on a non-active account (codex managed account also sets
+    `CODEX_HOME` for the child process).
 
 ## Install
 

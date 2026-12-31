@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import accounts  # noqa: E402
 import route as router  # noqa: E402
 import store  # noqa: E402
 
@@ -105,8 +106,21 @@ def main(argv=None):
             AGENTOS_POOL=cand["pool"],
             AGENTOS_ROUTE_ROLE=args.role,
         )
+        if cand.get("account"):
+            env["AGENTOS_ACCOUNT"] = str(cand["account"])
+        accounts.child_env(cand, env)
         if args.dry_run:
-            print(json.dumps({"hop": hop, "argv": argv2, "candidate": cand}, ensure_ascii=False))
+            out = {"hop": hop, "argv": argv2, "candidate": cand}
+            if cand.get("needs_switch"):
+                out["switch"] = {"agent": cand["agent"], "account": cand.get("account")}
+            print(json.dumps(out, ensure_ascii=False))
+            continue
+        if not accounts.ensure(cand):
+            sys.stderr.write(f"account switch failed: {cand.get('agent')}/{cand.get('account')}\n")
+            tried.append({"pool": cand["pool"], "model": cand["model"], "failure_class": "account_switch",
+                          "exit_code": None, "seconds": 0.0})
+            if hop + 1 >= len(chain) or hop >= args.max_hops:
+                break
             continue
         started = time.time()
         proc = subprocess.run(argv2, env=env, capture_output=True, text=True)

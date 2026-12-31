@@ -32,10 +32,22 @@ def _state_label(row):
         return state
     parts = []
     if row.get("week") is not None:
-        parts.append(f"周余 {row['week']:.2f}%")
+        word = "月余" if row.get("window") == "month" else "周余"
+        parts.append(f"{word} {row['week']:.2f}%")
     if row.get("short") is not None:
         parts.append(f"5h 余 {row['short']:.2f}%")
+    if row.get("extra_usage"):
+        parts.append("⚠ extraUsage 已开启（付费，严禁使用）")
     return " · ".join(parts) or "有效"
+
+
+def _account_label(row):
+    state = row.get("state", "缺少读数")
+    if state == "有效":
+        return _state_label(row)
+    if row.get("week") is None:
+        return state
+    return f"{state}（上次 {_state_label({**row, 'state': '有效'})}）"
 
 
 def cmd_quota(args):
@@ -95,6 +107,14 @@ def cmd_quota(args):
     }
     for k in store.KEYS:
         row = q.get(k, {})
+        accts = row.get("accounts")
+        if k in ("codex", "agy", "third") and isinstance(accts, list) and accts:
+            for a in accts:
+                mark = "当前" if a.get("active") else "未激活"
+                name = a.get("label") if k == "codex" else a.get("email")
+                head = f"{labels.get(k, k)} · {name or a.get('id')}（{mark}）"
+                print(f"{head:<44} {_account_label(a)}")
+            continue
         print(f"{labels.get(k, k):<16} {_state_label(row)}")
     return 0
 
@@ -151,7 +171,10 @@ def cmd_route(args):
             now=int(time.time()),
         )
         if chain:
-            status, reason = "ok", f"首选 {chain[0]['pool']} · {chain[0]['model']}"
+            head = chain[0]
+            who = f" · {head['account_label']}" if head.get("account") else ""
+            sw = "（需切换账号）" if head.get("needs_switch") else ""
+            status, reason = "ok", f"首选 {head['pool']} · {head['model']}{who}{sw}"
         else:
             status, reason = "wait", "没有符合角色、额度与回避约束的可用池"
 
@@ -188,7 +211,10 @@ def cmd_route(args):
     else:
         print(f"route #{rid} · {kind}/{role}/{size} · {status} · {reason}")
         for c in chain:
-            print(f"  {c['rank']}. {c['pool']:<6} {c['model']}  effort={c['effort']}  周余预估 {c['projected_week']}%")
+            acct = ""
+            if c.get("account"):
+                acct = f" [{c.get('account_label')}{'·需切换' if c.get('needs_switch') else ''}]"
+            print(f"  {c['rank']}. {c['pool']:<6} {c['model']}{acct}  effort={c['effort']}  周余预估 {c['projected_week']}%")
         for k, v in blocked.items():
             print(f"  ✗ {k}: {v}")
     return 0
