@@ -6,6 +6,10 @@ and record feedback. It never dispatches or spends anything.
 
 import argparse
 import json
+import math
+import os
+import secrets
+import stat
 import sys
 import time
 from pathlib import Path
@@ -62,6 +66,21 @@ def _account_label(row):
     return f"{state}（上次 {_state_label({**row, 'state': '有效'})}）"
 
 
+def public_quota(row):
+    # states() derives state from a closed list. Never forward raw cache entries.
+    result = {"state": row["state"]}
+    for name in ("week", "short", "reset", "short_reset", "at", "ttl"):
+        value = row.get(name)
+        if type(value) in (int, float) and 0 <= value <= 1e12 and math.isfinite(value):
+            result[name] = value
+    for name in ("active", "authenticated", "extra_usage", "wallet_enabled"):
+        if type(row.get(name)) is bool:
+            result[name] = row[name]
+    if row.get("window") in ("month", "week"):
+        result["window"] = row["window"]
+    return result
+
+
 def cmd_quota(args):
     conf = _conf()
     if getattr(args, "pause", False):
@@ -108,6 +127,14 @@ def cmd_quota(args):
             except OSError:
                 return 1
         return 0
+    display = {}
+    for pool in store.KEYS:
+        if pool in q:
+            row = q[pool]
+            display[pool] = public_quota(row)
+            if isinstance(row.get("accounts"), list):
+                display[pool]["accounts"] = [public_quota(a) for a in row["accounts"]]
+    q = display
     if args.json:
         print(json.dumps({"mode": "observe", "at": int(time.time()), "quota": q}, ensure_ascii=False))
         return 0
@@ -127,10 +154,9 @@ def cmd_quota(args):
         row = q.get(k, {})
         accts = row.get("accounts")
         if k in ("codex", "agy", "third") and isinstance(accts, list) and accts:
-            for a in accts:
+            for index, a in enumerate(accts, 1):
                 mark = "当前" if a.get("active") else "未激活"
-                name = a.get("label") if k == "codex" else a.get("email")
-                head = f"{labels.get(k, k)} · {name or a.get('id')}（{mark}）"
+                head = f"{labels.get(k, k)} · #{index}（{mark}）"
                 print(f"{head:<44} {_account_label(a)}")
             continue
         print(f"{labels.get(k, k):<16} {_state_label(row)}")
@@ -220,8 +246,11 @@ def cmd_route(args):
     reason = (
         f"首选 {chain[0]['pool']} · {chain[0]['model']}" if status == "ok" else "没有符合全部约束的可用池"
     )
-    rid = router.next_route_id(ROOT)
+    # Cache reads never allocate a persistent sequence or an execution receipt.
+    ephemeral = args.cached or ledger.frozen(ROOT)
+    rid = secrets.randbelow(2**53 - 1) + 1 if ephemeral else router.next_route_id(ROOT)
     result = observation(args, locks, chain, blocked, status, reason, rid, mode, target)
+    result["route_id_scope"] = "ephemeral_preview" if ephemeral else "observation"
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
@@ -317,29 +346,36 @@ def observation(args, locks, chain, blocked, status, reason, rid, mode, target):
 
 
 def cmd_feedback(args):
+    if args.rest or args.result not in (
+        "ok",
+        "passed",
+        "failed",
+        "partial",
+        "blocked",
+        "simulation",
+        "unknown",
+    ):
+        return 2
     rec = {
         "at": int(time.time()),
-        "project": args.project,
-        "task": args.task,
+        "subject": ledger.digest([args.project, args.task]),
+        "result": args.result,
     }
-    rest = list(args.rest or [])
-    fields = {}
-    i = 0
-    while i < len(rest):
-        token = rest[i]
-        if token.startswith("--"):
-            key = token[2:].replace("-", "_")
-            if i + 1 < len(rest) and not rest[i + 1].startswith("--"):
-                fields[key] = rest[i + 1]
-                i += 2
-                continue
-            fields[key] = True
-        i += 1
-    rec.update(fields)
-    rec["rest"] = rest
     path = ledger.local(ROOT, "outcomes.jsonl")
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+                or info.st_mode & 0o077
+            ):
+                return 2
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        return 2
     return 0
 
 
@@ -375,6 +411,7 @@ def parser():
     r.add_argument("task", nargs="?")
 
     f = sub.add_parser("feedback", allow_abbrev=False)
+    f.add_argument("--result", default="unknown")
     f.add_argument("project", nargs="?")
     f.add_argument("task", nargs="?")
     return p
@@ -382,16 +419,14 @@ def parser():
 
 def main(argv=None):
     args, rest = parser().parse_known_args(argv)
+    tokens = sys.argv[1:] if argv is None else argv
     if args.cmd == "route":
-        # argparse normally lets a repeated pin overwrite an earlier lock.
-        tokens = sys.argv[1:] if argv is None else argv
-        flags = [
-            s.split("=")[0] for s in tokens if s.startswith("--") and s.split("=")[0] != "--exclude-vendor"
-        ]
         counts = sum(s == "--count" or s.startswith(("--count=", "-n")) for s in tokens)
-        if counts > 1 or len(flags) != len(set(flags)):
+        if counts > 1 or router.repeated_flags(tokens) or args.refresh and args.cached:
             rest.append("duplicate")
     if args.cmd == "feedback":
+        if router.repeated_flags(tokens):
+            return 2
         args.rest = rest
         return cmd_feedback(args)
     if args.cmd == "quota":

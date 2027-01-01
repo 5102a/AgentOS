@@ -67,6 +67,12 @@ class Locks:
         )
 
 
+def repeated_flags(tokens):
+    flags = [s.split("=")[0] for s in tokens if s.startswith("--")]
+    singles = [f for f in flags if f != "--exclude-vendor"]
+    return len(singles) != len(set(singles))
+
+
 def add_locks(p):
     p.add_argument("--role", choices=ROLES)
     p.add_argument("--size", choices=COST)
@@ -153,6 +159,22 @@ def _members(pool, row, locks, est):
                 a.get("official_subscription") is True
                 and a.get("api_helper") is False
                 and a.get("endpoint_override") is False
+                and all(
+                    item.get("api_key", False) is False
+                    and item.get("proxy", False) is False
+                    and item.get("no_overage", True) is True
+                    and item.get("official_subscription", True) is True
+                    and item.get("api_helper", False) is False
+                    and item.get("endpoint_override", False) is False
+                    and item.get("funding", "subscription") == "subscription"
+                    and item.get("source", "native") == "native"
+                    and item.get("supplier", "anthropic") == "anthropic"
+                    and item.get("entitlement", "subscription") == "subscription"
+                    and item.get("simulated", False) is False
+                    and item.get("gateway") is None
+                    and not any(k in item for k in ("apiKeyHelper", "apiKey", "baseUrl", "endpoint"))
+                    for item in (row, a)
+                )
             ):
                 continue
             if a.get("funding", "subscription") != "subscription":

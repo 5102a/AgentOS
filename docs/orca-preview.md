@@ -6,6 +6,8 @@
 
 ## 接口与信任边界
 
+空候选以 `selection.status=wait`、`count=0`、非零缺口、空 `selected` 与空 `planning.ranked` 表示。目标席数仍须为正。`route_id_scope=ephemeral_preview` 是缓存或冻结预览的临时序号，不能作为请求键、执行凭据或对账回执。
+
 在仓库根目录用 Python 3 标准库导入。函数不读时钟、环境、文件或网络，不执行命令或修改输入。Orca 是独立的手动编排入口，禁止作为第六个执行端登记、探测或加入路由候选。协调入口登记不参与预览。
 
 ```python
@@ -169,6 +171,8 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 ### Claude Code 原生单席
 
 仅允许 `claude-opus-5-5` 和 `claude-sonnet-5-5` 搭配 `high`。两个字段分别透传。原生席位的 agent、client 和 pool 均为 `claude`，vendor 和 supplier 均为 `anthropic`，source 为 `native`，funding 和 entitlement 均为 `subscription`，simulated 为 false。拒绝网关、冲突的认证来源和风险警告。
+
+目录可以同时包含多个客户端和型号。每条都要通过独立的格式和有效期检查。仅当前选中的型号与强度需要匹配本席位的账号及完整有效窗口。顶层选项与席位之间的身份或订阅冲突会阻断预览。
 
 目录中对应的这一对必须另有 `native` 对象。可信宿主独立核验活动身份、官方订阅、禁超额、无 API key、helper、代理或端点覆盖后，按输入 Schema 填写显式布尔值、与席位相同的脱敏 `account_tag` 和覆盖当前时刻且不早于所选席位失效的 Unix 秒窗口 `[at, until)`。缺任何一项就等待。观察数据不进入输出。此函数只核对参数一致性，不采集订阅状态、不鉴别证明真伪。安装了客户端、目录列出型号或命令行解析成功，均不能证明本次使用官方订阅。独立评审的作者类型范围保持原样。
 

@@ -32,6 +32,25 @@ class SchemaTests(unittest.TestCase):
         cls.request = validator("input")
         cls.response = validator("output")
 
+    def test_zero_count_only_describes_empty_wait(self):
+        req = example()
+        _, selection, planning, *_ = fields(req)
+        selection.update(count=0, status="wait", shortfall=1, selected=[])
+        planning.update(
+            ranked=[],
+            status="incompatible",
+            admission_status="wait",
+            shortfall=1,
+            admission_shortfall=1,
+        )
+        self.request.validate(req)
+        self.assertIsNone(preview(**req)["candidate"])
+        for changes in ({"status": "ok"}, {"shortfall": 0}, {"selected": [{"parts": []}]}):
+            previous = selection.copy()
+            selection.update(changes)
+            self.assertFalse(self.request.is_valid(req))
+            selection.update(previous)
+
     def test_native_claude_catalog(self):
         for model in THIRD_PARTY:
             req = native_claude(model)

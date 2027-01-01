@@ -9,6 +9,23 @@ and `python3 -IB test_review.py -v` from the checkout.
 Each case uses a fresh temporary directory. The CLI uses its installation
 directory for private state. Keep it outside source control.
 
+## Local records
+
+Cached route queries and dry runs need no state writes. A cache miss returns
+wait. A cached or frozen route uses a temporary positive identifier with
+`route_id_scope=ephemeral_preview`. A persistent observation uses
+`route_id_scope=observation`. Neither is a request ID, receipt or authorization.
+An empty wait has count zero and no selected seats. A successful selection
+still requires a positive count. Run and guard reject duplicate single-value
+options and never dispatch in cached mode. Explicit quota maintenance actions
+such as tick and pause still update their own local state.
+
+Quota output projects numeric windows, fixed status labels and flags. Account
+ordinals are display-only. Keep the raw operator cache private. Feedback records
+a timestamp, a digest of the project/task pair and a result enum. Omit the
+result for `unknown` or use `--result` with `ok`, `passed`, `failed`, `partial`,
+`blocked`, `simulation` or `unknown`. Unsupported fields are rejected.
+
 ## Selection
 
 `python3 -IB main.py route --cached --client codex --effort high --json`

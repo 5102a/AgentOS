@@ -6,3 +6,16 @@ __pycache__/
 opendesign/
 paused
 .tmp-*
+coordinator_port.py
+.egress.lock
+.stop-*
+.send-*
+v2-paused
+.installed
+orca
+advisor-v2/
+.stage-*/
+.retired-*/
+.pre-fence-*/
+*.claim
+*.bak

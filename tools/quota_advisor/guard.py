@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import execution
 import ledger
+import route
 
 
 def resume(root, permit, previous, request, step, port):
@@ -27,7 +28,10 @@ def main(argv=None):
     p.add_argument("--generation", type=int)
     p.add_argument("--step")
     p.add_argument("--action", choices=("resume", "retry", "reconcile", "stop"))
-    args = p.parse_args(argv)
+    tokens = sys.argv[1:] if argv is None else argv
+    args = p.parse_args(tokens)
+    if route.repeated_flags(tokens) or args.cached and args.apply:
+        return 2
     if args.apply and args.action and not args.all and execution.token(args.task_key):
         try:
             if args.action == "stop":

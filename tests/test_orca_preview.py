@@ -195,6 +195,24 @@ class PreviewTests(unittest.TestCase):
         case["verified_catalog"][0].update(effort="max", provider_effort="max")
         self.check(case)
 
+    def test_mixed_catalog_matches_only_selected_identity(self):
+        other = native_claude(THIRD_PARTY[1])["verified_catalog"][0]
+        other["native"]["account_tag"] = "b" * 64
+        for case in (example(), native_claude()):
+            case["verified_catalog"].append(other)
+            self.check(case, True)
+        for key, value in (
+            ("official_subscription", False),
+            ("no_overage", False),
+            ("vendor", "google"),
+            ("source", "third"),
+            ("account_tag", "b" * 64),
+            ("authenticated", False),
+        ):
+            case = native_claude()
+            fields(case)[3][key] = value
+            self.check(case)
+
     def test_observe_authorization_and_exact_text(self):
         for blockers in ([], *([b] for b in ADVISORY), list(ADVISORY), list(reversed(ADVISORY))):
             case = example()

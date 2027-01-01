@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import sqlite3
 import sys
 import time
@@ -565,6 +566,68 @@ class Review(unittest.TestCase):
             self.assertFalse(ledger.pause(self.root, False))
         self.assertTrue(ledger.pause(self.root, True))
 
+    def test_claude_conflicts_at_either_cache_level(self):
+        base = self.q["claude"]
+        for key, value in (
+            ("api_key", True),
+            ("proxy", True),
+            ("no_overage", False),
+            ("apiKeyHelper", "fixture"),
+            ("gateway", "other"),
+            ("source", "third"),
+        ):
+            for level in ("account", "summary"):
+                account = dict(base)
+                row = dict(base, active=base["id"], accounts=[account])
+                (account if level == "account" else row)[key] = value
+                store.save(self.root / "quota.json", {"claude": row})
+                rc, result = self.cli("--client", "claude", "--effort", "high")
+                self.assertEqual((rc, result["chain"]), (2, []))
+
+    def test_cached_preview_without_state_never_allocates(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        with patch.object(main, "ROOT", empty), patch.object(run, "ROOT", empty):
+            rc, result = self.cli("--type", "build", "--client", "codex")
+            self.assertEqual((rc, result["status"], result["selection"]["count"]), (2, "wait", 0))
+            self.assertEqual(result["selection"]["selected"], [])
+            self.assertEqual(result["route_id_scope"], "ephemeral_preview")
+            self.assertFalse(result["execution_allowed"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(run.main(["--cached", "--dry-run"]), 2)
+                self.assertEqual(main.main(["quota", "--cached", "--json"]), 0)
+        self.assertEqual(list(empty.iterdir()), [])
+
+    def test_quota_and_feedback_do_not_expose_identity(self):
+        private = "private-test-field"
+        row = dict(self.q["codex"], label=private, email=private, id=private, raw=private)
+        store.save(
+            self.root / "quota.json", {"codex": dict(row, active=private, accounts=[row]), private: row}
+        )
+        for flags in ([], ["--json"]):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main.main(["quota", "--cached", *flags]), 0)
+            self.assertNotIn(private, out.getvalue())
+            if flags:
+                self.assertEqual(json.loads(out.getvalue())["quota"]["codex"]["week"], row["week"])
+        args = ["feedback", private, private]
+        path = self.root / "outcomes.jsonl"
+        for flags in (
+            ["--note", private],
+            ["--result", private],
+            ["--result", "ok", "--result", "failed"],
+        ):
+            self.assertEqual(main.main([*args, *flags]), 2)
+        self.assertFalse(path.exists())
+        self.assertEqual(main.main([*args, "--result", "simulation"]), 0)
+        self.assertNotIn(private, path.read_text())
+        self.assertEqual(set(json.loads(path.read_text())), {"at", "subject", "result"})
+        saved = path.rename(self.root / "saved")
+        original = saved.read_bytes()
+        path.symlink_to(saved)
+        self.assertEqual(main.main(args), 2)
+        self.assertEqual(saved.read_bytes(), original)
+
     def test_controller_cli_and_no_implicit_dispatch(self):
         self.enterContext(patch.object(guard, "ROOT", self.root))
         adapter = self.root / "coordinator_port.py"
@@ -590,6 +653,19 @@ class Review(unittest.TestCase):
                 "--request-id",
                 "r1",
             ]
+            with patch.object(ex, "controller", side_effect=AssertionError("must not load port")):
+                for flags in (
+                    ["--cached"],
+                    ["--effort=low"],
+                    ["--task-key", "other"],
+                    ["--request-id", "other"],
+                ):
+                    self.assertEqual(run.main([*flags, *args]), 2)
+                for flags in (["--cached"], ["--action", "retry"]):
+                    self.assertEqual(
+                        guard.main([*flags, "--apply", "--action", "resume", "--task-key", "task"]), 2
+                    )
+            self.assertFalse((self.root / ledger.NAME).exists())
             self.assertEqual(run.main(args), 0)
             more = ["--apply", "--task-key", self.p.task_id, "--generation", "1"]
             self.assertEqual(guard.main([*more, "--action", "reconcile", "--request-id", "r1"]), 0)

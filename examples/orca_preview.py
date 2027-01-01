@@ -127,7 +127,7 @@ def _group(group):
     }
 
 
-def _native_claude(proof, now, until, part, rank):
+def _native_claude(proof, now, until, seats):
     """Require a separate, current host observation for this exact native identity."""
     flags = {
         "official_subscription": True,
@@ -147,7 +147,8 @@ def _native_claude(proof, now, until, part, rank):
         or not re.fullmatch("[0-9a-f]{64}", tag)
         or _time(proof["at"]) is None
         or _time(proof["until"]) is None
-        or not proof["at"] <= now < until <= proof["until"]
+        or not proof["at"] <= now < proof["until"]
+        or (seats and until > proof["until"])
     ):
         return False
     return all(
@@ -161,7 +162,7 @@ def _native_claude(proof, now, until, part, rank):
         and row.get("simulated") is False
         and not row.get("warnings")
         and all(row.get(k, v) is v for k, v in flags.items())
-        for row in (part, rank)
+        for row in seats
     )
 
 
@@ -178,9 +179,11 @@ def _catalog_match(model, effort, catalog, now, until, part, rank):
             or any(type(row[k]) is not str for k in keys)
             or (
                 native
-                and (
-                    row["model"] != model
-                    or not _native_claude(_object(row["native"]), now, until, part, rank)
+                and not _native_claude(
+                    _object(row["native"]),
+                    now,
+                    until,
+                    (part, rank) if (row["model"], row["effort"]) == (model, effort) else (),
                 )
             )
         ):
@@ -224,6 +227,35 @@ def _single(route, expected, catalog, hard, now):
         for row in (route, selection, planning, plan, part, rank)
     ):
         hard.append("policy")
+
+    if binding is CLAUDE:
+        identity = (
+            "client",
+            "agent",
+            "model",
+            "effort",
+            "vendor",
+            "pool",
+            "source",
+            "supplier",
+            "account_tag",
+            "resource",
+            "entitlement",
+            "funding",
+            "simulated",
+        )
+        if (
+            any(
+                k in plan and (plan[k] != part.get(k) or type(plan[k]) is not type(part.get(k)))
+                for k in identity
+            )
+            or any(
+                plan.get(k, True) is not True
+                for k in ("official_subscription", "authenticated", "active", "no_overage")
+            )
+            or plan.get("warnings")
+        ):
+            hard.append("seat_mismatch")
 
     # planning.advice copies these fields from each screened part.
     shared = (

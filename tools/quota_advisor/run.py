@@ -29,8 +29,9 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--cached", action="store_true")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
-    args = p.parse_args(argv)
-    if ledger.frozen(ROOT):
+    tokens = sys.argv[1:] if argv is None else argv
+    args = p.parse_args(tokens)
+    if ledger.frozen(ROOT) or route.repeated_flags(tokens) or args.cached and not args.dry_run:
         return 2
     if args.request_id and not args.dry_run and not args.cmd:
         try:

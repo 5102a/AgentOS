@@ -138,9 +138,14 @@
     "selection": {
       "type": "object",
       "required": ["mode", "count", "status", "shortfall", "selected", "planning"],
+      "if": {"properties": {"count": {"const": 0}}},
+      "then": {"properties": {
+        "status": {"const": "wait"}, "selected": {"maxItems": 0}, "shortfall": {"minimum": 1},
+        "planning": {"properties": {"ranked": {"maxItems": 0}, "admission_status": {"const": "wait"}}}
+      }},
       "properties": {
         "mode": {"$ref": "#/$defs/mode"},
-        "count": {"$ref": "#/$defs/target"},
+        "count": {"type": "integer", "minimum": 0, "maximum": 7},
         "status": {"$ref": "#/$defs/status"},
         "shortfall": {"$ref": "#/$defs/gap"},
         "until": {"$ref": "#/$defs/time"},
