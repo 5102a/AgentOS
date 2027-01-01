@@ -37,7 +37,7 @@ def _state_label(row):
     if row.get("short") is not None:
         parts.append(f"5h 余 {row['short']:.2f}%")
     if row.get("extra_usage"):
-        parts.append("⚠ extraUsage 已开启（付费，严禁使用）")
+        parts.append("extraUsage 已开启（套餐内额度可用，不跨付费溢出）")
     return " · ".join(parts) or "有效"
 
 
@@ -154,8 +154,7 @@ def cmd_route(args):
                 kind = "build"
     role = args.role or router.TYPE_ROLE.get(kind, "default")
     size = args.size or "medium"
-    author = args.author
-    harness = args.harness or args.require
+    pin = args.harness if args.harness and args.harness != "auto" else args.require
 
     if kind in ("local", "media", "decision", "hold"):
         chain, blocked = [], {kind: "该类型不走模型路由（本地/媒体/判断/需人工确认）"}
@@ -164,12 +163,24 @@ def cmd_route(args):
         chain, blocked = router.chain(
             role=role,
             size=size,
-            author=author,
             exclude_model=getattr(args, "exclude_model", None),
-            harness=harness,
+            harness=args.harness,
+            require=args.require,
             q=q,
             now=int(time.time()),
         )
+        if not chain and pin:
+            # A pinned harness/pool with no quota must not turn into a wait:
+            # fall back to the full chain and say so on every candidate.
+            chain, blocked = router.chain(
+                role=role,
+                size=size,
+                    exclude_model=getattr(args, "exclude_model", None),
+                q=q,
+                now=int(time.time()),
+            )
+            for c in chain:
+                c["warnings"] = (c.get("warnings") or []) + [f"指定 {pin} 无可用，已放宽到全池"]
         if chain:
             head = chain[0]
             who = f" · {head['account_label']}" if head.get("account") else ""
@@ -179,6 +190,10 @@ def cmd_route(args):
             status, reason = "wait", "没有符合角色、额度与回避约束的可用池"
 
     rid = router.next_route_id(ROOT)
+    # status=ok means the chain is dispatchable (paid overflow is never entered);
+    # status=wait means there is no eligible pool right now. This call itself only
+    # reads quota and never dispatches.
+    allowed = status == "ok"
     result = {
         "schema": "agentos.route/v1",
         "mode": "observe",
@@ -191,7 +206,7 @@ def cmd_route(args):
         "reason": reason,
         "chain": chain,
         "blocked": blocked,
-        "execution_allowed": False,
+        "execution_allowed": allowed,
         "selection": {
             "status": status,
             "reason": reason,
@@ -201,7 +216,7 @@ def cmd_route(args):
             "planning": {
                 "status": status,
                 "ranked": chain,
-                "execution_allowed": False,
+                "execution_allowed": allowed,
                 "reason": reason,
             },
         },
@@ -266,7 +281,7 @@ def parser():
     r.add_argument("--size", choices=["small", "medium", "large"])
     r.add_argument("--role", choices=router.ROLES)
     r.add_argument("--focus")
-    r.add_argument("--author", choices=["codex", "agy", "omp", "claude"])
+    r.add_argument("--author", choices=["codex", "agy", "omp", "claude"], help="已弃用：原厂回避已删除，参数保留仅为兼容")
     r.add_argument("--model")
     r.add_argument("--effort")
     r.add_argument("--require", choices=["codex", "agy", "omp"])

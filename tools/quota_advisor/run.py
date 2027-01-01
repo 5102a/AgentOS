@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agentos-model-run — run a command on the first available candidate model.
 
-  agentos-model-run --role default [--harness auto] [--author codex] [--size small]
+  agentos-model-run --role default [--harness auto] [--size small]
                     [--max-hops 2] -- <cmd ... {model} {effort} {agent} ...>
 
 Placeholders {model}, {effort}, {agent}, {harness}, {pool} in argv are replaced
@@ -58,7 +58,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="agentos-model-run")
     p.add_argument("--role", default="default", choices=router.ROLES)
     p.add_argument("--harness", default="auto")
-    p.add_argument("--author")
+    p.add_argument("--author", help="已弃用：原厂回避已删除，参数保留仅为兼容")
     p.add_argument("--size", default="medium", choices=["small", "medium", "large"])
     p.add_argument("--task-key", default="")
     p.add_argument("--max-hops", type=int, default=2)
@@ -80,7 +80,7 @@ def main(argv=None):
             pass
     q = store.states(ROOT)
     harness = None if args.harness in (None, "", "auto") else args.harness
-    chain, blocked = router.chain(role=args.role, size=args.size, author=args.author, harness=harness, q=q)
+    chain, blocked = router.chain(role=args.role, size=args.size, harness=harness, q=q)
     if not chain:
         print("没有可用候选：" + json.dumps(blocked, ensure_ascii=False), file=sys.stderr)
         return 2

@@ -12,7 +12,16 @@ Three capabilities only:
    Orca's orchestration inbox for two kinds of notices:
    - bot turn failures ("<bot>'s turn failed: ... couldn't use <model>" / "hit its usage
      limit" / provider 404/429/5xx): switch the bot with `orca bot set` and resend the
-     unanswered message (max 3 switches per original message);
+     unanswered message into a NEW chat (`--chat new`); candidates already tried for the
+     bot within the last hour are excluded (`bot_tried`);
+   - silent bot turn failures (chat settled on outcome=failure without a notice, newer
+     than `chat_since`): same hand-off into a new chat from the full original request
+     (read from the Orca session journal, not the 200-char `lastAsked`), then close the
+     stalled non-Home chat;
+   - worker usage limits ("Worker hit its usage limit"): never wait for `continuesAt` —
+     fence the old dispatch (`worker-stop`), exclude the exhausted account / pool /
+     model and start the next candidate at once; quota hops are bounded by candidate
+     exclusion, not by the retry cap;
    - worker failures ("Worker stopped on an error without reporting"): only model/provider
      failures are retried; `worker-show` must prove the attempt exited (live-but-idle
      workers on the dead model are stopped first); retry via
@@ -28,45 +37,37 @@ Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 | `sources.py` | read-only probes (codex app-server RPC, `agy usage --json`, router balance) and window status |
 | `opendesign_billing.py` | reads `opendesign/vela` previews for go02–go05 and omp |
 | `store.py` | quota.json snapshot: refresh stale pools, atomic save |
-| `route.py` | role → candidate chain rules (floors, cross-vendor, harness filter) |
+| `route.py` | role → candidate chain rules (no floor, extraUsage bound, stale grace, harness filter) |
 | `main.py` | `agentos quota | route | feedback` CLI (exec'd by `agentos.py`) |
 | `run.py` | `agentos-model-run` (fallback runner) |
 | `guard.py` | `agentos-model-guard` (bot turn-failure switch + resend) |
-| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 36 tests) |
+| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 43 tests) |
 | `accounts.py` | `orca account select` wrapper: switch the Orca-selected account of an agent when a candidate needs a different account |
 
-## Rules
+## Rules (2027-01-01, owner-approved)
 
-- Worker: codex → agy first; after the task estimate every applicable window must
-  stay ≥ 20% (the rest is kept for bots). If none qualifies, unlimited pools
-  (go02–go05 sorted by nearest short reset, then omp) are used immediately. Otherwise wait.
-- Bot: codex / agy may use the reserved (< 20%) segment; third-party Claude via agy
-  (the Antigravity subscription's third-party bucket) is available to Bot and to
-  `review` seats only (same ≥ 20% worker floor for review, author vendor still
-  excluded); unlimited pools are the final fallback.
-- Unlimited pools must be `funding=coding_plan`, covered/eligible, `check=available`,
-  `task_check=ready`; `wallet_enabled=true` is only a warning, wallet billing is forbidden.
-- Review excludes the author's vendor (`codex`→openai, `agy`→google, `omp`→deepseek,
-  `claude`→anthropic).
+- **No reserved floor.** The old 20% "keep for bots" floor and the unlimited-pool
+  floors are removed: every role (worker, bot, review) may use any subscription,
+  account or unlimited pool that still has remaining quota (> 0).
+- **Paid overflow stays closed.** An account with `extraUsage` enabled qualifies only
+  while its remaining included quota covers the task estimate (`week - est > 0` and
+  `short - est * 2 > 0`); it never crosses into the paid credits. That is a
+  no-paid-overflow bound, not a reservation. `wallet_enabled=true` is only a warning;
+  wallet billing is forbidden.
+- **No wait for a named model.** A brief probe failure (expired / stale / read
+  failure) keeps the last reading for up to 30 minutes (`STALE_GRACE`) and marks the
+  candidate "读数短暂陈旧". `extraUsage` accounts stay strict on unverified readings.
+  A pinned `--harness` / `--require` with no quota falls back to the full chain with a
+  "已放宽到全池" warning. `status=wait` only for non-model kinds (local/media/
+  decision/hold) or when every pool truly has 0 remaining.
+- **Order.** Worker: codex → agy → unlimited pools (go02–go05 by nearest short reset,
+  then omp). Bot: codex / agy → third-party Claude via agy (`third`, the Antigravity
+  subscription's third-party bucket) → unlimited pools. Review: same as bot (third is
+  for bot and review only). Unlimited pools must be `funding=coding_plan`,
+  covered/eligible, `check=available`, `task_check=ready`.
+- **No author-vendor exclusion** (removed 2027-01-01): review may use the author's own
+  vendor like any other role. `--author` is accepted for compatibility and ignored.
 - Model lists per pool live in `route.POOLS`; failed models are excluded by name.
-- Accounts (2027-01-01): codex and antigravity read per-account quota from
-  `orca account list --json`.
-  - Codex has two accounts: the system sign-in (currently a free plan, monthly
-    window) and the Orca-managed Pro account (weekly window). The window label
-    follows `windowMinutes` (>= 40000 min = month). The Pro account's `extraUsage`
-    is a paid top-up and is never used; its presence is only a warning.
-  - Antigravity has several signed-in accounts that switch among themselves
-    (`orca account select --agent antigravity --account <id>`; there is no
-    `system` default). Only the active account's reading is fresh; inactive
-    accounts keep their last reading and are marked `未激活（旧读数）`. An inactive
-    account is only trusted conservatively: a window whose reset time has already
-    passed counts as full again, and the last reading must be under 7 days old.
-  - Routing emits one candidate per account (fields `account`, `account_label`,
-    `account_active`, `needs_switch`, `stale`, `window`, `plan`); active accounts
-    come first. `run.py` and `guard.py` call `orca account select` when the chosen
-    candidate is on a non-active account (codex managed account also sets
-    `CODEX_HOME` for the child process).
-
 ## Install
 
 Copy all files into `~/Library/Application Support/AgentOS/quota-advisor/` (private

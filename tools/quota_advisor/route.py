@@ -1,15 +1,19 @@
 """Role -> ordered candidate chain from the quota snapshot. Recommendation only.
 
-Rules (owner-approved, 2026-12-31):
-- Worker: subscription pools (codex, agy) first; after the per-task estimate
-  every applicable window must stay >= 20% (the rest is kept for bots).
-  When no subscription pool qualifies, unlimited zero-fee pools (go02-05, omp)
-  are used immediately. Otherwise wait.
-- Bot: codex / agy may use the reserved (<20%) segment; Claude (third, via the
-  Antigravity subscription's third-party bucket) is for bots and for independent
-  review seats only, with the same >=20% worker floor; unlimited pools remain
-  the final fallback. Review still excludes the author's vendor.
-- Cross-vendor avoidance for review: exclude the author's vendor.
+Rules (owner-approved, 2027-01-01):
+- No reserved floor. The old 20% "keep for bots" floor and the unlimited-pool
+  floors (8% / 5%) are removed: any subscription pool, account or unlimited pool
+  with remaining quota (> 0) is usable by every role.
+- Paid overflow (accounts with extraUsage enabled): only the included quota may
+  be used, never the paid credits. Such an account qualifies only when its
+  remaining included quota still covers the task estimate relation
+  (week - est > 0 and short - est * 2 > 0). This is a no-paid-overflow safety
+  bound, not a reservation.
+- Worker: subscription pools (codex, agy) first; then unlimited zero-fee pools
+  (go02-05 sorted by nearest short reset, omp). Bot: codex / agy first, then
+  Claude (third, via the Antigravity subscription's third-party bucket) for bots
+  and independent review seats only; unlimited pools remain the final fallback.
+- No author-vendor exclusion (removed 2027-01-01): every role, review included, may use any vendor.
 - No wallet billing, no paid fallback. wallet_enabled is only a warning.
 """
 
@@ -78,13 +82,6 @@ POOLS = {
     },
 }
 
-AUTHOR_VENDOR = {
-    "codex": "openai",
-    "agy": "google",
-    "omp": "deepseek",
-    "claude": "anthropic",
-}
-
 COST = {"small": 1, "medium": 4, "large": 10}
 EFFORT = {
     "smol": "low",
@@ -95,6 +92,8 @@ EFFORT = {
     "bot": "high",
 }
 ROLES = ("default", "smol", "slow", "plan", "review", "bot")
+TRANSIENT_STATES = ("读取失败 · 旧值停用", "已过期", "已到重置点")
+STALE_GRACE = 1800  # seconds a last-known reading stays usable after a probe failure
 TYPE_ROLE = {
     "review": "review",
     "architecture": "slow",
@@ -103,11 +102,6 @@ TYPE_ROLE = {
     "batch": "default",
     "plan": "plan",
 }
-WORKER_FLOOR = 20.0
-UNLIMITED_FLOOR = {"worker": 8.0, "bot": 5.0}
-SHORT_FLOOR = 5.0
-
-
 def _sub_ok(row, state, est, role):
     if state != "有效":
         return False, f"不可用（{state}）"
@@ -115,18 +109,19 @@ def _sub_ok(row, state, est, role):
     if week is None:
         return False, "无周窗口"
     short = row.get("short")
-    # Paid overflow is on: past 100% the account bills credits. Included quota is
-    # fine to use, but nobody (bots included) may run it down below the floor.
-    if role == "bot" and not row.get("extra_usage"):
-        if week <= 1:
-            return False, "周余量不足"
-        if short is not None and short <= 1:
-            return False, "短窗不足"
+    if row.get("extra_usage"):
+        # Paid overflow is on: past 100% the account bills credits. Only use it
+        # while the remaining included quota still covers this task's estimate;
+        # never cross into the paid credits.
+        if week - est <= 0:
+            return False, f"周余 {week:.2f}% 不足以覆盖预估 {est:.0f}%（extraUsage 仅按套餐内额度计，不跨付费溢出）"
+        if short is not None and short - est * 2 <= 0:
+            return False, f"短窗 {short:.2f}% 不足以覆盖预估 {est * 2:.0f}%（extraUsage 仅按套餐内额度计，不跨付费溢出）"
         return True, None
-    if week - est < WORKER_FLOOR:
-        return False, f"周余 {week:.2f}% 预估后 {week - est:.2f}% < {WORKER_FLOOR:.0f}%（留给 Bot）"
-    if short is not None and short - est * 2 < WORKER_FLOOR:
-        return False, f"短窗 {short:.2f}% 预估后 {short - est * 2:.2f}% < {WORKER_FLOOR:.0f}%（留给 Bot）"
+    if week <= 0:
+        return False, "周余量为 0"
+    if short is not None and short <= 0:
+        return False, "短窗余量为 0"
     return True, None
 
 
@@ -142,13 +137,25 @@ def _unlimited_ok(row, state, est, role):
     week = row.get("week")
     if week is None:
         return False, "无周窗口"
+    if week <= 0:
+        return False, "周余量为 0"
     short = row.get("short")
-    floor = UNLIMITED_FLOOR["bot" if role == "bot" else "worker"]
-    if week - est < floor:
-        return False, f"周余 {week:.2f}% 预估后不足 {floor:.0f}%"
-    if short is not None and short - est * 2 < SHORT_FLOOR:
-        return False, f"短窗 {short:.2f}% 预估后不足 {SHORT_FLOOR:.0f}%"
+    if short is not None and short <= 0:
+        return False, "短窗余量为 0"
     return True, None
+
+
+def _last_known_ok(row, now, est, role, check, state):
+    """A probe failed briefly (stale/expired reading): keep using the last
+    reading for a short window instead of dropping the pool, so the route still
+    names a concrete model. Accounts with paid overflow enabled stay strict so
+    their paid credits are never entered on an unverified reading."""
+    if row.get("extra_usage"):
+        return False, f"不可用（{state}）；extraUsage 账号不沿用旧读数"
+    at = row.get("at") or row.get("generated") or 0
+    if not at or now - at > STALE_GRACE:
+        return False, f"不可用（{state}）"
+    return check(row, "有效", est, role)
 
 
 def _stale_ok(row, now, est, role, check):
@@ -186,7 +193,6 @@ def _account_entries(row):
 def chain(
     role="default",
     size="medium",
-    author=None,
     exclude_model=None,
     harness=None,
     require=None,
@@ -197,7 +203,6 @@ def chain(
     q = q if q is not None else store.states()
     now = now or int(time.time())
     est = COST.get(size, 4)
-    author_vendor = AUTHOR_VENDOR.get(author) if author else None
     effort = EFFORT.get(role, "high")
 
     order = list(SUBSCRIPTION)
@@ -223,9 +228,6 @@ def chain(
         if meta.get("bot_only") and role not in ("bot", "review"):
             blocked[pool] = "仅 Bot 与独立评审可用"
             continue
-        if author_vendor and meta["vendor"] == author_vendor:
-            blocked[pool] = f"原厂回避（作者 {author}）"
-            continue
         check = _sub_ok if (pool in SUBSCRIPTION or pool == "third") else _unlimited_ok
         models = [m for m in meta["models"] if not (exclude_model and m == exclude_model)]
         if not models:
@@ -235,20 +237,22 @@ def chain(
         reasons = []
         any_ok = False
         for acct in entries:
+            lenient = False
             if acct is None:
                 r = row
                 state = row.get("state", "缺少读数")
-                ok, why = check(r, state, est, role)
                 stale = False
             else:
                 r = acct
                 state = acct.get("state", "缺少读数")
-                if state == "未激活（旧读数）":
-                    ok, why = _stale_ok(r, now, est, role, check)
-                    stale = True
-                else:
-                    ok, why = check(r, state, est, role)
-                    stale = False
+                stale = state == "未激活（旧读数）"
+            if stale:
+                ok, why = _stale_ok(r, now, est, role, check)
+            else:
+                ok, why = check(r, state, est, role)
+                if not ok and state in TRANSIENT_STATES:
+                    ok, why = _last_known_ok(r, now, est, role, check, state)
+                    lenient = ok
             label = r.get("label") or r.get("email") or r.get("id") if acct is not None else None
             if not ok:
                 reasons.append(f"{label}: {why}" if label else why)
@@ -289,7 +293,9 @@ def chain(
                     if stale:
                         cand["warnings"] = cand["warnings"] + ["使用未激活账号的旧读数，切换后以新读数为准"]
                     if r.get("extra_usage"):
-                        cand["warnings"] = cand["warnings"] + ["extraUsage 已开启：只用套餐内额度，严禁用到付费额度"]
+                        cand["warnings"] = cand["warnings"] + ["extraUsage 已开启：套餐内额度可用（仅按剩余套餐量放行，不跨付费溢出）"]
+                if lenient:
+                    cand["warnings"] = cand["warnings"] + ["读数短暂陈旧：沿用最近一次读数"]
                 out.append(cand)
         if not any_ok:
             blocked[pool] = "；".join(reasons) if reasons else "不可用"

@@ -53,18 +53,27 @@ def snapshot(**over):
 
 
 class ChainTests(unittest.TestCase):
-    def test_worker_prefers_subscription_when_above_floor(self):
+    def test_worker_uses_any_pool_with_remaining_quota(self):
+        # No 20% floor: a subscription pool with a small remainder is still usable.
         chain, blocked = router.chain(role="default", size="small", q=snapshot())
         self.assertEqual(chain[0]["pool"], "codex")
         self.assertEqual(chain[0]["model"], "gpt-6-luna")
-        self.assertIn("agy", blocked)
+        pools = [c["pool"] for c in chain]
+        self.assertIn("agy", pools)  # 4% left is usable now
+        self.assertNotIn("agy", blocked)
 
-    def test_worker_reserves_20_percent_after_estimate(self):
-        q = snapshot(codex=row(20.5), agy=row(5.0, 90.0))
+    def test_no_floor_even_below_estimate(self):
+        # small estimate 1, large estimate 10: any remaining quota (> 0) is usable
+        for size in ("small", "large"):
+            q = snapshot(codex=row(20.5), agy=row(0.5, 0.5))
+            chain, blocked = router.chain(role="default", size=size, q=q)
+            self.assertIn("codex", [c["pool"] for c in chain], size)
+            self.assertIn("agy", [c["pool"] for c in chain], size)
+        q = snapshot(codex=row(0), agy=row(5.0, 0.0))
         chain, blocked = router.chain(role="default", size="small", q=q)
         self.assertNotIn("codex", [c["pool"] for c in chain])
-        self.assertIn("20", blocked["codex"])
-        self.assertEqual(chain[0]["pool"], "go03")  # earliest short_reset
+        self.assertNotIn("agy", [c["pool"] for c in chain])
+        self.assertIn("0", blocked["codex"])
 
     def test_go_order_by_short_reset_then_week(self):
         chain, _ = router.chain(role="default", size="small", q=snapshot(codex=row(5)))
@@ -72,34 +81,45 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(go, ["go03", "go05", "go04", "go02"])
         self.assertEqual(chain[-1]["pool"], "omp")
 
-    def test_bot_may_use_reserved_segment_and_third(self):
+    def test_bot_uses_low_remainder_and_third(self):
         q = snapshot(codex=row(0.5), agy=row(1.5, 60.0))
         chain, _ = router.chain(role="bot", size="medium", q=q)
         pools = [c["pool"] for c in chain]
-        self.assertEqual(pools[0], "agy")
+        self.assertEqual(pools[0], "codex")  # 0.5% left still usable, no floor
+        self.assertIn("agy", pools)
         self.assertIn("third", pools)
         self.assertEqual([c["model"] for c in chain if c["pool"] == "third"][0], "claude-opus-5-5")
 
     def test_third_is_for_bot_and_review_only(self):
         chain, blocked = router.chain(role="default", size="small", q=snapshot())
         self.assertNotIn("third", [c["pool"] for c in chain])
-        chain, _ = router.chain(role="review", size="medium", author="omp", q=snapshot())
+        chain, _ = router.chain(role="review", size="medium", q=snapshot())
         self.assertIn("third", [c["pool"] for c in chain])
         self.assertEqual([c["model"] for c in chain if c["pool"] == "third"], ["claude-opus-5-5", "claude-sonnet-5-5"])
-        chain, blocked = router.chain(role="review", size="medium", author="claude", q=snapshot())
+        chain, _ = router.chain(role="review", size="medium", q=snapshot())
+        self.assertIn("third", [c["pool"] for c in chain])
+        # review seats use any remaining quota too (no 20% floor)
+        chain, _ = router.chain(role="review", size="medium", q=snapshot(third=row(23.0, 100.0)))
+        self.assertIn("third", [c["pool"] for c in chain])
+        chain, _ = router.chain(role="review", size="medium", q=snapshot(third=row(0.5, 100.0)))
+        self.assertIn("third", [c["pool"] for c in chain])
+        # only a zero remainder is blocked
+        chain, blocked = router.chain(role="review", size="medium", q=snapshot(third=row(0.0, 100.0)))
         self.assertNotIn("third", [c["pool"] for c in chain])
-        self.assertIn("原厂回避", blocked["third"])
-        # review seats keep the worker floor and never dip into the reserved segment
-        chain, blocked = router.chain(role="review", size="medium", author="omp", q=snapshot(third=row(23.0, 100.0)))
-        self.assertNotIn("third", [c["pool"] for c in chain])
-        self.assertIn("20", blocked["third"])
+        self.assertIn("0", blocked["third"])
 
-    def test_cross_vendor_review_excludes_author_vendor(self):
-        chain, blocked = router.chain(role="review", size="medium", author="codex", q=snapshot())
-        self.assertNotIn("codex", [c["pool"] for c in chain])
-        self.assertIn("原厂回避", blocked["codex"])
-        chain, _ = router.chain(role="review", size="medium", author="agy", q=snapshot())
-        self.assertNotIn("agy", [c["pool"] for c in chain])
+    def test_no_author_vendor_exclusion(self):
+        # 2027-01-01: cross-vendor avoidance removed; review may use any vendor.
+        for author in ("codex", "agy", "omp", "claude"):
+            chain, blocked = router.chain(role="review", size="medium", q=snapshot())
+            pools = [c["pool"] for c in chain]
+            self.assertIn("codex", pools)
+            self.assertIn("agy", pools)
+            self.assertIn("omp", pools)
+            self.assertFalse(any("原厂" in v for v in blocked.values()), blocked)
+            # the deprecated author kwarg is refused (must not silently pass)
+            with self.assertRaises(TypeError):
+                router.chain(role="review", size="medium", author=author, q=snapshot())
 
     def test_exclude_model_only_drops_that_model(self):
         chain, _ = router.chain(role="bot", size="medium", exclude_model="gpt-6-luna", q=snapshot())
@@ -108,6 +128,7 @@ class ChainTests(unittest.TestCase):
     def test_unlimited_requires_coding_plan_and_available(self):
         q = snapshot(
             codex=row(0),
+            agy=row(0, 0),
             omp=unlimited(funding="wallet"),
             go02=unlimited(check="unavailable"),
             go03=unlimited(covered=False),
@@ -115,12 +136,23 @@ class ChainTests(unittest.TestCase):
             go05=unlimited(week=3.0),
         )
         chain, blocked = router.chain(role="default", size="small", q=q)
-        self.assertEqual(chain, [])
-        for p in ("omp", "go02", "go03", "go04", "go05"):
+        # go05 has 3% left: no unlimited floor any more, it is usable
+        self.assertEqual([c["pool"] for c in chain], ["go05", "go05"])
+        for p in ("omp", "go02", "go03", "go04"):
             self.assertIn(p, blocked)
+        # zero remainder is blocked
+        q["go05"] = unlimited(week=0)
+        q["go02"] = unlimited(short=0)
+        chain, blocked = router.chain(role="default", size="small", q=q)
+        self.assertEqual(chain, [])
+        self.assertIn("go05", blocked)
+        self.assertIn("go02", blocked)
 
     def test_wallet_flag_is_only_a_warning(self):
-        q = snapshot(codex=row(0), go02=unlimited(wallet_enabled=True))
+        q = snapshot(
+            codex=row(0), agy=row(0), omp=unlimited(week=0), go03=unlimited(week=0),
+            go04=unlimited(week=0), go05=unlimited(week=0), go02=unlimited(wallet_enabled=True),
+        )
         chain, _ = router.chain(role="default", size="small", q=q)
         self.assertEqual(chain[0]["pool"], "go02")
         self.assertTrue(chain[0]["warnings"])
@@ -132,9 +164,81 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(chain[0]["agent"], "codex")
 
     def test_invalid_state_is_skipped(self):
-        chain, blocked = router.chain(role="default", size="small", q=snapshot(codex=row(78, state="已过期")))
+        import time as _t
+
+        now = int(_t.time())
+        # beyond the grace window a stale reading is dropped
+        chain, blocked = router.chain(
+            role="default", size="small", now=now,
+            q=snapshot(codex=row(78, state="已过期", at=now - 4000)),
+        )
         self.assertNotIn("codex", [c["pool"] for c in chain])
         self.assertIn("已过期", blocked["codex"])
+        # a brief probe failure keeps the last reading (named model, not wait)
+        chain, _ = router.chain(
+            role="default", size="small", now=now,
+            q=snapshot(codex=row(78, state="读取失败 · 旧值停用", at=now - 60)),
+        )
+        codex = [c for c in chain if c["pool"] == "codex"]
+        self.assertTrue(codex)
+        self.assertTrue(any("陈旧" in w for w in codex[0]["warnings"]))
+        # paid-overflow accounts stay strict on an unverified reading
+        chain, blocked = router.chain(
+            role="default", size="small", now=now,
+            q=snapshot(codex=row(78, state="已过期", at=now - 60, extra_usage=True)),
+        )
+        self.assertNotIn("codex", [c["pool"] for c in chain])
+        self.assertIn("extraUsage", blocked["codex"])
+        # unlimited pools keep the last reading too
+        chain, _ = router.chain(
+            role="default", size="small", now=now,
+            q=snapshot(codex=row(0), agy=row(0, 0),
+                       omp=unlimited(99.9, None, state="读取失败 · 旧值停用", generated=now - 30)),
+        )
+        self.assertIn("omp", [c["pool"] for c in chain])
+
+    def test_pinned_harness_without_quota_falls_back_to_full_chain(self):
+        import io
+        import tempfile
+        import time as _t
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        import main as m
+
+        now = int(_t.time())
+        q = snapshot(codex=row(78, at=now), agy=row(0, 0, at=now))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "ROOT", Path(d)), \
+             mock.patch.object(m.store, "states", lambda root=None: q):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = m.main(["route", "--cached", "--json", "--type", "build", "--harness", "antigravity"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["chain"][0]["pool"], "codex")
+        self.assertTrue(any("放宽" in w for w in out["chain"][0]["warnings"]))
+
+    def test_require_is_a_pool_pin_in_the_cli(self):
+        import io
+        import tempfile
+        import time as _t
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        import main as m
+
+        now = int(_t.time())
+        q = snapshot(codex=row(78, at=now), agy=row(60.0, 90.0, at=now))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "ROOT", Path(d)), \
+             mock.patch.object(m.store, "states", lambda root=None: q):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = m.main(["route", "--cached", "--json", "--type", "build", "--require", "agy"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["chain"][0]["pool"], "agy")
 
 
 class SlimFixTests(unittest.TestCase):
@@ -307,7 +411,7 @@ class GuardTests(unittest.TestCase):
             self.assertEqual([c for c in calls if c[:2] == ("orchestration", "send")], [])
 
 class GuardWorkerTests(unittest.TestCase):
-    def _run(self, messages, show_state, bots_map, fake_extra=None):
+    def _run(self, messages, show_state, bots_map, fake_extra=None, fake_chats=None, state_pre=None):
         import tempfile
         import time as _t
         from unittest import mock
@@ -315,6 +419,7 @@ class GuardWorkerTests(unittest.TestCase):
         import guard
 
         calls = []
+        fake_chats = fake_chats or {}
 
         def fake_orca(*args):
             calls.append(tuple(args))
@@ -322,10 +427,19 @@ class GuardWorkerTests(unittest.TestCase):
                 return {"result": show_state}
             if args[:2] == ("orchestration", "worker-start"):
                 return {"result": {"dispatchId": "ctx_new1"}}
+            if args[:2] == ("orchestration", "worker-stop"):
+                return {"result": {"dispatchId": "ctx_stopped", "state": "stopped"}}
             if args[:2] == ("orchestration", "send"):
                 return {"result": {"messageId": "msg_sent1"}}
             if args[:2] == ("bot", "set"):
                 return {"result": {}}
+            if args[:2] == ("bot", "chats") and "close" not in args:
+                name = args[args.index("--bot") + 1]
+                return {"result": {"chats": fake_chats.get(name, [])}}
+            if args[:2] == ("bot", "chats") and "close" in args:
+                return {"result": {}}
+            if args[:2] == ("account", "list"):
+                return {"result": {"activeAccountId": "agy-active"}}
             if args[:2] == ("orchestration", "inbox"):
                 if "--id" in args:
                     return {"result": {"messages": [fake_extra.get(args[args.index("--id") + 1])] if fake_extra else []}}
@@ -334,6 +448,8 @@ class GuardWorkerTests(unittest.TestCase):
             return {"result": {}}
 
         d = tempfile.mkdtemp()
+        if state_pre:
+            (Path(d) / "guard-state.json").write_text(json.dumps(state_pre))
         with mock.patch.object(guard, "ROOT", Path(d)), \
              mock.patch.object(guard, "orca", fake_orca), \
              mock.patch.object(guard, "inbox", lambda limit=200: messages), \
@@ -424,10 +540,123 @@ class GuardWorkerTests(unittest.TestCase):
         sends = [c for c in calls if c[:2] == ("orchestration", "send")]
         self.assertEqual(len(sets), 1)
         self.assertEqual(len(sends), 1)
-        # agy is at 4% but role=bot may use its reserved segment; a different harness (codex) comes first
+        # a different harness (codex) comes first, and the message goes to a NEW chat
         chosen_agent = sets[0][sets[0].index("--agent") + 1]
         self.assertNotEqual(chosen_agent, "antigravity")
+        self.assertEqual(sends[0][sends[0].index("--chat") + 1], "new")
         self.assertEqual(state["handled"]["msg_notice2"]["kind"], "bot")
+
+    def test_worker_usage_limit_hands_off_immediately(self):
+        import time as _t
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        msg = {
+            "id": "msg_quota1", "type": "escalation", "subject": "Worker hit its usage limit",
+            "created_at": now, "body": "Error: The worker reached its usage limit.",
+        }
+        full = {**msg, "payload": json.dumps({
+            "taskId": "task_q1", "dispatchId": "ctx_q1", "agent": "antigravity",
+            "failureKind": "usageLimitReached", "error": "The worker reached its usage limit.",
+            "resetsAt": "2099-01-06T15:41:40.321Z", "continuesAt": "2099-01-01T01:02:42.801Z",
+            "orcaContinues": True,
+        })}
+        show = {
+            "dispatchId": "ctx_q1", "taskId": "task_q1", "runId": "run_q", "state": "ready",
+            "liveness": "live", "activity": "idle", "terminalState": "active",
+            "settings": {"configured": {"model": "claude-opus-5-5", "effort": "high"}},
+        }
+        rc, calls, state = self._run([msg], show, [], {"msg_quota1": full})
+        self.assertEqual(rc, 0)
+        stops = [c for c in calls if c[:2] == ("orchestration", "worker-stop")]
+        starts = [c for c in calls if c[:2] == ("orchestration", "worker-start")]
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(len(starts), 1)
+        self.assertLess(calls.index(stops[0]), calls.index(starts[0]))
+        a = starts[0]
+        self.assertEqual(a[a.index("--retry-of") + 1], "ctx_q1")
+        self.assertEqual(a[a.index("--task") + 1], "task_q1")
+        self.assertEqual(a[a.index("--agent") + 1], "codex")
+        self.assertEqual(a[a.index("--model") + 1], "gpt-6-luna")
+        self.assertEqual(state["handled"]["msg_quota1"]["kind"], "worker_quota")
+        rec = state["worker_retries"]["task_q1"][0]
+        self.assertEqual(rec["from_pool"], "third")
+        self.assertEqual(rec["from_account"], "agy-active")
+        self.assertEqual(rec["to_pool"], "codex")
+
+    def test_worker_quota_second_hop_excludes_first_hop_and_ignores_retry_cap(self):
+        import time as _t
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        msg = {
+            "id": "msg_quota2", "type": "escalation", "subject": "Worker hit its usage limit",
+            "created_at": now, "body": "Error: The worker reached its usage limit.",
+        }
+        full = {**msg, "payload": json.dumps({
+            "taskId": "task_q2", "dispatchId": "ctx_q2", "agent": "codex",
+            "failureKind": "usageLimitReached", "error": "The worker reached its usage limit.",
+            "resetsAt": "2099-01-06T15:41:40.321Z", "continuesAt": "2099-01-01T01:02:42.801Z",
+            "orcaContinues": True,
+        })}
+        show = {
+            "dispatchId": "ctx_q2", "taskId": "task_q2", "runId": "run_q", "state": "failed",
+            "liveness": "exited", "terminalState": "released",
+            "settings": {"configured": {"model": "gpt-6-luna", "effort": "high"}},
+        }
+        pre = {
+            "since": 1, "chat_since": int(_t.time()) + 3600,
+            "worker_retries": {"task_q2": [
+                {"at": 1, "to_pool": "codex", "to_model": "gpt-6-luna", "to_account": None},
+                {"at": 2, "to_pool": "codex", "to_model": "gpt-5.6-luna", "to_account": None},
+            ]},
+        }
+        rc, calls, state = self._run([msg], show, [], {"msg_quota2": full}, state_pre=pre)
+        starts = [c for c in calls if c[:2] == ("orchestration", "worker-start")]
+        self.assertEqual(len(starts), 1)
+        a = starts[0]
+        # both codex models already tried -> next pool (antigravity) immediately, no retry cap
+        self.assertEqual(a[a.index("--agent") + 1], "antigravity")
+        self.assertEqual(a[a.index("--model") + 1], "gemini-4-neon")
+        self.assertEqual(state["handled"]["msg_quota2"]["kind"], "worker_quota")
+
+    def test_silent_failed_chat_hands_off_to_new_chat(self):
+        import time as _t
+
+        now_ms = int(_t.time() * 1000)
+        chat = {
+            "id": "chat-fail-1", "title": "复工任务", "lastActivityAt": now_ms, "home": False,
+            "lastAsked": "原请求内容", "lastSaid": None, "closed": False,
+            "lastTurn": {"state": "settled", "at": now_ms + 5000, "outcome": "failure"},
+        }
+        bot = {"name": "内容运营与增长", "agent": "antigravity"}
+        rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"内容运营与增长": [chat]})
+        self.assertEqual(rc, 0)
+        sets = [c for c in calls if c[:2] == ("bot", "set")]
+        sends = [c for c in calls if c[:2] == ("orchestration", "send")]
+        closes = [c for c in calls if c[:3] == ("bot", "chats", "close")]
+        self.assertEqual(len(sets), 1)
+        self.assertEqual(sets[0][sets[0].index("--agent") + 1], "codex")
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0][sends[0].index("--chat") + 1], "new")
+        self.assertIn("原请求内容", sends[0][sends[0].index("--body") + 1])
+        self.assertEqual(len(closes), 1)
+        self.assertIn("chat-fail-1", closes[0])
+        key = [k for k in state["handled"] if k.startswith("chat:内容运营与增长:chat-fail-1:")]
+        self.assertEqual(len(key), 1)
+        self.assertEqual(state["handled"][key[0]]["kind"], "bot_chat")
+
+    def test_old_silent_failure_before_watch_start_is_ignored(self):
+        import time as _t
+
+        now_ms = int(_t.time() * 1000)
+        chat = {
+            "id": "chat-fail-old", "title": "旧会话", "home": False, "lastAsked": "旧请求",
+            "lastSaid": None, "closed": False,
+            "lastTurn": {"state": "settled", "at": now_ms - 3600_000, "outcome": "failure"},
+        }
+        bot = {"name": "内容运营与增长", "agent": "antigravity"}
+        rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"内容运营与增长": [chat]})
+        self.assertEqual([c for c in calls if c[:2] in (("bot", "set"), ("orchestration", "send"))], [])
+        self.assertEqual(state["handled"], {})
 
 
 
@@ -720,23 +949,32 @@ class AccountTests(unittest.TestCase):
         self.assertFalse(third[0]["needs_switch"])
         # qq account's old 3p reading (96% remaining) is a switchable fallback
         self.assertTrue(any(c["account"] == "agy-a" and c["needs_switch"] and c["stale"] for c in third))
-        # gemini pool: active is 0%, qq 1% (<=1) -> nothing usable
+        # gemini pool: active is 0%; qq's old reading has 1% left -> switchable candidate
+        # (no 20% floor, no 1% bot threshold); agy-h is at 0% and skipped
         agy = [c for c in chain if c["pool"] == "agy"]
-        self.assertEqual(agy, [])
+        self.assertEqual(list(dict.fromkeys(c["account"] for c in agy)), ["agy-a"])
+        self.assertTrue(agy[0]["needs_switch"] and agy[0]["stale"])
 
-    def test_extra_usage_account_keeps_floor_for_every_role(self):
+    def test_extra_usage_account_never_uses_paid_overflow(self):
         for role in ("default", "bot", "review"):
-            q = snapshot(codex={**row(80), "extra_usage": True})
-            chain, _ = router.chain(role=role, size="small", q=q)
-            codex = [c for c in chain if c["pool"] == "codex"]
-            self.assertTrue(codex, role)
-            q = snapshot(codex={**row(15), "extra_usage": True})
+            # included quota covers the estimate (no 20% floor needed) -> usable
+            for week in (80, 15, 5):
+                q = snapshot(codex={**row(week), "extra_usage": True})
+                chain, _ = router.chain(role=role, size="small", q=q)
+                self.assertIn("codex", [c["pool"] for c in chain], (role, week))
+            # remaining included quota no longer covers the estimate -> skipped, never paid
+            q = snapshot(codex={**row(0.5), "extra_usage": True})
             chain, blocked = router.chain(role=role, size="small", q=q)
             self.assertNotIn("codex", [c["pool"] for c in chain], role)
-            self.assertIn("20%", blocked["codex"])
-        # without paid overflow a bot may still use the reserved segment
-        chain, _ = router.chain(role="bot", size="small", q=snapshot(codex=row(15)))
-        self.assertIn("codex", [c["pool"] for c in chain])
+            self.assertIn("extraUsage", blocked["codex"])
+        # accounts without paid overflow may use any remaining quota
+        for role in ("default", "bot", "review"):
+            chain, _ = router.chain(role=role, size="small", q=snapshot(codex=row(0.5)))
+            self.assertIn("codex", [c["pool"] for c in chain], role)
+        # a large estimate needs more headroom on a paid-overflow account
+        chain, blocked = router.chain(role="default", size="large", q=snapshot(codex={**row(9), "extra_usage": True}))
+        self.assertNotIn("codex", [c["pool"] for c in chain])
+        self.assertIn("extraUsage", blocked["codex"])
 
     def test_switch_account_warning(self):
         import time as _t
