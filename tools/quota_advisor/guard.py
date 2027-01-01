@@ -16,9 +16,11 @@ Bot notices (status messages in Orca's orchestration inbox):
      --to bot:<name> --chat new ...). Never wait for Orca's automatic continuation.
 
 Silent bot turn failures (no notice): a bot chat whose last turn settled with
-outcome=failure without answering (lastSaid null), while the bot's current
-harness is no longer the best candidate, is handed off the same way: switch the
-bot, resend its lastAsked into a new chat, and close the stalled non-Home chat.
+outcome=failure without answering (lastSaid null or only an error status such as
+503/429), while the bot's current harness is no longer the best candidate, is
+handed off the same way: switch the bot, resend its lastAsked into a new chat,
+and close the stalled non-Home chat. This covers every bot, including the bot
+running the guard itself (self).
 
 Worker notices (escalation messages):
   "Worker stopped on an error without reporting" / "Worker failed on an error"
@@ -61,8 +63,27 @@ ACCOUNT_POOLS = ("codex", "agy", "third")
 DEFAULT_SELF = "orca_session_id:cb402f0f-c046-43f3-af3d-98ff7b3ab7d5"
 TURN = re.compile(r"^(?P<bot>.+?)'s turn failed: (?P<rest>.*)$", re.S)
 MODEL = re.compile(r"couldn't use (?P<model>[^\s]+)")
+# A failed turn often leaves only the provider error in lastSaid (e.g. "API Error:
+# 503 upstream attempt budget is exhausted" or the raw JSON error envelope). Such
+# a chat still has no answer; a real reply never starts with an error envelope.
+ERR_SAID = re.compile(
+    r"^(?:API\s*Error:\s*)?(?:"
+    r"[45]\d\d\b"
+    r"|Internal error\b"
+    r"|\{\s*\"(?:error|type)\""
+    r"|(?:Claude|Codex|Gemini|Antigravity|Orca)\b[^\n]{0,80}"
+    r"(?:temporary problem|usage limit|couldn't use|retrying)"
+    r")",
+    re.I,
+)
 WORKER_SUBJECTS = ("Worker stopped on an error", "Worker failed on an error")
 QUOTA_SUBJECT = "Worker hit its usage limit"
+
+
+def _error_only(text):
+    """True when lastSaid carries no answer, only an error status (or nothing)."""
+    t = (text or "").strip()
+    return not t or (len(t) <= 800 and bool(ERR_SAID.match(t)))
 
 
 def self_session_id():
@@ -271,7 +292,7 @@ def plan_chat_failures(q, state, now, planned_bots=None):
     since_ms = int(state.get("chat_since", now)) * 1000
     out = []
     for name, info in bots().items():
-        if info.get("self") or info.get("paused") or name in planned_bots:
+        if info.get("paused") or name in planned_bots:
             continue
         agent = info.get("agent")
         try:
@@ -293,7 +314,7 @@ def plan_chat_failures(q, state, now, planned_bots=None):
             if key in handled or _bot_handled_recent(handled, name, at // 1000):
                 continue
             asked = full_asked(chat.get("id"), chat.get("lastAsked") or "")
-            if not asked.strip() or chat.get("lastSaid"):
+            if not asked.strip() or not _error_only(chat.get("lastSaid")):
                 continue
             fails.append((at, chat, key))
         if not fails:

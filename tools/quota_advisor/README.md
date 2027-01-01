@@ -41,7 +41,7 @@ Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 | `main.py` | `agentos quota | route | feedback` CLI (exec'd by `agentos.py`) |
 | `run.py` | `agentos-model-run` (fallback runner) |
 | `guard.py` | `agentos-model-guard` (bot turn-failure switch + resend) |
-| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 43 tests) |
+| `test_slim.py` | offline unit tests (`python3 -IB test_slim.py`, 50 tests) |
 | `accounts.py` | `orca account select` wrapper: switch the Orca-selected account of an agent when a candidate needs a different account |
 
 ## Rules (2027-01-01, owner-approved)

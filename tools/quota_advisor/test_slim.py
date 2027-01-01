@@ -655,6 +655,62 @@ class GuardWorkerTests(unittest.TestCase):
         self.assertEqual(len(key), 1)
         self.assertEqual(state["handled"][key[0]]["kind"], "bot_chat")
 
+    def test_silent_failed_chat_with_error_text_is_handed_off(self):
+        import time as _t
+
+        now_ms = int(_t.time() * 1000)
+        chat = {
+            "id": "chat-err-1", "title": "配额巡检", "home": False, "lastAsked": "执行配额巡检",
+            "lastSaid": "API Error: 503 upstream attempt budget is exhausted. This is a server-side issue.",
+            "closed": False,
+            "lastTurn": {"state": "settled", "at": now_ms + 5000, "outcome": "failure"},
+        }
+        bot = {"name": "内容运营与增长", "agent": "antigravity"}
+        rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"内容运营与增长": [chat]})
+        sends = [c for c in calls if c[:2] == ("orchestration", "send")]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("执行配额巡检", sends[0][sends[0].index("--body") + 1])
+
+    def test_real_answer_is_not_treated_as_error_text(self):
+        import time as _t
+
+        import guard
+
+        self.assertTrue(guard._error_only(None))
+        self.assertTrue(guard._error_only(""))
+        self.assertTrue(guard._error_only('503 {"error":{"code":"upstream_error","message":"upstream attempt budget is exhausted"}}'))
+        self.assertTrue(guard._error_only("API Error: 503 upstream attempt budget is exhausted."))
+        self.assertTrue(guard._error_only("Claude hit its usage limit. Resets at 10:00."))
+        self.assertFalse(guard._error_only("已完成巡检，全绿。"))
+        self.assertFalse(guard._error_only("遇到 503 后已重试成功：\n- 第一项"))
+        now_ms = int(_t.time() * 1000)
+        chat = {
+            "id": "chat-ok-1", "title": "已答复", "home": False, "lastAsked": "原请求",
+            "lastSaid": "已办完，结果见交付项。", "closed": False,
+            "lastTurn": {"state": "settled", "at": now_ms + 5000, "outcome": "failure"},
+        }
+        bot = {"name": "内容运营与增长", "agent": "antigravity"}
+        rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"内容运营与增长": [chat]})
+        self.assertEqual([c for c in calls if c[:2] in (("bot", "set"), ("orchestration", "send"))], [])
+
+    def test_self_bot_silent_failure_is_handed_off(self):
+        import time as _t
+
+        now_ms = int(_t.time() * 1000)
+        chat = {
+            "id": "chat-self-1", "title": "本人请求", "home": False, "lastAsked": "帮我核对模型池",
+            "lastSaid": None, "closed": False,
+            "lastTurn": {"state": "settled", "at": now_ms + 5000, "outcome": "failure"},
+        }
+        bot = {"name": "首席助理", "agent": "claude", "self": True}
+        rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"首席助理": [chat]})
+        sends = [c for c in calls if c[:2] == ("orchestration", "send")]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("帮我核对模型池", sends[0][sends[0].index("--body") + 1])
+        sets = [c for c in calls if c[:2] == ("bot", "set")]
+        self.assertEqual(len(sets), 1)
+        self.assertEqual(sets[0][sets[0].index("--bot") + 1], "首席助理")
+
     def test_old_silent_failure_before_watch_start_is_ignored(self):
         import time as _t
 
