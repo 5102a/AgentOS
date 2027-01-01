@@ -55,6 +55,16 @@
   "else": {
     "oneOf": [
       {"properties": {
+        "candidate": {"properties": {"agent": {"const": "claude"}, "model": {"const": "claude-opus-5-5"}}},
+        "seats": {"items": {"$ref": "#/$defs/opus"}},
+        "ranked": {"items": {"$ref": "#/$defs/opus"}}
+      }},
+      {"properties": {
+        "candidate": {"properties": {"agent": {"const": "claude"}, "model": {"const": "claude-sonnet-5-5"}}},
+        "seats": {"items": {"$ref": "#/$defs/sonnet"}},
+        "ranked": {"items": {"$ref": "#/$defs/sonnet"}}
+      }},
+      {"properties": {
         "candidate": {"properties": {"agent": {"const": "codex"}, "model": {"const": "gpt-6.3-astra"}}},
         "seats": {"items": {"$ref": "#/$defs/astra"}},
         "ranked": {"items": {"$ref": "#/$defs/astra", "properties": {"vendor": {"const": "openai"}}}}
@@ -90,6 +100,8 @@
     }
   },
   "$defs": {
+    "opus": {"properties": {"client": {"const": "claude"}, "model": {"const": "claude-opus-5-5"}, "vendor": {"const": "anthropic"}, "effort": {"const": "high"}}},
+    "sonnet": {"properties": {"client": {"const": "claude"}, "model": {"const": "claude-sonnet-5-5"}, "vendor": {"const": "anthropic"}, "effort": {"const": "high"}}},
     "astra": {"properties": {"client": {"const": "codex"}, "model": {"const": "gpt-6.3-astra"}, "vendor": {"enum": ["openai", null]}}},
     "neon": {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-4-neon"}, "vendor": {"enum": ["google", null]}}},
     "helium": {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-helium"}, "vendor": {"enum": ["google", null]}}},
@@ -105,14 +117,15 @@
         "required": ["seat", "stage", "client", "vendor", "model", "effort", "scope", "basis"],
         "anyOf": [
           {"properties": {"vendor": {"type": "null"}}},
+          {"$ref": "#/$defs/opus"}, {"$ref": "#/$defs/sonnet"},
           {"$ref": "#/$defs/astra"}, {"$ref": "#/$defs/neon"}, {"$ref": "#/$defs/helium"}
         ],
         "properties": {
           "seat": {"$ref": "#/$defs/seat_id"},
           "stage": {"enum": ["initial", "final", null]},
-          "client": {"enum": ["codex", "agy", "omp", "vela", null]},
-          "vendor": {"enum": ["openai", "google", null]},
-          "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium", null]},
+          "client": {"enum": ["codex", "agy", "omp", "vela", "claude", null]},
+          "vendor": {"enum": ["openai", "google", "anthropic", null]},
+          "model": {"enum": ["gpt-6.3-astra", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "gemini-helium", null]},
           "effort": {"enum": ["medium", "high", "xhigh", "max", "persistent", null]},
           "scope": {"enum": ["key", "implementation", "full", null]},
           "basis": {"enum": ["screened", "conditional", "packet", "alternative", null]}
@@ -147,13 +160,17 @@
       "additionalProperties": false,
       "required": ["agent", "model", "effort"],
       "properties": {
-        "agent": {"enum": ["codex", "antigravity"]},
-        "model": {"enum": ["gpt-6.3-astra", "gemini-4-neon", "gemini-helium"]},
+        "agent": {"enum": ["codex", "antigravity", "claude"]},
+        "model": {"enum": ["gpt-6.3-astra", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "gemini-helium"]},
         "effort": {"enum": ["medium", "high", "xhigh", "max"]}
       },
       "if": {"properties": {"agent": {"const": "codex"}}},
       "then": {"properties": {"model": {"const": "gpt-6.3-astra"}}},
-      "else": {"properties": {"model": {"enum": ["gemini-4-neon", "gemini-helium"]}, "effort": {"enum": ["medium", "high", "xhigh"]}}}
+      "else": {
+        "if": {"properties": {"agent": {"const": "claude"}}},
+        "then": {"properties": {"model": {"enum": ["claude-opus-5-5", "claude-sonnet-5-5"]}, "effort": {"const": "high"}}},
+        "else": {"properties": {"model": {"enum": ["gemini-4-neon", "gemini-helium"]}, "effort": {"enum": ["medium", "high", "xhigh"]}}}
+      }
     }
   }
 }

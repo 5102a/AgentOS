@@ -1,5 +1,6 @@
 """Pure, fail-closed projection of a live AgentOS route. See docs/orca-preview.md."""
 
+import re
 from typing import NamedTuple
 
 
@@ -14,7 +15,10 @@ class Binding(NamedTuple):
 # Protocol limits only. Each pair also needs an independent host attestation.
 # An agent can expose several vendors with different subscription pools.
 GEMINI = Binding("agy", "antigravity", "google", "agy", ("medium", "high", "xhigh"))
+CLAUDE = Binding("claude", "claude", "anthropic", "claude", ("high",))
 BINDINGS = {
+    "claude-opus-5-5": CLAUDE,
+    "claude-sonnet-5-5": CLAUDE,
     "gpt-6.3-astra": Binding(
         "codex", "codex", "openai", "codex", ("medium", "high", "xhigh", "max")
     ),
@@ -41,7 +45,7 @@ HARD = (
     "仅提供选型，未核验本次执行许可及服务端并发",
     "未核验项目角色",
 )
-CLIENTS = ("codex", "agy", "omp", "vela")
+CLIENTS = ("codex", "agy", "claude", "omp", "vela")
 KNOWN_VENDORS = ("openai", "google", "anthropic", "deepseek", "moonshot", "zhipu")
 EFFORTS = ("medium", "high", "xhigh", "max", "persistent")
 KINDS = ("build", "research", "architecture", "batch", "review")
@@ -86,9 +90,14 @@ def _binding(client, model):
     return binding if binding and binding.client == client else None
 
 
-def _seat(row):
+def _seat(row, candidate=None):
     # Never copy the input object, account, free-form role, label or reason.
     binding = _binding(row.get("client"), row.get("model"))
+    model = _enum(row.get("model"), BINDINGS)
+    if BINDINGS.get(model) is CLAUDE and (
+        not candidate or candidate["model"] != model or binding is not CLAUDE
+    ):
+        binding = model = None
     vendor = _enum(row.get("vendor"), KNOWN_VENDORS)
     if (
         not binding
@@ -102,7 +111,7 @@ def _seat(row):
         "stage": _enum(row.get("stage"), ("initial", "final")),
         "client": _enum(row.get("client"), CLIENTS),
         "vendor": vendor,
-        "model": _enum(row.get("model"), BINDINGS),
+        "model": model,
         "effort": _enum(row.get("effort"), EFFORTS),
         "scope": _enum(row.get("scope"), ("key", "implementation", "full")),
         "basis": _enum(row.get("basis"), ("screened", "conditional", "packet", "alternative")),
@@ -118,14 +127,62 @@ def _group(group):
     }
 
 
-def _catalog_match(model, effort, catalog):
+def _native_claude(proof, now, until, part, rank):
+    """Require a separate, current host observation for this exact native identity."""
+    flags = {
+        "official_subscription": True,
+        "authenticated": True,
+        "active": True,
+        "no_overage": True,
+        "api_helper": False,
+        "api_key": False,
+        "endpoint_override": False,
+        "proxy": False,
+    }
+    tag = proof.get("account_tag")
+    if (
+        proof.keys() != flags.keys() | {"account_tag", "at", "until"}
+        or any(proof[k] is not v for k, v in flags.items())
+        or not isinstance(tag, str)
+        or not re.fullmatch("[0-9a-f]{64}", tag)
+        or _time(proof["at"]) is None
+        or _time(proof["until"]) is None
+        or not proof["at"] <= now < until <= proof["until"]
+    ):
+        return False
+    return all(
+        row.get("account_tag") == tag
+        and row.get("agent") == "claude"
+        and row.get("vendor") == "anthropic"
+        and row.get("gateway") is None
+        and row.get("source") == "native"
+        and row.get("supplier") == "anthropic"
+        and row.get("entitlement") == row.get("funding") == "subscription"
+        and row.get("simulated") is False
+        and not row.get("warnings")
+        and all(row.get(k, v) is v for k, v in flags.items())
+        for row in (part, rank)
+    )
+
+
+def _catalog_match(model, effort, catalog, now, until, part, rank):
     """Every admitted ID is literal and the effort is a separate parameter."""
     pairs = set()
+    keys = {"client", "model", "effort", "provider_model_id", "provider_effort"}
     for row in _array(catalog):
+        if type(row) is not dict:
+            return None
+        native = row.get("client") == "claude"
         if (
-            type(row) is not dict
-            or row.keys() != {"client", "model", "effort", "provider_model_id", "provider_effort"}
-            or any(type(v) is not str for v in row.values())
+            row.keys() != (keys | {"native"} if native else keys)
+            or any(type(row[k]) is not str for k in keys)
+            or (
+                native
+                and (
+                    row["model"] != model
+                    or not _native_claude(_object(row["native"]), now, until, part, rank)
+                )
+            )
         ):
             return None
         binding = _binding(row["client"], row["model"])
@@ -143,7 +200,7 @@ def _catalog_match(model, effort, catalog):
     return {"agent": BINDINGS[model].agent, "model": model, "effort": effort}
 
 
-def _single(route, expected, catalog, hard):
+def _single(route, expected, catalog, hard, now):
     selection = route["selection"]
     planning = selection["planning"]
     plan = selection["selected"][0]
@@ -156,6 +213,17 @@ def _single(route, expected, catalog, hard):
     if not binding or effort not in binding.efforts:
         hard.append("unsupported_binding")
         return None
+
+    if binding is CLAUDE and any(
+        row.get("gateway") is not None
+        or any(
+            row.get(k, False) is not False
+            for k in ("api_key", "api_helper", "proxy", "endpoint_override")
+        )
+        or any(k in row for k in ("apiKeyHelper", "apiKey", "baseUrl", "endpoint"))
+        for row in (route, selection, planning, plan, part, rank)
+    ):
+        hard.append("policy")
 
     # planning.advice copies these fields from each screened part.
     shared = (
@@ -199,7 +267,7 @@ def _single(route, expected, catalog, hard):
         hard.append("seat_mismatch")
 
     excluded = planning.get("excluded_vendors")
-    author = _binding(expected.get("author"), expected.get("author_model"))
+    author = _binding(_enum(expected.get("author"), ("agy", "codex")), expected.get("author_model"))
     if (
         ("author" in expected) != ("author_model" in expected)
         or type(excluded) is not list
@@ -245,7 +313,7 @@ def _single(route, expected, catalog, hard):
     if "wait" not in selection or "preference" not in plan or not (unscored or beats_wait):
         hard.append("wait_margin")
 
-    candidate = _catalog_match(model, effort, catalog)
+    candidate = _catalog_match(model, effort, catalog, now, selection["until"], part, rank)
     if candidate is None:
         hard.append("unverified_pair")
     return candidate
@@ -391,7 +459,7 @@ def preview(route, *, expected_scope, verified_catalog, now):
     ):
         hard.append("not_single")
     elif not hard:
-        candidate = _single(route, expected, verified_catalog, hard)
+        candidate = _single(route, expected, verified_catalog, hard, now)
 
     return {
         "schema": "agentos.orca.preview/v1",
@@ -411,8 +479,8 @@ def preview(route, *, expected_scope, verified_catalog, now):
             ("recommended", "conditional", "alternative_only", "incompatible", "hold"),
         ),
         "planning_shortfall": _count(planning.get("shortfall")),
-        "seats": [_seat(p) for p in parts],
-        "ranked": [_seat(r) for r in ranked],
+        "seats": [_seat(p, candidate if not hard else None) for p in parts],
+        "ranked": [_seat(r, candidate if not hard else None) for r in ranked],
         "panel": _group(panel) if mode == "panel" or "panel" in selection else None,
         "packet": {
             **_group(packet),

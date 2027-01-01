@@ -92,6 +92,36 @@ def fields(case):
     return route, selection, planning, plan, plan["parts"][0], planning["ranked"][0]
 
 
+def native_claude(model=THIRD_PARTY[0]):
+    case = example("claude", model, "high")
+    for row in fields(case)[4:]:
+        row.update(
+            agent="claude",
+            source="native",
+            supplier="anthropic",
+            vendor="anthropic",
+            account_tag="a" * 64,
+            gateway=None,
+            simulated=False,
+            entitlement="subscription",
+            funding="subscription",
+        )
+    case["verified_catalog"][0]["native"] = {
+        "account_tag": "a" * 64,
+        "at": 999,
+        "until": 1120,
+        "official_subscription": True,
+        "active": True,
+        "authenticated": True,
+        "no_overage": True,
+        "api_helper": False,
+        "api_key": False,
+        "proxy": False,
+        "endpoint_override": False,
+    }
+    return case
+
+
 class PreviewTests(unittest.TestCase):
     def check(self, case, allowed=False):
         original = deepcopy(case)
@@ -104,6 +134,66 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(out["candidate"] is not None, allowed)
         json.dumps(out, allow_nan=False)
         return out
+
+    def test_claude_requires_current_independent_native_binding(self):
+        for model in THIRD_PARTY:
+            out = self.check(native_claude(model), True)
+            self.assertEqual(
+                out["candidate"], {"agent": "claude", "model": model, "effort": "high"}
+            )
+            self.assertNotIn("a" * 64, json.dumps(out))
+        case = native_claude()
+        for index in range(6):
+            conflict = native_claude()
+            fields(conflict)[index]["apiKeyHelper"] = "helper"
+            self.check(conflict)
+        proof = case["verified_catalog"][0].pop("native")
+        for row in fields(case)[4:]:
+            row.update(native=proof)
+        self.check(case)
+        for key, value in proof.items():
+            invalid = (None, not value, int(value)) if type(value) is bool else (None, "invalid")
+            for replacement in invalid:
+                case = native_claude()
+                data = case["verified_catalog"][0]["native"]
+                if replacement is None:
+                    del data[key]
+                else:
+                    data[key] = replacement
+                self.check(case)
+        for override in (
+            {"until": 1010},
+            {"until": 1119},
+            {"at": 1011},
+            {"account_tag": "b" * 64},
+            {"helper": True},
+        ):
+            case = native_claude()
+            case["verified_catalog"][0]["native"].update(override)
+            self.check(case)
+        for key, value in {
+            "account_tag": "b" * 64,
+            "gateway": "other",
+            "source": "api",
+            "entitlement": "wallet",
+            "agent": "antigravity",
+            "supplier": "other",
+            "simulated": True,
+            "pool": "third",
+            "api_helper": True,
+            "apiKeyHelper": "helper",
+            "endpoint_override": True,
+            "proxy": True,
+        }.items():
+            for index in (4, 5):
+                case = native_claude()
+                fields(case)[index][key] = value
+                self.check(case)
+        case = native_claude()
+        for row in fields(case)[4:]:
+            row["effort"] = "max"
+        case["verified_catalog"][0].update(effort="max", provider_effort="max")
+        self.check(case)
 
     def test_observe_authorization_and_exact_text(self):
         for blockers in ([], *([b] for b in ADVISORY), list(ADVISORY), list(reversed(ADVISORY))):
@@ -165,7 +255,9 @@ class PreviewTests(unittest.TestCase):
             (lambda c: fields(c)[3].update(band="exhausted"), "quota_or_policy"),
             (lambda c: c["route"].update(origin="manual-snapshot"), "history"),
             (
-                lambda c: c["route"]["execution_blockers"].append("本地快照不可用，仅提供订阅目录建议"),
+                lambda c: c["route"]["execution_blockers"].append(
+                    "本地快照不可用，仅提供订阅目录建议"
+                ),
                 "本地快照不可用，仅提供订阅目录建议",
             ),
         )

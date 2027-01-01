@@ -17,7 +17,7 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 - `route` 取自协调者本轮同一次查询的 `agentos.route/v1` 对象。拒绝事件列表、事件行、缓存缺号、历史写入错误和通用估算。禁止拿旧结果拼装、补字段、删限制或覆盖窗口。校验 JSON 时拒绝重名键、非有限数和类型转换。计数、序号和 ID 用整数，布尔值不能代替数字。
 - `expected_scope` 来自独立可信的协调上下文。上游只提供 `project` 或 `task` 层级，未提供可验证的具体项目或任务身份。协调者须在本地把原请求、当前项目、任务与返回值绑定，不能仅凭 `route_id` 认定归属。明确核准本次 Orca 独立执行、数据范围与预算后才传 `external_authorized=true`，核实隔离工作树后才传 `worktree_isolated=true`。二者任一缺失或为假均阻断。独立审查另传已核实的原作者客户端 `author` 和实际型号 `author_model`。
 - `expected_scope` 是封闭对象，只接受 `scope`、`external_authorized`、`worktree_isolated`、`author`、`author_model`。出现任何其他字段一律 `scope_overreach`，即使函数从不读取该字段：钱包、额外点数、资金来源、派发、付费回退、证明有效期、手工快照来源等都不能借协调上下文夹带。`author` 与 `author_model` 必须同时出现或同时缺失，只给其一即 `author_or_vendor`。缺字段不构成通过。
-- `verified_catalog` 是协调者传入的本机逐对核准记录数组，默认用空数组。每条恰好五个字符串字段，见下例。调用方只提供当前有效且已核的必要子集。禁止从路由、历史、默认绑定或对方自报生成核准记录。函数无法鉴别伪造的授权、目录或时钟。
+- `verified_catalog` 是协调者传入的本机逐对核准记录数组，默认用空数组。每条含五个字符串字段。仅 Claude Code 还需独立的 `native` 观察，见下文。调用方只提供当前有效且已核的必要子集。禁止从路由、历史、默认绑定或对方自报生成核准记录。函数无法鉴别伪造的授权、目录或时钟。
 - `now` 是调用方当前 Unix 秒。仅当 `at <= now < selection.until` 时允许预览。过期立即作废，禁止延长或当成并发、余量证明。
 - 输入 Schema（Draft 2020-12）描述本地四个参数，兼容上游说明字段和无候选的等待结果。结构校验后还要过下述跨字段门禁。对外只交接符合封闭输出 Schema 的必要字段。禁止转发完整路由、目录、原话、名册、账号、会话、终端、凭据、绝对路径和其他项目资料。陌生值置空或用固定错误码，不复制原始错误正文。
 
@@ -156,14 +156,21 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 
 **避免误读来源**　`policy.suggest` 的“等待指定客户端”“无合格候选，等待复核”和 `constrain` 的“原推荐默认绑定不符合指定模型或强度”只在非 screening 分支生成。`jury.blind_fit` 的“隔离工作区、双层角色或只读边界未核实”和 `main` 的“只读评审包单列，不进入项目席位”只作用于建议副本。以上若漂移到执行限制数组，一律硬阻断。`planning.advice/packet` 产生条件、排名、缺口与独立包，不新增顶层执行限制。额度、窗口、作者回避、隔离、策略禁止等还会体现在 `selection.blocked`、状态和规划字段，不能只检查执行限制数组。
 
-## 四客户端映射与核准
+## 客户端映射与核准
 
 | 路由客户端 | 参数预览边界 |
 | --- | --- |
 | codex | 仅 `gpt-6.3-astra` 与 medium/high/xhigh/max 四档逐对核准后原样透传给 `--agent codex`。不读 runtime 默认 high。persistent 必须阻断，禁止折算为 max |
 | agy | `gemini-4-neon` 或 `gemini-helium` 的 medium/high/xhigh，须逐对查到独立核准的 provider ID 和同档强度，映射 `--agent antigravity`。默认空，禁止拼接 ID、跨型号复用或把 `gemini-4-neon-high` 套给 Helium |
-| omp | 全阻断。当前启动清单无 omp，绑定还有 `1214` 后缀差异。禁止 `@worker`、简写、删后缀或切 kimi。未来须单独授权并确认原生可启动、完整型号及强度一致、订阅归属、每条路由与重试均禁钱包和额外扣费、无付费回退，更新契约和拒绝用例后再评审 |
+| claude | 仅限下述两款原生型号的 high 档。其他客户端的同名型号不可复用授权 |
+| omp | 本预览全阻断。客户端选择器不证明端点、身份与重试控制。禁止 `@worker`、简写、删后缀或切 kimi。未来须单独授权并确认原生可启动、完整型号及强度一致、订阅归属、每条路由与重试均禁钱包和额外扣费、无付费回退，更新契约和拒绝用例后再评审 |
 | vela | 全阻断。仅作建议（`recommendation_only=true`），无 `--agent vela`，禁止改派 omp 或 claude |
+
+### Claude Code 原生单席
+
+仅允许 `claude-opus-5-5` 和 `claude-sonnet-5-5` 搭配 `high`。两个字段分别透传。原生席位的 agent、client 和 pool 均为 `claude`，vendor 和 supplier 均为 `anthropic`，source 为 `native`，funding 和 entitlement 均为 `subscription`，simulated 为 false。拒绝网关、冲突的认证来源和风险警告。
+
+目录中对应的这一对必须另有 `native` 对象。可信宿主独立核验活动身份、官方订阅、禁超额、无 API key、helper、代理或端点覆盖后，按输入 Schema 填写显式布尔值、与席位相同的脱敏 `account_tag` 和覆盖当前时刻且不早于所选席位失效的 Unix 秒窗口 `[at, until)`。缺任何一项就等待。观察数据不进入输出。此函数只核对参数一致性，不采集订阅状态、不鉴别证明真伪。安装了客户端、目录列出型号或命令行解析成功，均不能证明本次使用官方订阅。独立评审的作者类型范围保持原样。
 
 ### Antigravity 逐对核验结论
 
@@ -185,7 +192,7 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 ### 原厂、订阅池与回避
 
 - 核对 `(client, model)` 的精确绑定后，再核对原厂、额度池和 provider ID。按 `jury.VENDORS`，上述两款 Gemini 均为 `google`。按 `sources.agy`，它们共用 `agy` 池的 `gemini-weekly` 和 `gemini-5h` 窗口。两个型号只有一个原厂，同厂合票，不能作为两家互相独立的评审。
-- Antigravity 也能列出 Anthropic 的 `claude-opus-5-5` 与 `claude-sonnet-5-5`，均列有 `low/medium/high`。第三方用量归 `third` 池的 `3p-weekly` 和 `3p-5h`，不能占用 Gemini 的窗口或借用其授权。上述 Claude 型号在 v1 全部阻断，不能映射为 Google、其他版本或其他客户端。池归属描述本地路由计量口径，目录无法证明具体会话的实际扣款。
+- Antigravity 也能列出 Anthropic 的 `claude-opus-5-5` 与 `claude-sonnet-5-5`，均列有 `low/medium/high`。第三方用量归 `third` 池的 `3p-weekly` 和 `3p-5h`，不能占用 Gemini 的窗口或借用其授权。上述 Claude 型号经 Antigravity 在 v1 全部阻断，不能映射为 Google、其他版本或其他客户端。池归属描述本地路由计量口径，目录无法证明具体会话的实际扣款。
 - **独立审查调用方升级**　`kind=review` 须从可信的实际执行记录提供 `expected_scope.author` 和 `expected_scope.author_model`。支持 `codex` 与 `gpt-6.3-astra`（`openai`），以及 `agy` 与表中任一型号（`google`）。旧调用只传客户端时返回 `author_or_vendor`。不得以代理、账号、池、默认型号或推荐结果推断作者原厂。上游即使已按 `author=agy` 排除 Google，也不能据此认定作者是 Google。作者为第三方、身份不明或型号冲突时停止，不得给第三方作者套用 Google 的回避规则。
 - `planning.excluded_vendors` 必须包含已核作者原厂，候选必须来自其他未被排除的原厂。原始席、排名及隔离包中缺少原厂声明或型号、客户端、池、原厂之间有冲突时，展示的 `vendor` 为 null，不能据此计票或补位。输出中的 `candidate` 始终仅供人工核对。
 

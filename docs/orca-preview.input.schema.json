@@ -52,10 +52,16 @@
         "required": ["client", "model", "effort", "provider_model_id", "provider_effort"],
         "properties": {
           "client": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"},
-          "provider_model_id": {"type": "string"}, "provider_effort": {"type": "string"}
+          "provider_model_id": {"type": "string"}, "provider_effort": {"type": "string"},
+          "native": {"$ref": "#/$defs/native"}
         },
         "allOf": [
+          {"if": {"properties": {"client": {"const": "claude"}}},
+           "then": {"required": ["native"], "properties": {"effort": {"const": "high"}}},
+           "else": {"not": {"required": ["native"]}}},
           {"oneOf": [
+            {"properties": {"client": {"const": "claude"}, "model": {"const": "claude-opus-5-5"}, "provider_model_id": {"const": "claude-opus-5-5"}}},
+            {"properties": {"client": {"const": "claude"}, "model": {"const": "claude-sonnet-5-5"}, "provider_model_id": {"const": "claude-sonnet-5-5"}}},
             {"properties": {"client": {"const": "codex"}, "model": {"const": "gpt-6.3-astra"}, "provider_model_id": {"const": "gpt-6.3-astra"}}},
             {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-4-neon"}, "provider_model_id": {"const": "gemini-4-neon"}}},
             {"properties": {"client": {"const": "agy"}, "model": {"const": "gemini-helium"}, "provider_model_id": {"const": "gemini-helium"}}}
@@ -71,6 +77,19 @@
     }
   },
   "$defs": {
+    "native": {
+      "type": "object", "additionalProperties": false,
+      "required": ["account_tag", "at", "until", "official_subscription", "active", "authenticated",
+                   "no_overage", "api_helper", "api_key", "endpoint_override", "proxy"],
+      "properties": {
+        "account_tag": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+        "at": {"$ref": "#/$defs/time"}, "until": {"$ref": "#/$defs/time"},
+        "official_subscription": {"const": true}, "authenticated": {"const": true},
+        "active": {"const": true}, "no_overage": {"const": true},
+        "api_helper": {"const": false}, "api_key": {"const": false},
+        "endpoint_override": {"const": false}, "proxy": {"const": false}
+      }
+    },
     "time": {"type": "number", "minimum": 0, "maximum": 1000000000000},
     "score": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
     "gap": {"type": "integer", "minimum": 0, "maximum": 8},
@@ -82,7 +101,7 @@
       "type": "object",
       "required": ["client", "model", "effort"],
       "properties": {
-        "client": {"enum": ["codex", "agy", "omp", "vela"]},
+        "client": {"enum": ["codex", "agy", "claude", "omp", "vela"]},
         "model": {"type": "string"},
         "effort": {"type": "string"},
         "vendor": {"type": "string"},

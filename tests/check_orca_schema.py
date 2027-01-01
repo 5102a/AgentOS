@@ -15,6 +15,7 @@ from tests.test_orca_preview import (
     THIRD_PARTY,
     example,
     fields,
+    native_claude,
 )
 
 
@@ -30,6 +31,19 @@ class SchemaTests(unittest.TestCase):
     def setUpClass(cls):
         cls.request = validator("input")
         cls.response = validator("output")
+
+    def test_native_claude_catalog(self):
+        for model in THIRD_PARTY:
+            req = native_claude(model)
+            self.request.validate(req)
+            result = preview(**req)
+            self.response.validate(result)
+            self.assertEqual(result["candidate"]["agent"], "claude")
+            result["candidate"]["agent"] = "antigravity"
+            self.assertFalse(self.response.is_valid(result))
+            req["verified_catalog"][0]["native"]["api_helper"] = True
+            self.assertFalse(self.request.is_valid(req))
+            self.response.validate(preview(**req))
 
     def test_documented_pairs(self):
         doc = (Path(__file__).parents[1] / "docs" / "orca-preview.md").read_text()
