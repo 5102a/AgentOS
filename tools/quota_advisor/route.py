@@ -115,7 +115,9 @@ def _sub_ok(row, state, est, role):
     if week is None:
         return False, "无周窗口"
     short = row.get("short")
-    if role == "bot":
+    # Paid overflow is on: past 100% the account bills credits. Included quota is
+    # fine to use, but nobody (bots included) may run it down below the floor.
+    if role == "bot" and not row.get("extra_usage"):
         if week <= 1:
             return False, "周余量不足"
         if short is not None and short <= 1:
@@ -287,7 +289,7 @@ def chain(
                     if stale:
                         cand["warnings"] = cand["warnings"] + ["使用未激活账号的旧读数，切换后以新读数为准"]
                     if r.get("extra_usage"):
-                        cand["warnings"] = cand["warnings"] + ["extraUsage 已开启（付费额度），严禁使用"]
+                        cand["warnings"] = cand["warnings"] + ["extraUsage 已开启：只用套餐内额度，严禁用到付费额度"]
                 out.append(cand)
         if not any_ok:
             blocked[pool] = "；".join(reasons) if reasons else "不可用"

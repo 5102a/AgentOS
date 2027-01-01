@@ -724,7 +724,21 @@ class AccountTests(unittest.TestCase):
         agy = [c for c in chain if c["pool"] == "agy"]
         self.assertEqual(agy, [])
 
-    def test_extra_usage_and_switch_warnings(self):
+    def test_extra_usage_account_keeps_floor_for_every_role(self):
+        for role in ("default", "bot", "review"):
+            q = snapshot(codex={**row(80), "extra_usage": True})
+            chain, _ = router.chain(role=role, size="small", q=q)
+            codex = [c for c in chain if c["pool"] == "codex"]
+            self.assertTrue(codex, role)
+            q = snapshot(codex={**row(15), "extra_usage": True})
+            chain, blocked = router.chain(role=role, size="small", q=q)
+            self.assertNotIn("codex", [c["pool"] for c in chain], role)
+            self.assertIn("20%", blocked["codex"])
+        # without paid overflow a bot may still use the reserved segment
+        chain, _ = router.chain(role="bot", size="small", q=snapshot(codex=row(15)))
+        self.assertIn("codex", [c["pool"] for c in chain])
+
+    def test_switch_account_warning(self):
         import time as _t
 
         now = int(_t.time())
@@ -732,12 +746,12 @@ class AccountTests(unittest.TestCase):
         q = snapshot()
         accts = [{**a, "state": sources.status(a, now)} for a in data["codex"]["accounts"]]
         accts[0]["week"] = 0
-        accts[1]["week"] = 80
+        accts[1].update({"week": 80, "extra_usage": False})
         q["codex"] = {**accts[1], "accounts": accts, "active": "system"}
         chain, _ = router.chain(role="default", size="small", q=q, now=now)
         codex = [c for c in chain if c["pool"] == "codex"][0]
-        self.assertTrue(any("extraUsage" in w for w in codex["warnings"]))
         self.assertTrue(any("切换账号" in w for w in codex["warnings"]))
+        self.assertFalse(any("extraUsage" in w for w in codex["warnings"]))
 
     def test_guard_switches_account_before_bot_set(self):
         import tempfile
@@ -751,7 +765,7 @@ class AccountTests(unittest.TestCase):
         q = snapshot(codex=row(0), agy=row(0), third=row(0))
         accts = [{**a, "state": sources.status(a, now)} for a in data["codex"]["accounts"]]
         accts[0]["week"] = 0
-        accts[1]["week"] = 80
+        accts[1].update({"week": 80, "extra_usage": False})
         q["codex"] = {**accts[1], "accounts": accts, "active": "system"}
         notice = {
             "id": "msg_notice3", "type": "status", "subject": "Re: 干活",
