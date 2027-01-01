@@ -40,6 +40,7 @@ def main(argv=None):
                 return 0 if status == "fenced" else 2
             if args.action != "reconcile" and ledger.frozen(ROOT):
                 return 2
+            ledger.verify(ROOT)
             permit, port = execution.controller(ROOT, args.task_key)
             values = (ROOT, permit, args.generation, args.request_id)
             if args.action == "resume":

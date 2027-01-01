@@ -117,6 +117,27 @@ real entitlement. The multiple-slot tests use only simulated providers.
 
 ## Execution boundary
 
+Keep the canonical private root (0700), database and `.execution-v1.seal`
+(0600) together. Only a trusted owner provisioning a genuinely new root may
+call `ledger.initialize(root)` once. The installer, CLI, stop and recovery
+never do this. Missing storage is not evidence of a new task.
+
+An existing unsealed v2 ledger needs a separate offline decision. Freeze
+all writers, verify quiescence, make a private backup and compare with the
+original independently held root and database device/inode pairs and the
+last known good offline SHA-256. Only then call
+`ledger.enroll(root, root_id=..., db_id=..., expected_sha256=...)` once.
+Never learn these expectations from a replacement or an unverified path.
+It retains the v2 rows and adds a ledger identity table. Keep old writers
+disabled. Never enroll during a software update or a recovery attempt.
+
+Each changed transaction rotates a database nonce and its private seal.
+An interrupted commit, moved file or stale snapshot can require manual
+investigation. Keep all evidence and holds, including stop markers. Never
+recreate the seal or retry work on a new database. A local seal cannot
+detect a coordinated rollback of both storage and seal by a privileged
+writer. The owner must protect their history independently.
+
 Only trusted operator code may import these modules. A worker with write
 access to the coordinator process, its state or its adapter can bypass local
 checks. Keep one private persistent root and one authority across triggers
@@ -157,7 +178,11 @@ the ledger unless integrated before their first request.
    must authenticate the source and associate actual supplier receipts with
    each try. Only opaque IDs and closed enums belong in the ledger.
    `execution.reconcile` accepts a known terminal command plus verified exit
-   and settlement. Unknown facts leave holds in place. Reconcile again with
+   and settlement. The business result must be `accepted` or `unfinished`.
+   Acceptance requires an accepted final try without refusal or stop.
+   Unfinished work can include an accepted model call. Valid observed tries
+   pin the member, acceptance and cost even while exit evidence is pending.
+   Unknown or contradictory facts leave holds in place. Reconcile again with
    corrected evidence. A crash before send leaves a frozen claim for operator
    investigation. There is no automatic expiry or takeover.
 6. Only a verified unfinished checkpoint or expressly safe unaccepted step
@@ -207,7 +232,8 @@ Shell payloads are rejected. `guard.py --apply --task-key T --generation N
 --request-id R --action reconcile` checks an existing request. Use
 `--action resume --step S` with the previous generation and a fresh request
 ID for a verified checkpoint. Use `--action retry` only for permitted
-in-place retry. `--action stop` records a local tombstone. The operator
+in-place retry before reconciling. `--action stop` records a local tombstone
+even when the original ledger is unavailable and the result is `unknown`. The operator
 must also stop the live client. Only `fenced` confirms a drained local gate.
 `in_flight` means a local adapter is still active. `unknown` means the task
 or lock cannot yet be reconciled. Keep all holds in either case. Adapters

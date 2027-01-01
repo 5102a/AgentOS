@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+import shutil
 import sqlite3
 import sys
 import time
@@ -40,6 +41,155 @@ class Review(unittest.TestCase):
     cli = baseline.Policy.cli
     target = baseline.Policy.target
     permit = baseline.Policy.permit
+
+    def guard_action(self, action):
+        args = ["--apply", "--task-key", self.p.task_id, "--action", action]
+        if action != "stop":
+            args.extend(["--generation", "1", "--request-id", "r1"])
+        with (
+            patch.object(guard, "ROOT", self.root),
+            patch.object(ex, "controller", return_value=(self.p, self.port)),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            return guard.main(args), output.getvalue().strip()
+
+    def test_recovery_requires_explicit_consistent_business(self):
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        del end["business"]
+        for update in (
+            {},
+            {"business": None},
+            {"business": "unknown"},
+            {"business": True},
+            {"business": "accepted", "refused": True},
+            {"business": "accepted", "stopped": True},
+        ):
+            with patch.dict(end, update):
+                self.assertEqual(self.guard_action("reconcile"), (2, ""))
+                self.assertTrue(ledger.busy(self.root))
+                with self.assertRaises(ledger.Wait):
+                    self.resume()
+        end["business"] = "accepted"
+        self.assertEqual(self.guard_action("reconcile"), (0, "accepted"))
+        self.assertEqual(self.guard_action("reconcile"), (0, "late"))
+        self.assertFalse(ledger.busy(self.root))
+        self.assertEqual(len(self.port.calls), 1)
+
+    def test_recovery_rejection_cannot_complete_or_retry(self):
+        self.p = replace(self.p, retry_once=True, paths=self.p.paths[:1])
+        self.port.proof["retry_owner"] = "native"
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0].update(accepted=False, cost="zero")
+        end["business"] = "accepted"
+        with self.assertRaises(ledger.Wait):
+            self.settle()
+        self.assertTrue(ledger.busy(self.root))
+        end["business"] = "unfinished"
+        with patch.dict(end, command="active", exited=False, retry_reason="unaccepted_429"):
+            with self.assertRaises(ledger.Wait):
+                ex.retry(self.root, self.p, 1, "r1", self.port)
+        self.assertEqual(len(self.port.calls), 1)
+        self.assertEqual(self.settle(), "stop")
+        self.assertFalse(ledger.busy(self.root))
+
+    def test_recovery_pin_and_generation_type(self):
+        with patch.dict(self.port.proof, generation=True), self.assertRaises(ledger.Wait):
+            self.start()
+        self.assertFalse(self.port.calls)
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        with patch.dict(end, command="absent"), self.assertRaises(ledger.Wait):
+            self.settle()
+        with patch.dict(receipt["tries"][0], accepted=False, cost="zero"), self.assertRaises(ledger.Wait):
+            self.settle()
+        self.assertTrue(ledger.busy(self.root))
+        self.assertEqual(self.settle(), "resume")
+
+    def test_recovery_missing_or_copied_ledger(self):
+        self.start()
+        self.port.receipts["r1"][1]["business"] = "accepted"
+        db = self.root / ledger.NAME
+        original = db.rename(self.root / "original")
+        marker = self.root / (".stop-" + ledger.digest(self.p.task_id))
+        for missing in (True, False):
+            if not missing:
+                shutil.copy2(original, db)
+            self.assertEqual(self.guard_action("stop"), (2, "unknown"))
+            self.assertTrue(marker.is_file())
+            self.assertEqual(self.guard_action("reconcile"), (2, ""))
+            with self.assertRaises(ledger.Wait):
+                self.start()
+            with self.assertRaises(ledger.Wait):
+                ledger.initialize(self.root)
+            self.assertEqual(db.exists(), not missing)
+        self.assertEqual(db.read_bytes(), original.read_bytes())
+        db.rename(self.root / "copy")
+        original.rename(db)
+        self.assertTrue(ledger.busy(self.root))
+        self.assertEqual(self.guard_action("reconcile"), (0, "stop"))
+        self.assertEqual(self.guard_action("stop"), (0, "fenced"))
+        self.assertEqual(len(self.port.calls), 1)
+
+    def test_recovery_in_place_rollback_and_seal_loss(self):
+        db = self.root / ledger.NAME
+        before = db.read_bytes()
+        self.start()
+        current = db.read_bytes()
+        db.write_bytes(before)
+        self.assertEqual(self.guard_action("stop"), (2, "unknown"))
+        with self.assertRaises(ledger.Wait):
+            ledger.busy(self.root)
+        db.write_bytes(current)
+        seal = self.root / ledger.SEAL
+        original = seal.rename(self.root / "saved-seal")
+        self.assertEqual(self.guard_action("reconcile"), (2, ""))
+        self.assertEqual(self.guard_action("stop"), (2, "unknown"))
+        self.assertFalse(seal.exists())
+        original.rename(seal)
+        self.assertTrue(ledger.busy(self.root))
+
+    def test_recovery_unprovisioned_or_wrong_permissions(self):
+        root = self.root / "empty"
+        root.mkdir(mode=0o700)
+        self.assertEqual(ledger.stop(root, "unregistered"), "unknown")
+        self.assertTrue((root / (".stop-" + ledger.digest("unregistered"))).exists())
+        self.assertFalse((root / ledger.NAME).exists())
+        self.assertFalse((root / ledger.SEAL).exists())
+        with self.assertRaises(ledger.Wait):
+            ledger.initialize(root)
+        self.start()
+        db = self.root / ledger.NAME
+        db.chmod(0o640)
+        self.assertEqual(self.guard_action("reconcile"), (2, ""))
+        self.assertEqual(self.guard_action("stop"), (2, "unknown"))
+        db.chmod(0o600)
+        self.assertTrue(ledger.busy(self.root))
+
+    def test_recovery_enrollment_requires_independent_pins(self):
+        root = self.root / "prior"
+        root.mkdir(mode=0o700)
+        path = root / ledger.NAME
+        path.touch(mode=0o600)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            ledger.upgrade(db)
+        pins = dict(
+            root_id=(root.stat().st_dev, root.stat().st_ino),
+            db_id=(path.stat().st_dev, path.stat().st_ino),
+            expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        with self.assertRaises(ledger.Wait):
+            ledger.enroll(root, **pins)
+        ledger.pause(root, True)
+        for change in ({"db_id": (1, 1)}, {"root_id": (1, 1)}, {"expected_sha256": "other"}):
+            with self.assertRaises(ledger.Wait):
+                ledger.enroll(root, **(pins | change))
+        ledger.enroll(root, **pins)
+        ledger.verify(root)
+        self.assertTrue(ledger.frozen(root))
+        with self.assertRaises(ledger.Wait):
+            ledger.enroll(root, **pins)
 
     def test_history_cycle_and_valid_third_step(self):
         self.p = replace(self.p, paths=(*self.p.paths, self.p.paths[0]), max_requests=3)
@@ -102,6 +252,9 @@ class Review(unittest.TestCase):
         self.assertEqual(self.settle(), "resume")
 
     def test_upgrade_stops_and_downgrade(self):
+        self.root = self.root / "legacy"
+        self.root.mkdir(mode=0o700)
+        (self.root / ledger.NAME).touch(mode=0o600)
         old = sqlite3.connect(self.root / ledger.NAME)
         old.executescript("""
             CREATE TABLE stopped(task PRIMARY KEY);
@@ -131,7 +284,7 @@ class Review(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("INSERT INTO attempts VALUES('t',1,'g','r','s','held',NULL)")
         self.assertEqual(self.start(), 1)
-        with ledger.write(self.root) as db:
+        with contextlib.closing(sqlite3.connect(self.root / ledger.NAME)) as db:
             db.execute("PRAGMA user_version=99")
         with self.assertRaises(ledger.Wait):
             ledger.busy(self.root)
@@ -903,7 +1056,8 @@ class Review(unittest.TestCase):
                     self.assertEqual(
                         guard.main([*flags, "--apply", "--action", "resume", "--task-key", "task"]), 2
                     )
-            self.assertFalse((self.root / ledger.NAME).exists())
+            with ledger.write(self.root) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM attempts_v2").fetchone())
             self.assertEqual(run.main(args), 0)
             more = ["--apply", "--task-key", self.p.task_id, "--generation", "1"]
             self.assertEqual(guard.main([*more, "--action", "reconcile", "--request-id", "r1"]), 0)

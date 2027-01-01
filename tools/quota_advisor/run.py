@@ -49,9 +49,14 @@ def main(argv=None):
         except ledger.Wait:
             print("wait: no verified execution path", file=sys.stderr)
             return 2
+    try:
+        busy = ledger.busy(ROOT)
+    except ledger.Wait:
+        print("wait: ledger unavailable", file=sys.stderr)
+        return 2
     chain, blocked = route.chain(
         q=store.states(ROOT),
-        busy=ledger.busy(ROOT),
+        busy=busy,
         bindings=store.observations(args.binding_receipt),
         **vars(route.locks(args)),
     )

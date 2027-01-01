@@ -224,9 +224,12 @@ def cmd_route(args):
         if not args.cached:
             with ledger.live(ROOT):
                 store.refresh(ROOT, conf, force=args.refresh, early=80)
-        chain, blocked = router.chain(
-            q=store.states(ROOT), busy=ledger.busy(ROOT), bindings=bindings, **vars(locks)
-        )
+        try:
+            chain, blocked = router.chain(
+                q=store.states(ROOT), busy=ledger.busy(ROOT), bindings=bindings, **vars(locks)
+            )
+        except ledger.Wait:
+            chain, blocked = [], {"policy": "ledger unavailable"}
     mode = args.select or "one"
     target = args.count if args.count is not None and 1 <= args.count <= 5 else 1
     if mode == "panel":

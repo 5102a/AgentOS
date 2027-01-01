@@ -193,6 +193,7 @@ def authorize(p, gen, request, port):
         isinstance(proof, Proof)
         and proof.permit_id == p.identity
         and all(proof.simulation is t.simulated for t in targets)
+        and type(proof.generation) is int
         and proof.generation == gen
         and proof.request_id == request
         and proof.no_overage is True
@@ -231,6 +232,7 @@ def issue(root, p, request, step, port, previous=0):
     """Authorize one bounded step. Never replay argv, create a chat or change accounts."""
     require(type(previous) is int and previous >= 0 and token(step), "checkpoint required")
     require(previous > 0 or step == p.first_step, "unauthorized initial step")
+    ledger.verify(root)
     gen = previous + 1
     if previous:
         with ledger.write(root) as db:
@@ -272,15 +274,20 @@ def issue(root, p, request, step, port, previous=0):
 def retry(root, p, gen, request, port):
     """One in-place retry owned by the original layer, after an explicit negative receipt."""
     require(p.retry_once is True, "retry disabled")
+    ledger.verify(root)
     with ledger.live(root):
         wire = authorize(p, gen, request, port)
     receipt, end = port.receipt(p.task_id, gen, request)
     negative = {"member": wire["members"][0], "accepted": False, "cost": "zero", "effects": "none"}
     require(
         isinstance(receipt, dict)
+        and isinstance(end, dict)
+        and type(receipt.get("generation")) is int
+        and type(receipt.get("max_requests")) is int
         and receipt == dict(wire, route_id=receipt.get("route_id"), tries=[negative])
         and receipt["tries"][0]["accepted"] is False
         and end.get("command") == "active"
+        and end.get("business", "unfinished") == "unfinished"
         and end.get("exited") is False
         and token(receipt.get("route_id"))
         and end.get("effect_receipts") == {}
@@ -300,8 +307,11 @@ def retry(root, p, gen, request, port):
 
 def reconcile(root, p, gen, request, port):
     """Only the trusted receipt source can settle an issued attempt."""
+    ledger.verify(root)
     wire = envelope(p, gen, request)
-    receipt, end = port.receipt(p.task_id, gen, request)
+    pair = port.receipt(p.task_id, gen, request)
+    require(isinstance(pair, (tuple, list)) and len(pair) == 2, "missing settlement evidence")
+    receipt, end = pair
     require(
         isinstance(receipt, dict)
         and type(receipt.get("generation")) is int
@@ -330,10 +340,12 @@ def reconcile(root, p, gen, request, port):
             require(item["member"] == tries[0]["member"], "retry changed target")
         if not item["accepted"]:
             require(item["cost"] == "zero" and item["effects"] == "none", "unsettled rejection")
-        if i == 0 and len(tries) == 2:
-            require(
-                not item["accepted"] and end.get("retry_reason") == "unaccepted_429", "retry not authorized"
-            )
+    ledger.observe_tries(root, p.task_id, gen, request, p.identity, receipt)
+    require(isinstance(end, dict), "missing terminal evidence")
+    if len(tries) == 2:
+        require(
+            not tries[0]["accepted"] and end.get("retry_reason") == "unaccepted_429", "retry not authorized"
+        )
     require(
         end.get("exited") is True
         and end.get("command") == "terminal"
@@ -343,13 +355,23 @@ def reconcile(root, p, gen, request, port):
         and type(end.get("refused")) is bool,
         "unsettled generation",
     )
+    business = end.get("business")
+    require(
+        type(business) is str
+        and (
+            business == "unfinished"
+            or (
+                business == "accepted" and tries[-1]["accepted"] and not end["stopped"] and not end["refused"]
+            )
+        ),
+        "unknown or inconsistent business outcome",
+    )
     state, step = "stop", None
     if not end["stopped"] and not end["refused"]:
-        if end.get("business") == "accepted" and tries[-1]["accepted"]:
+        if business == "accepted":
             state = "accepted"
         elif (
             gen < len(p.paths)
-            and end.get("business") == "unfinished"
             and end.get("failure") in ("model_unavailable", "quota", "interrupted")
             and token(end.get("next_step"))
             # Accepted work needs an independently checked remaining-step checkpoint.

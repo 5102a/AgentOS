@@ -2,12 +2,17 @@
 
 import fcntl
 import json
+import os
+import secrets
 import sqlite3
+import stat
+import tempfile
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 
 NAME = "execution-v1.sqlite3"
+SEAL = ".execution-v1.seal"
 VERSION = 2
 CODE = Path(__file__).resolve().parent
 SIDECAR = CODE.name == "advisor-v2"
@@ -96,38 +101,156 @@ def upgrade(db, *, legacy=False):
     db.execute(f"PRAGMA user_version={VERSION}")
 
 
-@contextmanager
-def write(root, *, timeout=5):
-    with closing(sqlite3.connect(root / NAME, isolation_level=None, timeout=timeout)) as db:
-        db.row_factory = sqlite3.Row
+def _private(path, *, directory=False):
+    info = path.lstat()
+    require(
+        path.resolve(strict=True) == path
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077
+        and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+        "private canonical ledger required",
+    )
+    return info.st_dev, info.st_ino
+
+
+def _identity(root):
+    return _private(root, directory=True), _private(root / NAME)
+
+
+def _connect(root, mode, timeout=5):
+    # Neither normal writes nor recovery may create or upgrade a database.
+    return sqlite3.connect(
+        (root / NAME).as_uri() + "?mode=" + mode, uri=True, isolation_level=None, timeout=timeout
+    )
+
+
+def _verify(root, db, identity):
+    require(_identity(root) == identity, "ledger replaced")
+    require(db.execute("PRAGMA user_version").fetchone()[0] == VERSION, "unsupported ledger version")
+    # This nonce belongs to the database actually opened by SQLite. A copied
+    # file has the wrong inode and an in-place old snapshot has the wrong nonce.
+    nonce = db.execute("SELECT nonce FROM ledger_identity WHERE id=1").fetchone()
+    _private(root / SEAL)
+    require(
+        nonce and (root / SEAL).read_bytes() == digest([str(root), identity, nonce[0]]).encode(),
+        "ledger continuity lost",
+    )
+
+
+def _commit(root, db, identity, *, first=False):
+    require(_identity(root) == identity, "ledger replaced")
+    if first:
+        db.execute("CREATE TABLE ledger_identity(id INTEGER PRIMARY KEY CHECK(id=1), nonce TEXT NOT NULL)")
+    if first or db.total_changes:
+        nonce = secrets.token_hex(32)
+        db.execute("INSERT OR REPLACE INTO ledger_identity VALUES(1,?)", (nonce,))
+        # Publish before committing under BEGIN IMMEDIATE. A crash in between
+        # deliberately leaves a mismatch requiring offline investigation.
+        with tempfile.NamedTemporaryFile(dir=root, prefix=".tmp-", delete=False) as f:
+            f.write(digest([str(root), identity, nonce]).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        if first:
+            os.link(f.name, root / SEAL)
+            os.unlink(f.name)
+        else:
+            os.replace(f.name, root / SEAL)
+        _sync(root)
+    require(_identity(root) == identity, "ledger replaced")
+    db.commit()
+
+
+def _sync(root):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def initialize(root):
+    """Trusted first-time setup only. Never call this in response to a missing file."""
+    _private(root, directory=True)
+    require(not os.path.lexists(root / SEAL) and not any(root.glob(NAME + "*")), "already provisioned")
+    require(not any(root.glob(".send-*")) and not any(root.glob(".stop-*")), "prior task markers")
+    (root / NAME).touch(mode=0o600, exist_ok=False)
+    identity = _identity(root)
+    with closing(_connect(root, "rw")) as db:
         db.execute("BEGIN IMMEDIATE")
         upgrade(db)
-        yield db
-        db.commit()
+        _commit(root, db, identity, first=True)
+
+
+def enroll(root, *, root_id, db_id, expected_sha256):
+    """One offline enrollment of a pre-seal v2 ledger with independent custody evidence."""
+    identity = root_id, db_id
+    require(frozen(root) and not os.path.lexists(root / SEAL), "frozen unregistered ledger required")
+    require(_identity(root) == identity, "wrong ledger")
+    with closing(_connect(root, "rw")) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        require(db.execute("PRAGMA user_version").fetchone()[0] == VERSION, "wrong version")
+        require(
+            db.execute("PRAGMA journal_mode").fetchone()[0] == "delete", "offline rollback journal required"
+        )
+        require(sha256((root / NAME).read_bytes()).hexdigest() == expected_sha256, "unverified history")
+        require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "damaged ledger")
+        require(
+            not db.execute("SELECT 1 FROM sqlite_master WHERE name='ledger_identity'").fetchone(),
+            "missing original seal",
+        )
+        db.execute("SELECT task,gen,state,terminal FROM attempts_v2 LIMIT 0")
+        _commit(root, db, identity, first=True)
+
+
+@contextmanager
+def write(root, *, timeout=5):
+    try:
+        identity = _identity(root)
+        with closing(_connect(root, "rw", timeout)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            _verify(root, db, identity)
+            yield db
+            _verify(root, db, identity)
+            _commit(root, db, identity)
+    except (sqlite3.Error, OSError) as exc:
+        raise Wait("unavailable ledger") from exc
+
+
+def verify(root):
+    with write(root):
+        pass
 
 
 def busy(root):
     path = root / NAME
-    if not path.exists():
+    if not os.path.lexists(path) and not os.path.lexists(root / SEAL):
         return set()
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA query_only=ON")
-        require(db.execute("PRAGMA user_version").fetchone()[0] in (0, VERSION), "unsupported ledger version")
-        return {r[0] for r in db.execute("SELECT resource FROM holds")}
+    try:
+        identity = _identity(root)
+        with closing(_connect(root, "ro")) as db:
+            db.execute("BEGIN")
+            if os.path.lexists(root / SEAL) or db.execute("PRAGMA user_version").fetchone()[0]:
+                _verify(root, db, identity)
+            return {r[0] for r in db.execute("SELECT resource FROM holds")}
+    except (sqlite3.Error, OSError) as exc:
+        raise Wait("unavailable ledger") from exc
 
 
 def migrate(root, backup):
     """Explicit operator action. Requires quiescence and a new, private backup."""
     require(frozen(root) and (root / NAME).is_file(), "frozen existing ledger required")
-    with closing(sqlite3.connect(root / NAME, isolation_level=None)) as db:
+    require(not os.path.lexists(root / SEAL), "registered ledger")
+    identity = _identity(root)
+    with closing(_connect(root, "rw")) as db:
         db.execute("BEGIN IMMEDIATE")
         require(db.execute("PRAGMA user_version").fetchone()[0] == 0, "not legacy")
         backup.touch(mode=0o600, exist_ok=False)
-        with closing(sqlite3.connect(root / NAME)) as src, closing(sqlite3.connect(backup)) as dest:
+        with closing(_connect(root, "ro")) as src, closing(sqlite3.connect(backup)) as dest:
             src.backup(dest)
             require(dest.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "backup failed")
         upgrade(db, legacy=True)
-        db.commit()
+        _commit(root, db, identity, first=True)
 
 
 def pin(root, supplier, slot, principal, resource):
@@ -172,7 +295,15 @@ def stop(root, task):
     """Persist stop independently of a hung adapter. Only a drained task is fenced."""
     key = digest(task)
     try:
-        (root / (".stop-" + key)).touch(mode=0o600)
+        _private(root, directory=True)
+        marker = root / (".stop-" + key)
+        if not os.path.lexists(marker):
+            try:
+                marker.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+        _private(marker)
+        _sync(root)
         with write(root, timeout=0.25) as db:
             db.execute("INSERT OR IGNORE INTO stopped(task) VALUES(?)", (key,))
             cancel_held(db, key)
@@ -189,7 +320,10 @@ def stop(root, task):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return "in_flight"
-            return "unknown" if unresolved else "fenced"
+            with write(root, timeout=0.25) as db:
+                require(db.execute("SELECT 1 FROM stopped WHERE task=?", (key,)).fetchone(), "stop missing")
+                held = db.execute("SELECT 1 FROM holds WHERE task=?", (key,)).fetchone()
+            return "unknown" if unresolved or held else "fenced"
     except (sqlite3.Error, OSError, Wait):
         return "unknown"
 
@@ -297,6 +431,24 @@ def bind_route(root, task, gen, request, grant_id, receipt):
         )
 
 
+def _try_pin(receipt):
+    # Delivery evidence can mature independently. A known acceptance, cost
+    # or member cannot be replaced when a missing terminal fact arrives.
+    return digest([[t["member"], t["accepted"], t["cost"]] for t in receipt["tries"]])
+
+
+def observe_tries(root, task, gen, request, grant_id, receipt):
+    with write(root) as db:
+        key = digest(task)
+        row = db.execute("SELECT * FROM attempts_v2 WHERE task=? AND gen=?", (key, gen)).fetchone()
+        require(row and row["request"] == digest(request) and row["grant_id"] == grant_id, "wrong attempt")
+        if row["state"] == "sent":
+            pin = _try_pin(receipt)
+            require(row["terminal"] in (None, pin), "conflicting prior attempt evidence")
+            if row["terminal"] is None:
+                db.execute("UPDATE attempts_v2 SET terminal=? WHERE task=? AND gen=?", (pin, key, gen))
+
+
 def check_egress(root, task, gen, request):
     require(not frozen(root) and not (root / (".stop-" + digest(task))).exists(), "paused or stopped")
     with write(root) as db:
@@ -309,7 +461,7 @@ def allow_retry(root, task, gen, request, grant_id, receipt):
     key = digest(task)
     with write(root) as db:
         row = current(db, key, gen, root=root)
-        require(row and row["state"] == "sent", "wrong retry")
+        require(row and row["state"] == "sent" and row["terminal"] is None, "wrong retry")
         require(
             not db.execute("SELECT 1 FROM effects WHERE task=? AND gen=?", (key, gen)).fetchone(),
             "side effect attempted",
@@ -364,6 +516,7 @@ def settle(root, task, gen, request, grant_id, receipt, end, state, next_step):
                 "INSERT OR IGNORE INTO late(task,gen,receipt) VALUES(?,?,?)", (key, gen, digest(receipt))
             )
             return "late"
+        require(row["terminal"] == _try_pin(receipt), "unverified attempt evidence")
         retried = db.execute("SELECT initial FROM retries WHERE task=? AND gen=?", (key, gen)).fetchone()
         require(len(receipt["tries"]) == 1 + int(bool(retried)), "missing retry or receipt")
         if retried:

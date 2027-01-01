@@ -265,6 +265,7 @@ class Policy(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        ledger.initialize(self.root)
         self.q = snapshot()
         self.port = Stub(self.q)
         self.locks = route.Locks(role="review", effort="high", isolation="isolated")

@@ -3,6 +3,7 @@ __pycache__/
 !magpie.fixture.json
 *.jsonl
 *.sqlite3*
+.execution-v1.seal
 opendesign/
 paused
 .tmp-*
