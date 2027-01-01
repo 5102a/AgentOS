@@ -569,6 +569,10 @@ class Review(unittest.TestCase):
     def test_claude_conflicts_at_either_cache_level(self):
         base = self.q["claude"]
         for key, value in (
+            ("authenticated", False),
+            ("wallet_enabled", True),
+            ("extra_usage", True),
+            ("warnings", ["unverified"]),
             ("api_key", True),
             ("proxy", True),
             ("no_overage", False),
@@ -583,6 +587,16 @@ class Review(unittest.TestCase):
                 store.save(self.root / "quota.json", {"claude": row})
                 rc, result = self.cli("--client", "claude", "--effort", "high")
                 self.assertEqual((rc, result["chain"]), (2, []))
+
+    def test_unrelated_claude_warnings_do_not_block_active_account(self):
+        good = self.q["claude"]
+        other = dict(good, id="unused", active=False, warnings=["unverified"], wallet_enabled=True)
+        self.q["claude"] = dict(good, active=good["id"], accounts=[other, good])
+        store.save(self.root / "quota.json", self.q)
+        self.assertEqual(self.cli("--client", "claude", "--effort", "high")[0], 0)
+        self.q["claude"]["authenticated"] = False
+        store.save(self.root / "quota.json", self.q)
+        self.assertEqual(self.cli("--client", "codex")[0], 0)
 
     def test_cached_preview_without_state_never_allocates(self):
         empty = self.root / "empty"

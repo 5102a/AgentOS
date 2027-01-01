@@ -219,9 +219,14 @@ def _single(route, expected, catalog, hard, now):
 
     if binding is CLAUDE and any(
         row.get("gateway") is not None
+        or row.get("warnings", []) != []
+        or any(
+            row.get(k, True) is not True
+            for k in ("no_overage", "official_subscription", "authenticated", "active")
+        )
         or any(
             row.get(k, False) is not False
-            for k in ("api_key", "api_helper", "proxy", "endpoint_override")
+            for k in ("api_key", "api_helper", "proxy", "endpoint_override", "extra_usage", "wallet_enabled")
         )
         or any(k in row for k in ("apiKeyHelper", "apiKey", "baseUrl", "endpoint"))
         for row in (route, selection, planning, plan, part, rank)
@@ -244,16 +249,10 @@ def _single(route, expected, catalog, hard, now):
             "funding",
             "simulated",
         )
-        if (
-            any(
-                k in plan and (plan[k] != part.get(k) or type(plan[k]) is not type(part.get(k)))
-                for k in identity
-            )
-            or any(
-                plan.get(k, True) is not True
-                for k in ("official_subscription", "authenticated", "active", "no_overage")
-            )
-            or plan.get("warnings")
+        if any(
+            k in row and (row[k] != part.get(k) or type(row[k]) is not type(part.get(k)))
+            for row in (route, selection, planning, plan, rank)
+            for k in identity
         ):
             hard.append("seat_mismatch")
 

@@ -195,6 +195,26 @@ class PreviewTests(unittest.TestCase):
         case["verified_catalog"][0].update(effort="max", provider_effort="max")
         self.check(case)
 
+    def test_native_conflicts_anywhere_on_the_selected_path(self):
+        for index in range(6):
+            for key, value in (
+                ("no_overage", False),
+                ("official_subscription", False),
+                ("authenticated", False),
+                ("active", False),
+                ("extra_usage", True),
+                ("wallet_enabled", True),
+                ("warnings", ["unverified"]),
+                ("source", "third"),
+                ("gateway", "other"),
+            ):
+                case = native_claude()
+                fields(case)[index][key] = value
+                self.check(case)
+        case = native_claude()
+        case["route"]["chain"] = [{"client": "other", "warnings": ["declined"]}]
+        self.check(case, True)
+
     def test_mixed_catalog_matches_only_selected_identity(self):
         other = native_claude(THIRD_PARTY[1])["verified_catalog"][0]
         other["native"]["account_tag"] = "b" * 64

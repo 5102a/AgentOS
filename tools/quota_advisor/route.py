@@ -160,7 +160,13 @@ def _members(pool, row, locks, est):
                 and a.get("api_helper") is False
                 and a.get("endpoint_override") is False
                 and all(
-                    item.get("api_key", False) is False
+                    item.get("authenticated", True) is True
+                    and item.get("warnings", []) == []
+                    and all(
+                        item.get(key, False) is False
+                        for key in ("wallet_enabled", "extra_usage", "paid_fallback", "useG1Credits")
+                    )
+                    and item.get("api_key", False) is False
                     and item.get("proxy", False) is False
                     and item.get("no_overage", True) is True
                     and item.get("official_subscription", True) is True
