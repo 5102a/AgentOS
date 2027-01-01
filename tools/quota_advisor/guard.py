@@ -462,12 +462,13 @@ def plan_worker(msg, q, state=None):
 
 def _fence_worker(dispatch, strict):
     """Stop the old dispatch so Orca cannot continue it later. With strict (a live
-    worker) the stop must be confirmed; otherwise an already exited worker passes."""
+    worker) the stop must be confirmed; otherwise an already exited worker passes.
+    Returns (ok, err_text) so a foreign-run refusal can be recorded and skipped."""
     err = None
     try:
         stopped = orca("orchestration", "worker-stop", "--dispatch", dispatch, "--json")
         if (stopped.get("result") or {}).get("state") in ("stopped", "failed", "succeeded"):
-            return True
+            return True, None
     except Exception as e:  # noqa: BLE001
         err = e
     try:
@@ -475,9 +476,39 @@ def _fence_worker(dispatch, strict):
     except Exception:  # noqa: BLE001
         show = {}
     if not strict and (show.get("liveness") == "exited" or show.get("state") in ("stopped", "failed", "succeeded")):
-        return True
+        return True, None
     print(f"  ✗ 停止旧 Worker 未确认 {dispatch}：{err or show.get('state')}", file=sys.stderr)
-    return False
+    return False, str(err) if err is not None else f"state={show.get('state')} liveness={show.get('liveness')}"
+
+
+APPLY_FAIL_LIMIT = 5  # give up after this many failed attempts for the same notice
+
+
+def _apply_error(a, handled, state, state_path, err):
+    """Record a failed apply so the same notice cannot spin forever. A foreign-run
+    refusal (consumer_fenced) can never be fixed from this session -> skip at once;
+    other errors are retried up to APPLY_FAIL_LIMIT times, then skipped with the error."""
+    text = str(err)
+    now = int(time.time())
+    fails = state.setdefault("apply_failures", {})
+    rec = fails.get(a["notice"]) or {"first": now, "count": 0}
+    rec.update({"at": now, "count": int(rec.get("count") or 0) + 1, "error": text[:300]})
+    fails[a["notice"]] = rec
+    foreign = "consumer_fenced" in text or "This caller coordinates Run" in text
+    if not foreign and rec["count"] < APPLY_FAIL_LIMIT:
+        store.save(state_path, state)
+        print(f"  ✗ {a['notice']} 处理失败（第 {rec['count']} 次，下轮重试）：{text[:200]}", file=sys.stderr)
+        return False
+    skipped = "foreign_run" if foreign else "apply_failed"
+    handled[a["notice"]] = {
+        "at": now, "kind": a.get("kind") or "worker", "task": a.get("task"),
+        "dispatch": a.get("dispatch"), "bot": a.get("bot"),
+        "skipped": skipped, "error": text[:300],
+    }
+    fails.pop(a["notice"], None)
+    store.save(state_path, state)
+    print(f"  ✗ {a['notice']} 标记跳过（{skipped}）：{text[:160]}", file=sys.stderr)
+    return True
 
 
 def _apply_bot(a, handled, state, state_path, now=None):
@@ -500,8 +531,8 @@ def _apply_bot(a, handled, state, state_path, now=None):
             "--body", body,
             "--json",
         )
-    except Exception as e:  # noqa: BLE001 - keep going, retry on the next tick
-        print(f"  ✗ {a['bot']} 切换/重发失败：{e}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - retried on the next tick, then skipped
+        _apply_error(a, handled, state, state_path, e)
         return
     closed = None
     if a.get("kind") == "bot_chat" and not a.get("home") and a.get("chat"):
@@ -537,14 +568,17 @@ def _apply_worker(a, handled, state, state_path):
         store.save(state_path, state)
         return
     if a.get("needs_stop") or a.get("fence"):
-        if not _fence_worker(a["dispatch"], strict=bool(a.get("needs_stop"))):
+        ok, err = _fence_worker(a["dispatch"], strict=bool(a.get("needs_stop")))
+        if not ok:
+            if err and ("consumer_fenced" in err or "This caller coordinates Run" in err):
+                _apply_error(a, handled, state, state_path, err)
             return
     retry_of = a["dispatch"]
     if c.get("needs_switch") and c.get("account"):
         try:
             orca("account", "select", "--agent", c["agent"], "--account", str(c["account"]), "--json")
-        except Exception as e:  # noqa: BLE001 - keep going, retry on the next tick
-            print(f"  ✗ 账号切换失败 {c.get('agent')}/{c.get('account')}：{e}", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001 - retried on the next tick, then skipped
+            _apply_error(a, handled, state, state_path, f"account select: {e}")
             return
     for attempt in (0, 1):
         try:
@@ -558,7 +592,7 @@ def _apply_worker(a, handled, state, state_path):
                 args += ["--run", a["run"]]
             res = orca(*args)
             break
-        except Exception as e:  # noqa: BLE001 - keep going, retry on the next tick
+        except Exception as e:  # noqa: BLE001 - retried on the next tick, then skipped
             text = str(e)
             m = re.search(r"latest attempt\. Retry with --retry-of (ctx_[0-9a-f]+)", text)
             if attempt == 0 and m:
@@ -570,7 +604,7 @@ def _apply_worker(a, handled, state, state_path):
                 if show.get("state") in ("stopped", "failed") and show.get("liveness") == "exited":
                     retry_of = latest
                     continue
-            print(f"  ✗ Worker 重试失败 {a['dispatch']}：{e}", file=sys.stderr)
+            _apply_error(a, handled, state, state_path, f"worker-start: {text}")
             return
     else:
         return

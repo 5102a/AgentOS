@@ -57,7 +57,7 @@ class ChainTests(unittest.TestCase):
         # No 20% floor: a subscription pool with a small remainder is still usable.
         chain, blocked = router.chain(role="default", size="small", q=snapshot())
         self.assertEqual(chain[0]["pool"], "codex")
-        self.assertEqual(chain[0]["model"], "gpt-6-luna")
+        self.assertEqual(chain[0]["model"], "gpt-6.3-astra")
         pools = [c["pool"] for c in chain]
         self.assertIn("agy", pools)  # 4% left is usable now
         self.assertNotIn("agy", blocked)
@@ -122,8 +122,15 @@ class ChainTests(unittest.TestCase):
                 router.chain(role="review", size="medium", author=author, q=snapshot())
 
     def test_exclude_model_only_drops_that_model(self):
-        chain, _ = router.chain(role="bot", size="medium", exclude_model="gpt-6-luna", q=snapshot())
-        self.assertEqual([c["model"] for c in chain if c["pool"] == "codex"], ["gpt-5.6-luna"])
+        # codex has a single model: excluding it drops the whole pool
+        chain, blocked = router.chain(role="bot", size="medium", exclude_model="gpt-6.3-astra", q=snapshot())
+        self.assertEqual([c["model"] for c in chain if c["pool"] == "codex"], [])
+        self.assertIn("排除", blocked["codex"])
+        # a pool with several models only loses the excluded one
+        chain, _ = router.chain(role="bot", size="medium", exclude_model="gemini-4-neon", q=snapshot())
+        agy = [c["model"] for c in chain if c["pool"] == "agy"]
+        self.assertNotIn("gemini-4-neon", agy)
+        self.assertIn("gemini-4-carbon", agy)
 
     def test_unlimited_requires_coding_plan_and_available(self):
         q = snapshot(
@@ -271,10 +278,10 @@ class SlimFixTests(unittest.TestCase):
         lines = [json.loads(x) for x in out.getvalue().strip().splitlines()]
         self.assertGreaterEqual(len(lines), 2)
         self.assertEqual(lines[0]["argv"][1], '{"a":1}')
-        self.assertEqual(lines[0]["argv"][2], "gpt-6-luna")
+        self.assertEqual(lines[0]["argv"][2], "gpt-6.3-astra")
         self.assertEqual(lines[0]["argv"][3], "high")
-        self.assertEqual(lines[1]["candidate"]["pool"], "codex")
-        self.assertEqual(lines[1]["candidate"]["model"], "gpt-5.6-luna")
+        self.assertEqual(lines[1]["candidate"]["pool"], "agy")
+        self.assertEqual(lines[1]["candidate"]["model"], "gemini-4-neon")
 
     def test_run_harness_filter_is_applied(self):
         import io
@@ -411,7 +418,7 @@ class GuardTests(unittest.TestCase):
             self.assertEqual([c for c in calls if c[:2] == ("orchestration", "send")], [])
 
 class GuardWorkerTests(unittest.TestCase):
-    def _run(self, messages, show_state, bots_map, fake_extra=None, fake_chats=None, state_pre=None):
+    def _run(self, messages, show_state, bots_map, fake_extra=None, fake_chats=None, state_pre=None, fail=None):
         import tempfile
         import time as _t
         from unittest import mock
@@ -423,6 +430,10 @@ class GuardWorkerTests(unittest.TestCase):
 
         def fake_orca(*args):
             calls.append(tuple(args))
+            if fail:
+                why = fail(args)
+                if why:
+                    raise RuntimeError(why)
             if args[:2] == ("orchestration", "worker-show"):
                 return {"result": show_state}
             if args[:2] == ("orchestration", "worker-start"):
@@ -490,7 +501,7 @@ class GuardWorkerTests(unittest.TestCase):
         self.assertIn("local", a)
         # failed model is excluded; codex is the first eligible worker candidate here
         self.assertEqual(a[a.index("--agent") + 1], "codex")
-        self.assertEqual(a[a.index("--model") + 1], "gpt-6-luna")
+        self.assertEqual(a[a.index("--model") + 1], "gpt-6.3-astra")
         self.assertIn("msg_esc1", state["handled"])
         self.assertEqual(state["worker_retries"]["task_t1"][0]["to_dispatch"], "ctx_new1")
 
@@ -576,7 +587,7 @@ class GuardWorkerTests(unittest.TestCase):
         self.assertEqual(a[a.index("--retry-of") + 1], "ctx_q1")
         self.assertEqual(a[a.index("--task") + 1], "task_q1")
         self.assertEqual(a[a.index("--agent") + 1], "codex")
-        self.assertEqual(a[a.index("--model") + 1], "gpt-6-luna")
+        self.assertEqual(a[a.index("--model") + 1], "gpt-6.3-astra")
         self.assertEqual(state["handled"]["msg_quota1"]["kind"], "worker_quota")
         rec = state["worker_retries"]["task_q1"][0]
         self.assertEqual(rec["from_pool"], "third")
@@ -600,20 +611,20 @@ class GuardWorkerTests(unittest.TestCase):
         show = {
             "dispatchId": "ctx_q2", "taskId": "task_q2", "runId": "run_q", "state": "failed",
             "liveness": "exited", "terminalState": "released",
-            "settings": {"configured": {"model": "gpt-6-luna", "effort": "high"}},
+            "settings": {"configured": {"model": "gpt-6.3-astra", "effort": "high"}},
         }
         pre = {
             "since": 1, "chat_since": int(_t.time()) + 3600,
             "worker_retries": {"task_q2": [
-                {"at": 1, "to_pool": "codex", "to_model": "gpt-6-luna", "to_account": None},
-                {"at": 2, "to_pool": "codex", "to_model": "gpt-5.6-luna", "to_account": None},
+                {"at": 1, "to_pool": "codex", "to_model": "gpt-6.3-astra", "to_account": None},
+                {"at": 2, "to_pool": "codex", "to_model": "gpt-6.3-astra", "to_account": None},
             ]},
         }
         rc, calls, state = self._run([msg], show, [], {"msg_quota2": full}, state_pre=pre)
         starts = [c for c in calls if c[:2] == ("orchestration", "worker-start")]
         self.assertEqual(len(starts), 1)
         a = starts[0]
-        # both codex models already tried -> next pool (antigravity) immediately, no retry cap
+        # codex already tried -> next pool (antigravity) immediately, no retry cap
         self.assertEqual(a[a.index("--agent") + 1], "antigravity")
         self.assertEqual(a[a.index("--model") + 1], "gemini-4-neon")
         self.assertEqual(state["handled"]["msg_quota2"]["kind"], "worker_quota")
@@ -657,6 +668,95 @@ class GuardWorkerTests(unittest.TestCase):
         rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"内容运营与增长": [chat]})
         self.assertEqual([c for c in calls if c[:2] in (("bot", "set"), ("orchestration", "send"))], [])
         self.assertEqual(state["handled"], {})
+
+    def test_foreign_run_worker_notice_is_skipped_not_retried_forever(self):
+        import time as _t
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        err = 'Internal error: Provider request failed: 503 no eligible upstream account is currently available'
+        msg = {
+            "id": "msg_esc_foreign", "type": "escalation", "subject": "Worker stopped on an error without reporting",
+            "created_at": now, "body": "Error: " + err,
+        }
+        full = {**msg, "payload": json.dumps({
+            "taskId": "task_foreign", "dispatchId": "ctx_foreign", "agent": "omp", "error": err,
+        })}
+        show = {"dispatchId": "ctx_foreign", "taskId": "task_foreign", "runId": "run_other", "state": "stopped",
+                "liveness": "exited", "terminalState": "released",
+                "settings": {"configured": {"model": "astergate-local/anthropic-compat/kimi-k3.2-flash-eco"}}}
+
+        def fail(args):
+            if args[:2] == ("orchestration", "worker-start"):
+                return "consumer_fenced: This caller coordinates Run run_mine, not run_other"
+            return None
+
+        rc, calls, state = self._run([msg], show, [], {"msg_esc_foreign": full}, fail=fail)
+        self.assertEqual(rc, 0)
+        self.assertEqual(state.get("worker_retries") or {}, {})
+        self.assertEqual(state.get("apply_failures") or {}, {})
+        self.assertEqual(state["handled"]["msg_esc_foreign"]["skipped"], "foreign_run")
+        self.assertIn("consumer_fenced", state["handled"]["msg_esc_foreign"]["error"])
+        # a second run must not try it again
+        rc2, calls2, state2 = self._run([msg], show, [], {"msg_esc_foreign": full}, fail=fail, state_pre=state)
+        self.assertEqual([c for c in calls2 if c[:2] == ("orchestration", "worker-start")], [])
+
+    def test_repeated_apply_failure_is_capped_and_skipped(self):
+        import time as _t
+
+        now = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(int(_t.time()) + 5))
+        err = 'Internal error: Provider request failed: 503 no eligible upstream account is currently available'
+        msg = {
+            "id": "msg_esc_flaky", "type": "escalation", "subject": "Worker stopped on an error without reporting",
+            "created_at": now, "body": "Error: " + err,
+        }
+        full = {**msg, "payload": json.dumps({
+            "taskId": "task_flaky", "dispatchId": "ctx_flaky", "agent": "omp", "error": err,
+        })}
+        show = {"dispatchId": "ctx_flaky", "taskId": "task_flaky", "runId": "run_x", "state": "stopped",
+                "liveness": "exited", "terminalState": "released",
+                "settings": {"configured": {"model": "astergate-local/anthropic-compat/kimi-k3.2-flash-eco"}}}
+
+        def fail(args):
+            if args[:2] == ("orchestration", "worker-start"):
+                return "boom: transient gateway error"
+            return None
+
+        state = None
+        for _ in range(5):
+            rc, calls, state = self._run([msg], show, [], {"msg_esc_flaky": full}, fail=fail, state_pre=state)
+        self.assertEqual(state["handled"]["msg_esc_flaky"]["skipped"], "apply_failed")
+        self.assertIn("boom", state["handled"]["msg_esc_flaky"]["error"])
+        self.assertNotIn("msg_esc_flaky", state.get("apply_failures", {}))
+
+    def test_silent_chat_uses_full_original_text(self):
+        import time as _t
+        from unittest import mock
+
+        import guard
+
+        now_ms = int(_t.time() * 1000)
+        chat = {
+            "id": "chat-fail-full", "title": "复查", "home": False,
+            "lastAsked": "复查 personal-skills 四个已变基待终验切片（G05b 7a154778d37c、G41 f7b1e2325bef、G61 166988e12a6d、G62 525d8be5df84）。先用 agentos route --type review --author omp 查 Codex/Antigravity 评审额度是否达准入线；获准则按 /Users/linchao/Libra",
+            "lastSaid": None, "closed": False,
+            "lastTurn": {"state": "settled", "at": now_ms + 5000, "outcome": "failure"},
+        }
+        bot = {"name": "内容运营与增长", "agent": "antigravity"}
+        full = chat["lastAsked"] + " 后续正文完整结束。"
+        rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"内容运营与增长": [chat]})
+        sends = [c for c in calls if c[:2] == ("orchestration", "send")]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("复查 personal-skills", sends[0][sends[0].index("--body") + 1])
+        # full_asked falls back to lastAsked when there is no journal row
+        self.assertEqual(guard.full_asked("nope", "fallback"), "fallback")
+        with mock.patch.object(guard, "ORCA_DB", Path("/nonexistent/agent-session-domain.db")):
+            self.assertEqual(guard.full_asked("nope", "fallback"), "fallback")
+        # with a journal answer it returns the full text
+        with mock.patch.object(guard, "full_asked", lambda cid, last: full if cid == chat["id"] else last):
+            rc, calls, state = self._run([], {}, [bot], {}, fake_chats={"内容运营与增长": [chat]})
+        sends = [c for c in calls if c[:2] == ("orchestration", "send")]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("后续正文完整结束", sends[0][sends[0].index("--body") + 1])
 
 
 
@@ -874,6 +974,50 @@ def account_payload(now=None, cx_active="system", ag_active="agy-b"):
 
 
 class AccountTests(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+
+        # Model lists come from the real codex models_cache.json files; pin them off
+        # here so the account fixtures are deterministic. The per-account model
+        # filter has its own test below.
+        self._patch = mock.patch.object(sources, "_codex_models", lambda account_id: None)
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+
+    def test_codex_only_gpt63_astra_and_per_account_models(self):
+        from unittest import mock
+
+        models = {"system": ["gpt-6-luna", "gpt-5.6-luna"], "cx-pro": ["gpt-6.3-astra", "gpt-6-luna"]}
+        import time as _t
+
+        now = int(_t.time())
+        with mock.patch.object(sources, "_codex_models", lambda aid: models.get(aid)):
+            data = sources.account_rows(account_payload(now=now))
+        accts = [{**a, "state": sources.status(a, now)} for a in data["codex"]["accounts"]]
+        for a in accts:
+            if a["id"] == "cx-pro":
+                a["week"] = 80
+                a["extra_usage"] = False
+        q = snapshot()
+        q["codex"] = {"accounts": accts, "active": "system", "state": "有效"}
+        chain, blocked = router.chain(role="default", size="small", q=q, now=now)
+        codex = [c for c in chain if c["pool"] == "codex"]
+        # only gpt-6.3-astra is routed; the free system account does not offer it
+        self.assertTrue(codex)
+        self.assertEqual({c["model"] for c in codex}, {"gpt-6.3-astra"})
+        self.assertEqual({c["account"] for c in codex}, {"cx-pro"})
+        # the free system account is skipped (its models cache has no gpt-6.3-astra)
+        self.assertNotIn("system", {c["account"] for c in codex})
+        # when the Pro account has no quota either, the reason names the missing model
+        for a in accts:
+            if a["id"] == "cx-pro":
+                a["week"] = 0
+        chain, blocked = router.chain(role="default", size="small", q=q, now=now)
+        self.assertNotIn("codex", [c["pool"] for c in chain])
+        self.assertIn("账号未提供 gpt-6.3-astra", blocked["codex"])
+
     def test_account_rows_two_codex_accounts_and_month_window(self):
         data = sources.account_rows(account_payload())
         cx = {a["id"]: a for a in data["codex"]["accounts"]}

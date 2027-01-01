@@ -26,7 +26,9 @@ BOT_EXTRA = ("third",)
 GO = ("go02", "go03", "go04", "go05")
 
 POOLS = {
-    "codex": {"agent": "codex", "vendor": "openai", "models": ["gpt-6-luna", "gpt-5.6-luna"]},
+    # Codex: only gpt-6.3-astra (AgentOS model spec; GPT-6-Luna is not used).
+    # Per-account availability comes from each codex account's models cache.
+    "codex": {"agent": "codex", "vendor": "openai", "models": ["gpt-6.3-astra"]},
     "agy": {
         "agent": "antigravity",
         "vendor": "google",
@@ -92,6 +94,7 @@ EFFORT = {
     "bot": "high",
 }
 ROLES = ("default", "smol", "slow", "plan", "review", "bot")
+CODEX_EFFORTS = ("medium", "high", "xhigh", "max")  # gpt-6.3-astra approved levels
 TRANSIENT_STATES = ("读取失败 · 旧值停用", "已过期", "已到重置点")
 STALE_GRACE = 1800  # seconds a last-known reading stays usable after a probe failure
 TYPE_ROLE = {
@@ -257,8 +260,24 @@ def chain(
             if not ok:
                 reasons.append(f"{label}: {why}" if label else why)
                 continue
+            # Per-account model availability: codex accounts carry the model list
+            # their CLI actually offers (the free sign-in has no gpt-6.3-astra).
+            acct_models = r.get("models") if acct is not None else None
+            if isinstance(acct_models, list):
+                use_models = [m for m in models if m in acct_models]
+                if not use_models:
+                    reasons.append(
+                        f"{label}: 账号未提供 {', '.join(models)}" if label else f"账号未提供 {', '.join(models)}"
+                    )
+                    continue
+            else:
+                use_models = models
             any_ok = True
-            for model in models:
+            for model in use_models:
+                pool_effort = effort
+                if pool == "codex" and pool_effort not in CODEX_EFFORTS:
+                    # gpt-6.3-astra is only approved for medium/high/xhigh/max.
+                    pool_effort = "medium" if pool_effort == "low" else "high"
                 cand = {
                     "rank": len(out) + 1,
                     "pool": pool,
@@ -266,7 +285,7 @@ def chain(
                     "harness": meta["agent"],
                     "agent": meta["agent"],
                     "model": model,
-                    "effort": effort,
+                    "effort": pool_effort,
                     "vendor": meta["vendor"],
                     "funding": "subscription" if pool in SUBSCRIPTION or pool == "third" else "coding_plan",
                     "projected_week": round(r["week"] - est, 2) if r.get("week") is not None else None,

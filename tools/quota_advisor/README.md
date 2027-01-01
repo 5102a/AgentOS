@@ -68,6 +68,12 @@ Nothing here dispatches, enrolls, or spends. Recommendations are advisory.
 - **No author-vendor exclusion** (removed 2027-01-01): review may use the author's own
   vendor like any other role. `--author` is accepted for compatibility and ignored.
 - Model lists per pool live in `route.POOLS`; failed models are excluded by name.
+  Codex routes only `gpt-6.3-astra` (AgentOS model spec, 2027-01-01: GPT-6-Luna is
+  not used). Availability is per account: each codex account's
+  `models_cache.json` (system `~/.codex/`, managed accounts under
+  `~/Library/Application Support/Orca/codex-accounts/<id>/home/`) is read; the free
+  system sign-in does not list `gpt-6.3-astra`, so the codex pool is the managed Pro
+  account. Effort is clamped to the approved medium/high/xhigh/max levels.
 ## Install
 
 Copy all files into `~/Library/Application Support/AgentOS/quota-advisor/` (private

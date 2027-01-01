@@ -10,6 +10,7 @@ import subprocess as sp
 import time
 import urllib.request as http
 from datetime import datetime
+from pathlib import Path
 
 TTL = 120
 ORCA_TTL = 360  # Orca refreshes its account readings about every 5 minutes
@@ -266,6 +267,27 @@ def _codex_reading(reading):
     return out
 
 
+def _codex_models(account_id):
+    """Model slugs the codex CLI lists for this account (codex models_cache.json).
+
+    The free system sign-in lists only gpt-6-luna / gpt-5.6-luna; the managed Pro
+    account also lists gpt-6.3-astra. Returns None when the cache is unreadable."""
+    home = Path.home()
+    if account_id == "system":
+        cache = home / ".codex" / "models_cache.json"
+    else:
+        cache = home / "Library" / "Application Support" / "Orca" / "codex-accounts" / str(account_id) / "home" / "models_cache.json"
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    out = [
+        m["slug"] for m in data.get("models") or []
+        if isinstance(m, dict) and m.get("slug") and m.get("visibility") != "hide"
+    ]
+    return out or None
+
+
 def _agy_buckets(reading):
     if (reading.get("status") or "ok") != "ok" or reading.get("error"):
         raise ValueError()
@@ -330,6 +352,9 @@ def account_rows(payload):
             "inactive": m["id"] != active_cx,
             "ttl": ORCA_TTL,
         })
+        mods = _codex_models(m["id"])
+        if mods is not None:
+            row["models"] = mods
         codex_rows.append(row)
 
     ag = res.get("antigravity") or {}
