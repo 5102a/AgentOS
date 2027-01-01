@@ -14,6 +14,7 @@ mod executor;
 mod files;
 mod observe;
 pub use observe::HookDecision;
+pub use resources::lease;
 mod planner;
 mod projects;
 mod registry;
