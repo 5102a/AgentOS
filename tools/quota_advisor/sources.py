@@ -23,6 +23,7 @@ def funding_observation(funding, entitlement, *records):
             row.get("funding", funding) != funding
             or row.get("entitlement", entitlement) != entitlement
             or row.get("no_overage", True) is not True
+            or row.get("rateLimitReachedType")
             or (row.get("ordinaryUsageAllowed") is not None and row["ordinaryUsageAllowed"] is not True)
             or (row.get("spendControlReached") is not None and row["spendControlReached"] is not False)
             or any(row.get(k, False) is not False for k in ("paid_fallback", "useG1Credits", "fallback"))
@@ -162,6 +163,12 @@ def _remaining(used):
     return round(100 - number(used, 100), 4)
 
 
+def _window_remaining(window):
+    if window.get("error") or (window.get("status") or "ok") != "ok":
+        raise ValueError("unavailable quota window")
+    return _remaining(window["usedPercent"])
+
+
 def _codex_reading(reading):
     """One codex account rate-limit object (`orca account list --json` shape)."""
     if (
@@ -172,27 +179,39 @@ def _codex_reading(reading):
         or reading.get("ordinaryUsageAllowed") is False
     ):
         raise ValueError()
-    windows = [reading[k] for k in ("weekly", "monthly", "session") if reading.get(k)]
-    if not windows:
-        raise ValueError()
-    weekly = [w for w in windows if 10080 <= (w.get("windowMinutes") or 0) < 40000]
-    monthly = [w for w in windows if (w.get("windowMinutes") or 0) >= 40000]
-    short = [w for w in windows if 0 < (w.get("windowMinutes") or 0) <= 1440]
-    if weekly:
-        w, out = weekly[0], {"window": "week"}
-    elif monthly:
-        w, out = monthly[0], {"window": "month"}
-    else:
-        raise ValueError()
-    out["plan"] = reading.get("planType") or "unknown"
-    out["week"] = _remaining(w["usedPercent"])
-    out["reset"] = _secs(w["resetsAt"])
+    # The keys are display slots. Durations identify the applicable limits.
+    long, short = [], []
+    for key in ("weekly", "monthly", "session"):
+        w = reading.get(key)
+        if w is None:
+            continue
+        if not isinstance(w, dict):
+            raise ValueError("invalid quota window")
+        minutes = w.get("windowMinutes")
+        if minutes is None:
+            continue
+        minutes = number(minutes)
+        if minutes >= 10080:
+            long.append(w)
+        elif 0 < minutes <= 1440:
+            short.append(w)
+    if not long:
+        raise ValueError("missing long window")
+    # Project the tightest allowance but expire at the first applicable reset.
+    remaining, duration = min((_window_remaining(w), w["windowMinutes"]) for w in long)
+    out = {
+        "window": "month" if duration >= 40000 else "week",
+        "plan": reading.get("planType") or "unknown",
+        "week": remaining,
+        "reset": min(_secs(w["resetsAt"]) for w in long),
+        "at": _secs(reading.get("updatedAt") or 0),
+    }
     if short:
-        s = short[0]
-        out["short"] = _remaining(s["usedPercent"])
-        out["short_reset"] = _secs(s["resetsAt"]) if s.get("resetsAt") else None
-    out["at"] = _secs(reading.get("updatedAt") or 0)
-    out.update(funding_observation("subscription", "subscription", reading, w, *short[:1]))
+        out["short"] = min(_window_remaining(w) for w in short)
+        out["short_reset"] = min(
+            (_secs(w["resetsAt"]) for w in short if w.get("resetsAt") is not None), default=None
+        )
+    out.update(funding_observation("subscription", "subscription", reading, *long, *short))
     return out
 
 
@@ -240,22 +259,26 @@ def _agy_buckets(reading):
     ):
         raise ValueError()
     rows = reading.get("buckets") or []
-    buckets = {b.get("id"): b for b in rows}
-    if len(buckets) != len(rows):
-        raise ValueError("duplicate bucket")
     out = {}
     for prefix, key in (("gemini", "agy"), ("3p", "third")):
         data = {}
         observed = [reading]
         for kind, k, r in (("weekly", "week", "reset"), ("5h", "short", "short_reset")):
-            b = buckets.get(prefix + "-" + kind)
-            if not b:
+            matches = [b for b in rows if isinstance(b, dict) and b.get("id") == prefix + "-" + kind]
+            if not matches:
                 continue
+            if len(matches) != 1:
+                break
+            b = matches[0]
             observed.append(b)
-            data[k] = _remaining(b["usedPercent"])
-            data[r] = _secs(b["resetsAt"]) if b.get("resetsAt") else None
-        if data:
-            out[key] = dict(data, **funding_observation("subscription", "subscription", *observed))
+            try:
+                data[k] = _window_remaining(b)
+                data[r] = _secs(b["resetsAt"]) if b.get("resetsAt") is not None else None
+            except (ValueError, KeyError, TypeError):
+                break
+        else:
+            if data:
+                out[key] = dict(data, **funding_observation("subscription", "subscription", *observed))
     return out
 
 

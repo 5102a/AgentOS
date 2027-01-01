@@ -64,6 +64,14 @@ harness, vendor, account tag and resource must match exactly in type and
 value. Inactive accounts and other models' vendor assertions do not apply.
 Matching cached fields never authorize execution.
 
+For Codex, the configured week or month windows share the long-window
+projection. The smallest remaining percentage and the earliest reset apply
+independently. Evaluate every applicable long and session window for cost
+restrictions, including a second window of the same duration. At least one
+long window is required. Absent or unconfigured windows add no capacity or
+restriction. Zero usage means full remaining capacity. A reset at time zero
+is expired. Antigravity checks each model bucket independently.
+
 Funding must agree across the selected account or model, its applicable
 summary, quota windows and exit binding. Native clients use a subscription.
 Direct OMP uses a covered coding plan with unlimited entitlement. A compatible
@@ -132,6 +140,11 @@ It retains the v2 rows and adds a ledger identity table. Keep old writers
 disabled. Never enroll during a software update or a recovery attempt.
 
 Each changed transaction rotates a database nonce and its private seal.
+Ordinary writers acquire the exclusive SQLite lock before rotation. If a
+reader prevents stop from acquiring it, the stop marker survives and the
+original seal remains valid. Reconcile only with complete independent
+evidence. A registered retry requires both tries and its exact original
+receipt. A partial report neither settles the hold nor grants a new retry.
 An interrupted commit, moved file or stale snapshot can require manual
 investigation. Keep all evidence and holds, including stop markers. Never
 recreate the seal or retry work on a new database. A local seal cannot

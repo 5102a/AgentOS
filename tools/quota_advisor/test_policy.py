@@ -707,6 +707,8 @@ class Policy(unittest.TestCase):
         for record in (raw, raw["codingPlan"], raw["codingPlan"]["windows"][0]):
             with patch.dict(record, paid_fallback=True):
                 self.assertTrue(opendesign_billing.parse_preview(raw, "room1", models[0], now).get("blocked"))
+        with patch.dict(raw["codingPlan"]["windows"][0], resetsAt=0), self.assertRaises(ValueError):
+            opendesign_billing.parse_preview(raw, "room1", models[0], now)
         self.assertNotIn("synthetic-member", json.dumps(q))
         self.assertFalse(route.chain(q=q, client="omp")[0])
 

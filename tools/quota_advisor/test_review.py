@@ -235,6 +235,47 @@ class Review(unittest.TestCase):
         receipt["route_id"] = "route-r1"
         self.assertEqual(self.settle(), "accepted")
 
+    def test_registered_retry_partial_receipt_does_not_replace_complete_evidence(self):
+        self.p = replace(self.p, retry_once=True, paths=self.p.paths[:1])
+        self.port.proof["retry_owner"] = "native"
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        first = receipt["tries"][0]
+        first.update(accepted=False, cost="zero")
+        end.update(retry_reason="unaccepted_429", command="active", exited=False)
+        ex.retry(self.root, self.p, 1, "r1", self.port)
+        with patch.dict(receipt, tries=[first]):
+            with self.assertRaises(ledger.Wait):
+                self.settle()
+            with self.assertRaises(ledger.Wait):
+                ex.retry(self.root, self.p, 1, "r1", self.port)
+        end.update(command="terminal", exited=True, business="accepted")
+        with patch.dict(first, accepted=True, cost="included"), self.assertRaises(ledger.Wait):
+            self.settle()
+        self.assertTrue(ledger.busy(self.root))
+        self.assertEqual(self.settle(), "accepted")
+        self.assertEqual(self.settle(), "late")
+        self.assertFalse(ledger.busy(self.root))
+        self.assertEqual(len(self.port.calls), 2)
+
+    def test_unregistered_retry_receipt_does_not_reopen_retry(self):
+        self.p = replace(self.p, retry_once=True, paths=self.p.paths[:1])
+        self.port.proof["retry_owner"] = "native"
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        accepted = receipt["tries"][0]
+        first = dict(accepted, accepted=False, cost="zero")
+        receipt["tries"] = [first, accepted]
+        end.update(retry_reason="unaccepted_429", business="accepted")
+        with self.assertRaises(ledger.Wait):
+            self.settle()
+        receipt["tries"] = [first]
+        end.update(command="active", exited=False, business="unfinished")
+        with self.assertRaises(ledger.Wait):
+            ex.retry(self.root, self.p, 1, "r1", self.port)
+        self.assertEqual(len(self.port.calls), 1)
+        self.assertTrue(ledger.busy(self.root))
+
     def test_bidirectional_effect_receipts(self):
         self.start()
         receipt, end = self.port.receipts["r1"]
@@ -473,6 +514,47 @@ class Review(unittest.TestCase):
         self.assertEqual(
             (state, attempts, len(self.port.calls), ledger.busy(self.root)), ("stop", [(1, "stop")], 1, set())
         )
+
+    def test_stop_read_contention_preserves_original_seal(self):
+        self.start()
+        db, seal = self.root / ledger.NAME, self.root / ledger.SEAL
+        before = db.read_bytes(), seal.stat().st_ino, seal.read_bytes()
+        with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as reader:
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT state FROM attempts_v2").fetchone(), ("sent",))
+            self.assertEqual(self.guard_action("stop"), (2, "unknown"))
+            self.assertTrue((self.root / (".stop-" + ledger.digest(self.p.task_id))).is_file())
+            self.assertEqual(reader.execute("SELECT count(*) FROM holds").fetchone(), (1,))
+        self.assertEqual((db.read_bytes(), seal.stat().st_ino, seal.read_bytes()), before)
+        with patch.dict(self.port.receipts["r1"][1], business="unknown"):
+            self.assertEqual(self.guard_action("reconcile"), (2, ""))
+        self.assertTrue(ledger.busy(self.root))
+        self.assertEqual(self.guard_action("reconcile"), (0, "stop"))
+        self.assertFalse(ledger.busy(self.root))
+        self.assertEqual(self.guard_action("stop"), (0, "fenced"))
+        self.assertEqual(len(self.port.calls), 1)
+
+    def test_stop_rollback_and_uncertain_publication(self):
+        self.start()
+        seal = self.root / ledger.SEAL
+        prior = seal.read_bytes()
+        with self.assertRaises(ledger.Wait), ledger.write(self.root) as db:
+            db.execute("DELETE FROM holds")
+            db.rollback()
+        self.assertEqual(seal.read_bytes(), prior)
+        self.assertTrue(ledger.busy(self.root))
+        # A failure after publication leaves no trusted automatic repair.
+        with patch.object(ledger, "_sync", side_effect=[None, OSError("uncertain durability")]):
+            self.assertEqual(self.guard_action("stop"), (2, "unknown"))
+        uncertain = seal.read_bytes()
+        self.assertNotEqual(uncertain, prior)
+        self.assertEqual(self.guard_action("reconcile"), (2, ""))
+        self.assertEqual(self.guard_action("stop"), (2, "unknown"))
+        self.assertEqual(seal.read_bytes(), uncertain)
+        with contextlib.closing(
+            sqlite3.connect((self.root / ledger.NAME).as_uri() + "?mode=ro", uri=True)
+        ) as reader:
+            self.assertEqual(reader.execute("SELECT count(*) FROM holds").fetchone(), (1,))
 
     def test_stop_timeout_after_settlement_blocks_direct_claim(self):
         self.start()
@@ -898,6 +980,70 @@ class Review(unittest.TestCase):
             self.start()
         self.assertFalse(self.port.calls)
         self.assertTrue(ledger.busy(self.root))
+
+    def test_parallel_codex_windows(self):
+        now = int(time.time())
+        week = dict(windowMinutes=10080, usedPercent=0, resetsAt=now + 90)
+        month = dict(windowMinutes=43200, usedPercent=30, resetsAt=now + 60)
+        short = dict(windowMinutes=300, usedPercent=0, resetsAt=now + 80)
+        reading = dict(weekly=week, monthly=month, session=short, updatedAt=now)
+        payload = {
+            "codex": {"activeAccountId": "system", "systemDefault": {"hasAuth": True}},
+            "rateLimits": {"codex": reading},
+        }
+
+        def selected():
+            with patch.object(sources, "_codex_models", return_value=[baseline.CX]):
+                store.save(self.root / "quota.json", sources.account_rows(payload))
+            return route.chain(q=store.states(self.root), require="codex")[0]
+
+        for target in (week, month, short):
+            for change in (
+                dict(paid_fallback=True),
+                dict(useG1Credits=True),
+                dict(no_overage=False),
+                dict(ordinaryUsageAllowed=False),
+                dict(rateLimitReachedType="limit"),
+                dict(usedPercent=100),
+                dict(resetsAt=0),
+                dict(error=True),
+                dict(status="blocked"),
+            ):
+                with self.subTest(minutes=target["windowMinutes"], change=change), patch.dict(target, change):
+                    self.assertFalse(selected())
+        self.assertEqual(selected()[0]["until"], now + 60)
+        self.assertEqual(selected()[0]["projected_week"], 66)
+        with patch.dict(month, extraUsage={"enabled": True}, usedPercent=99):
+            self.assertFalse(selected())
+        with patch.dict(reading, monthly=short, session=dict(short, usedPercent=100)):
+            self.assertFalse(selected())
+        with patch.dict(reading, monthly=short, session=dict(short, paid_fallback=True)):
+            self.assertFalse(selected())
+        with patch.dict(reading, weekly=None, session=None):
+            self.assertEqual(selected()[0]["projected_week"], 66)
+        with patch.dict(reading, weekly=None, monthly=None):
+            self.assertFalse(selected())
+        for unused in (None, {}, dict(windowMinutes=0), dict(windowMinutes=2880, usedPercent=100)):
+            with patch.dict(reading, monthly=unused, session=None):
+                self.assertEqual(selected()[0]["projected_week"], 96)
+        payload["codex"]["accounts"] = [dict(id="other", hasAuth=True)]
+        payload["rateLimits"]["inactiveCodexAccounts"] = [
+            dict(accountId="other", rateLimits=dict(reading, monthly=dict(month, paid_fallback=True)))
+        ]
+        self.assertTrue(selected())
+
+    def test_parallel_agy_windows(self):
+        buckets = [dict(id=k, usedPercent=0) for k in ("gemini-weekly", "gemini-5h", "3p-weekly")]
+        reading = dict(buckets=buckets)
+        for change in (dict(no_overage=False), dict(usedPercent=100), dict(resetsAt=0)):
+            with patch.dict(buckets[1], change):
+                result = sources._agy_buckets(reading)
+                self.assertEqual(result["third"]["week"], 100)
+                row = dict(self.q["agy"], **result["agy"])
+                self.assertFalse(route.chain(q={"agy": row})[0])
+        for extra, unaffected in ((buckets[1], "third"), (dict(id="3p-5h", error=True), "agy")):
+            result = sources._agy_buckets(dict(buckets=[*buckets, extra]))
+            self.assertEqual(set(result), {unaffected})
 
     def test_funding_native_reader_keeps_denials_scoped(self):
         now = int(time.time())

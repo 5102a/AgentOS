@@ -68,7 +68,8 @@ def parse_preview(raw, workspace, model, now):
         ensure(type(duration) is int and duration > 0)
         available, cap, spent = (amount(w[k]) for k in ("remainingCredits", "limitCredits", "usedCredits"))
         ensure(cap > 0 and available <= cap and available <= max(0, cap - spent))
-        end = stamp(w["resetsAt"]) if w.get("resetsAt") else None
+        ensure(w.get("resetsAt") is None or isinstance(w["resetsAt"], str))
+        end = stamp(w["resetsAt"]) if w.get("resetsAt") is not None else None
         if end is not None:
             ensure(end > now)
         percent = available * 1000000 // cap / 10000

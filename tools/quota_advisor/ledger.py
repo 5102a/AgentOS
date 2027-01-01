@@ -138,13 +138,14 @@ def _verify(root, db, identity):
 
 
 def _commit(root, db, identity, *, first=False):
+    require(db.in_transaction, "ledger transaction ended")
     require(_identity(root) == identity, "ledger replaced")
     if first:
         db.execute("CREATE TABLE ledger_identity(id INTEGER PRIMARY KEY CHECK(id=1), nonce TEXT NOT NULL)")
     if first or db.total_changes:
         nonce = secrets.token_hex(32)
         db.execute("INSERT OR REPLACE INTO ledger_identity VALUES(1,?)", (nonce,))
-        # Publish before committing under BEGIN IMMEDIATE. A crash in between
+        # Publish before committing under the writer lock. A crash in between
         # deliberately leaves a mismatch requiring offline investigation.
         with tempfile.NamedTemporaryFile(dir=root, prefix=".tmp-", delete=False) as f:
             f.write(digest([str(root), identity, nonce]).encode())
@@ -208,7 +209,9 @@ def write(root, *, timeout=5):
         identity = _identity(root)
         with closing(_connect(root, "rw", timeout)) as db:
             db.row_factory = sqlite3.Row
-            db.execute("BEGIN IMMEDIATE")
+            # Take the rollback-journal exclusive lock before changing the nonce
+            # or publishing its seal. A reader timeout must leave both untouched.
+            db.execute("BEGIN EXCLUSIVE")
             _verify(root, db, identity)
             yield db
             _verify(root, db, identity)
@@ -437,12 +440,25 @@ def _try_pin(receipt):
     return digest([[t["member"], t["accepted"], t["cost"]] for t in receipt["tries"]])
 
 
+def _check_attempts(db, key, gen, receipt, *, observing=False):
+    retried = db.execute("SELECT initial FROM retries WHERE task=? AND gen=?", (key, gen)).fetchone()
+    if observing and not retried:
+        # Preserve even an unexpected second attempt as a barrier to issuing a retry.
+        return
+    require(len(receipt["tries"]) == 1 + int(bool(retried)), "missing retry or receipt")
+    if retried:
+        require(retried[0] == digest(dict(receipt, tries=receipt["tries"][:1])), "retry receipt drift")
+
+
 def observe_tries(root, task, gen, request, grant_id, receipt):
     with write(root) as db:
         key = digest(task)
         row = db.execute("SELECT * FROM attempts_v2 WHERE task=? AND gen=?", (key, gen)).fetchone()
         require(row and row["request"] == digest(request) and row["grant_id"] == grant_id, "wrong attempt")
         if row["state"] == "sent":
+            # A registered retry already pins its first receipt. Never promote
+            # a partial delivery to evidence of the entire attempt sequence.
+            _check_attempts(db, key, gen, receipt, observing=True)
             pin = _try_pin(receipt)
             require(row["terminal"] in (None, pin), "conflicting prior attempt evidence")
             if row["terminal"] is None:
@@ -517,10 +533,7 @@ def settle(root, task, gen, request, grant_id, receipt, end, state, next_step):
             )
             return "late"
         require(row["terminal"] == _try_pin(receipt), "unverified attempt evidence")
-        retried = db.execute("SELECT initial FROM retries WHERE task=? AND gen=?", (key, gen)).fetchone()
-        require(len(receipt["tries"]) == 1 + int(bool(retried)), "missing retry or receipt")
-        if retried:
-            require(retried[0] == digest(dict(receipt, tries=receipt["tries"][:1])), "retry receipt drift")
+        _check_attempts(db, key, gen, receipt)
         effects = db.execute(
             "SELECT effect,state,proof FROM effects WHERE task=? AND gen=?", (key, gen)
         ).fetchall()
