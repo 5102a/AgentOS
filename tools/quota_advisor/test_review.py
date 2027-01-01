@@ -1,0 +1,606 @@
+"""Negative tests for history, upgrade, data provenance and command compatibility."""
+
+import contextlib
+import io
+import sqlite3
+import sys
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1] / "examples"))
+# ruff: noqa: E402
+from orca_preview import preview
+
+import execution as ex
+import guard
+import ledger
+import main
+import opendesign_billing
+import route
+import run
+import sources
+import store
+import test_policy as baseline
+
+
+class Review(unittest.TestCase):
+    setUp = baseline.Policy.setUp
+    start = baseline.Policy.start
+    resume = baseline.Policy.resume
+    settle = baseline.Policy.settle
+    cli = baseline.Policy.cli
+    target = baseline.Policy.target
+    permit = baseline.Policy.permit
+
+    def test_history_cycle_and_valid_third_step(self):
+        self.p = replace(self.p, paths=(*self.p.paths, self.p.paths[0]), max_requests=3)
+        self.start()
+        self.assertEqual(self.settle(), "resume")
+        self.resume()
+        end = self.port.receipts["r2"][1]
+        end["next_step"] = "first"
+        with self.assertRaises(ledger.Wait):
+            ex.reconcile(self.root, self.p, 2, "r2", self.port)
+        with self.assertRaises(ledger.Wait):
+            guard.resume(self.root, self.p, 2, "r3", "first", self.port)
+        self.assertEqual(len(self.port.calls), 2)
+        self.assertTrue(ledger.busy(self.root))
+        end["next_step"] = "remaining"
+        self.assertEqual(ex.reconcile(self.root, self.p, 2, "r2", self.port), "resume")
+        self.assertEqual(guard.resume(self.root, self.p, 2, "r3", "remaining", self.port), 3)
+
+    def test_generation_is_not_retry(self):
+        self.p = replace(self.p, paths=self.p.paths[:1] * 2)
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0].update(accepted=False, cost="zero")
+        end.update(safe_resend=True, retry_reason="unaccepted_429", failure="quota", next_step="first")
+        self.settle()
+        with self.assertRaises(ledger.Wait):
+            guard.resume(self.root, self.p, 1, "r2", "first", self.port)
+        self.assertEqual(len(self.port.calls), 1)
+
+    def test_first_receipt_bound(self):
+        self.port.proof["retry_owner"] = "native"
+        self.p = replace(self.p, retry_once=True, paths=self.p.paths[:1])
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0].update(accepted=False, cost="zero")
+        end.update(retry_reason="unaccepted_429", command="active", exited=False)
+        ex.retry(self.root, self.p, 1, "r1", self.port)
+        end.update(command="terminal", exited=True, business="accepted")
+        receipt["route_id"] = "substituted"
+        with self.assertRaises(ledger.Wait):
+            self.settle()
+        self.assertTrue(ledger.busy(self.root))
+        receipt["route_id"] = "route-r1"
+        self.assertEqual(self.settle(), "accepted")
+
+    def test_bidirectional_effect_receipts(self):
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0]["effects"] = "settled"
+        with self.assertRaises(ledger.Wait):
+            self.settle()
+        ledger.effect(self.root, self.p.task_id, 1, "write", deliver=lambda: None)
+        ledger.effect(self.root, self.p.task_id, 1, "write", confirm=True, proof="proof")
+        for bad in ({}, {"other": "proof"}, {"write": "wrong"}, {"write": "proof", "extra": "extra"}):
+            end["effect_receipts"] = bad
+            with self.assertRaises(ledger.Wait):
+                self.settle()
+            self.assertTrue(ledger.busy(self.root))
+        end["effect_receipts"] = {"write": "proof"}
+        self.assertEqual(self.settle(), "resume")
+
+    def test_upgrade_stops_and_downgrade(self):
+        old = sqlite3.connect(self.root / ledger.NAME)
+        old.executescript("""
+            CREATE TABLE stopped(task PRIMARY KEY);
+            CREATE TABLE attempts(task,gen INTEGER,grant_id,request UNIQUE,step,state,receipt,PRIMARY KEY(task,gen));
+            CREATE TABLE effects(task,effect,gen,state,PRIMARY KEY(task,effect));
+            CREATE TABLE holds(resource PRIMARY KEY,task,gen);
+            CREATE TABLE late(task,gen,receipt UNIQUE);
+            INSERT INTO stopped VALUES('preserved');
+            INSERT INTO holds VALUES('busy','old',1);
+            INSERT INTO attempts VALUES('old',1,'g','r','s','sent',NULL);
+        """)
+        old.close()
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(list(pool.map(ledger.busy, [self.root] * 4)), [{"busy"}] * 4)
+        with sqlite3.connect(self.root / ledger.NAME) as old:
+            self.assertEqual(old.execute("PRAGMA user_version").fetchone()[0], 0)
+            old.execute("UPDATE attempts SET request=?", (ledger.digest("old-key"),))
+        with self.assertRaises(ledger.Wait):
+            self.start()
+        ledger.pause(self.root, True)
+        ledger.migrate(self.root, self.root / "before.db")
+        ledger.pause(self.root, False)
+        with self.assertRaises(ledger.Wait):
+            run.start(self.root, self.p, "old-key", "first", self.port)
+        with ledger.write(self.root) as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT task FROM stopped")}, {"old", "preserved"})
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("INSERT INTO attempts VALUES('t',1,'g','r','s','held',NULL)")
+        self.assertEqual(self.start(), 1)
+        with ledger.write(self.root) as db:
+            db.execute("PRAGMA user_version=99")
+        with self.assertRaises(ledger.Wait):
+            ledger.busy(self.root)
+
+    def test_conflicting_observations(self):
+        b = self.port.bindings()[0]
+        for conflict in (
+            dict(b, no_overage=False),
+            dict(b, entitlement="denied"),
+            dict(b, endpoint_id="other"),
+        ):
+            self.assertFalse(route.chain(q=self.q, bindings=[b, conflict], client="omp")[0])
+
+    def test_unauthenticated_or_historical_default(self):
+        now = int(time.time())
+        reading = {
+            "updatedAt": now,
+            "weekly": {"windowMinutes": 10080, "usedPercent": 1, "resetsAt": now + 60},
+        }
+        data = {
+            "codex": {"systemDefault": {"hasAuth": False}},
+            "rateLimits": {
+                "inactiveCodexAccounts": [{"accountId": "codex-system-default", "rateLimits": reading}]
+            },
+        }
+        with patch.object(sources, "_codex_models", return_value=[baseline.CX]):
+            for active, auth, live in (
+                (None, False, False),
+                (None, True, True),
+                ("system", True, False),
+                ("system", False, True),
+            ):
+                data["codex"].update(activeAccountId=active, systemDefault={"hasAuth": auth})
+                data["rateLimits"]["codex"] = reading if live else None
+                store.save(self.root / "quota.json", sources.account_rows(data))
+                self.assertEqual(self.cli("--client", "codex")[0], 2)
+
+    def test_paused_probes_and_final_egress(self):
+        with patch.object(store, "refresh") as probes:
+            self.assertEqual(main.main(["quota", "--cachd"]), 2)
+            ledger.pause(self.root, True)
+            self.assertEqual(self.cli("--type", "build")[0], 2)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main.main(["route", "--type", "build"]), 2)
+                main.main(["quota", "--refresh"])
+            with self.assertRaises(ledger.Wait):
+                self.start()
+            probes.assert_not_called()
+        ledger.pause(self.root, False)
+        begin = ledger.begin_send
+
+        def race(*args):
+            begin(*args)
+            ledger.pause(self.root, True)
+
+        with patch.object(ledger, "begin_send", side_effect=race), self.assertRaises(ledger.Wait):
+            self.start()
+        self.assertFalse(self.port.calls)
+
+    def test_failed_probe_has_no_second_attempt(self):
+        (self.root / "profile").mkdir(mode=0o700)
+        (self.root / "profile" / "config.json").touch(mode=0o600)
+        (self.root / "vela").touch(mode=0o600)
+        store.save(self.root / "target.json", {"workspace": "room", "model": "glm-5.4"})
+        with (
+            patch.object(opendesign_billing, "probe", side_effect=ValueError) as calls,
+            self.assertRaises(ValueError),
+        ):
+            opendesign_billing.vela(
+                self.root, workspace_tag=__import__("hashlib").sha256(b"room").hexdigest()
+            )
+        self.assertEqual(calls.call_count, 1)
+
+    def test_mainline_preview_and_method_panel(self):
+        rc, answer = self.cli("project", "task", "--type", "build", "--client", "codex", "--select", "one")
+        self.assertEqual(rc, 0)
+        checked = preview(
+            answer,
+            expected_scope={"scope": "task", "external_authorized": True, "worktree_isolated": True},
+            verified_catalog=[
+                {
+                    "client": "codex",
+                    "model": baseline.CX,
+                    "effort": "high",
+                    "provider_model_id": baseline.CX,
+                    "provider_effort": "high",
+                }
+            ],
+            now=int(time.time()),
+        )
+        self.assertEqual(checked["hard_blockers"], [])
+        self.assertFalse(checked["execution_allowed"])
+        self.assertEqual(checked["candidate"]["model"], baseline.CX)
+        rc, answer = self.cli(
+            "--type",
+            "review",
+            "--evidence",
+            "method",
+            "--select",
+            "panel",
+            "-n",
+            "2",
+            "--isolation",
+            "isolated",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len({c["vendor"] for c in answer["chain"]}), 2)
+        self.assertFalse(answer["execution_allowed"])
+
+    def test_direct_only_requires_exact_authority(self):
+        permit, port = baseline.direct_sandbox()
+        row = port.bindings()[0]
+        for change in (
+            {"relay_allowed": True},
+            {"pooling_allowed": True},
+            {"protocol": "unknown"},
+            {"single_principal": False},
+            {"access": "compatible"},
+            {"supplier": "other"},
+        ):
+            port.bindings = lambda changed=change: [dict(row, **changed)]
+            with self.assertRaises(ledger.Wait):
+                run.start(self.root, permit, "r", "first", port)
+        port.bindings = lambda: [row]
+        for lock in ({"gateway": None}, {"principal": None}, {"od_slot": None}, {"model": None}):
+            with self.assertRaises(ledger.Wait):
+                run.start(self.root, replace(permit, locks=replace(permit.locks, **lock)), "r", "first", port)
+        with self.assertRaises(ledger.Wait):
+            run.start(self.root, replace(permit, paths=permit.paths * 2, max_requests=2), "r", "first", port)
+        self.assertFalse(port.calls)
+        self.assertEqual(run.start(self.root, permit, "r", "first", port), 1)
+        wire = port.calls[0][0]
+        self.assertEqual(wire["provider"], "opendesign")
+        self.assertEqual(wire["members"][0]["model"], permit.locks.model.split("/")[1])
+        with self.assertRaises(ledger.Wait):
+            ledger.pin(self.root, "opendesign", "go03", "b" * 64, "2" * 64)
+
+    def test_direct_sources_cannot_enter_compatibility_routes(self):
+        for row in self.q.values():
+            for cell in row.get("cells", {}).values():
+                cell["source"] = "vela"
+        for gateway in (None, "astergate", "magpie", "direct"):
+            self.assertFalse(
+                route.chain(q=self.q, bindings=self.port.bindings(), client="omp", gateway=gateway)[0]
+            )
+        self.assertEqual(self.start(), 1)
+
+    def test_single_local_model(self):
+        permit, port = baseline.local_sandbox()
+        binding = port.bindings()[0]
+        for key, value in (
+            ("host", "external"),
+            ("no_remote", False),
+            ("fallback", True),
+            ("entitlement", "local_fixture"),
+        ):
+            port.bindings = lambda k=key, v=value: [dict(binding, **{k: v})]
+            with self.assertRaises(ledger.Wait):
+                run.start(self.root, permit, "req", "first", port)
+        port.bindings = lambda: [binding]
+        self.assertEqual(run.start(self.root, permit, "req", "first", port), 1)
+        with self.assertRaises(ledger.Wait):
+            run.start(self.root, permit, "req2", "first", port)
+        self.assertEqual(len(port.calls), 1)
+        receipt, end = port.receipts["req"]
+        self.assertEqual(receipt["members"][0]["model"], "local/qwen3-4b-local")
+        end["business"] = "accepted"
+        self.assertEqual(ex.reconcile(self.root, permit, 1, "req", port), "accepted")
+
+    def stop_under_contention(self):
+        with contextlib.closing(sqlite3.connect(self.root / ledger.NAME)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(ledger.stop(self.root, self.p.task_id), "unknown")
+            self.assertTrue((self.root / (".stop-" + ledger.digest(self.p.task_id))).exists())
+            self.assertFalse(writer.execute("SELECT 1 FROM stopped").fetchone())
+
+    def test_stop_timeout_does_not_reserve_successor(self):
+        self.start()
+        self.stop_under_contention()
+        self.assertTrue(ledger.busy(self.root))
+        state = self.settle()
+        with self.assertRaises(ledger.Wait):
+            self.resume()
+        with ledger.write(self.root) as db:
+            attempts = [tuple(r) for r in db.execute("SELECT gen,state FROM attempts_v2 ORDER BY gen")]
+        self.assertEqual(
+            (state, attempts, len(self.port.calls), ledger.busy(self.root)), ("stop", [(1, "stop")], 1, set())
+        )
+
+    def test_stop_timeout_after_settlement_blocks_direct_claim(self):
+        self.start()
+        self.assertEqual(self.settle(), "resume")
+        self.stop_under_contention()
+        with self.assertRaises(ledger.Wait):
+            ledger.claim(
+                self.root,
+                self.p.task_id,
+                1,
+                self.p.identity,
+                "r2",
+                "tail",
+                ["second"],
+                read_only=False,
+                destination=["next"],
+            )
+        self.assertFalse(ledger.busy(self.root))
+
+    def test_stop_timeout_between_claim_and_send_cancels_only_unissued_hold(self):
+        ledger.claim(
+            self.root,
+            self.p.task_id,
+            0,
+            self.p.identity,
+            "r1",
+            "first",
+            ["resource"],
+            read_only=False,
+            destination=["initial"],
+        )
+        self.stop_under_contention()
+        with self.assertRaises(ledger.Wait):
+            ledger.begin_send(self.root, self.p.task_id, 1, "r1")
+        with ledger.write(self.root) as db:
+            self.assertEqual(db.execute("SELECT state FROM attempts_v2").fetchone()[0], "stop")
+        self.assertFalse(ledger.busy(self.root))
+
+    def test_unknown_delivery_keeps_pending_key(self):
+        self.start()
+        calls = []
+
+        def lost_receipt():
+            calls.append("entered")
+            raise TimeoutError
+
+        with self.assertRaises(TimeoutError):
+            ledger.effect(self.root, self.p.task_id, 1, "write", deliver=lost_receipt)
+        self.assertFalse(ledger.effect(self.root, self.p.task_id, 1, "write", deliver=lost_receipt))
+        self.assertEqual(calls, ["entered"])
+        with self.assertRaises(ledger.Wait):
+            self.settle()
+        self.assertTrue(ledger.busy(self.root))
+
+    def test_effect_contender_does_not_leave_pending(self):
+        self.start()
+        ready, release = Event(), Event()
+        sent = []
+
+        def first():
+            sent.append("one")
+            ready.set()
+            self.assertTrue(release.wait(3))
+
+        def second():
+            return ledger.effect(self.root, self.p.task_id, 1, "two", deliver=lambda: sent.append("two"))
+
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(ledger.effect, self.root, self.p.task_id, 1, "one", deliver=first)
+            try:
+                self.assertTrue(ready.wait(2))
+                with self.assertRaises(ledger.Wait):
+                    second()
+            finally:
+                release.set()
+            self.assertTrue(pending.result(timeout=2))
+        self.assertTrue(ledger.effect(self.root, self.p.task_id, 1, "one", confirm=True, proof="r-one"))
+        self.assertEqual(sent, ["one"])
+        self.assertTrue(second(), "undelivered contender left a pending key")
+        self.assertTrue(ledger.effect(self.root, self.p.task_id, 1, "two", confirm=True, proof="r-two"))
+        self.assertEqual(sent, ["one", "two"])
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0]["effects"] = "settled"
+        end["effect_receipts"] = {"one": "r-one", "two": "r-two"}
+        self.assertEqual(self.settle(), "resume")
+        self.assertFalse(ledger.busy(self.root))
+
+    def test_stop_before_any_attempt(self):
+        self.assertEqual(ledger.stop(self.root, self.p.task_id), "fenced")
+        with self.assertRaises(ledger.Wait):
+            self.start()
+        self.assertFalse(self.port.calls)
+
+    def race_stop(self, callback):
+        ready, release = Event(), Event()
+        original = ledger.check_egress
+
+        def interpose(*args):
+            original(*args)
+            ready.set()
+            self.assertTrue(release.wait(3))
+
+        with patch.object(ledger, "check_egress", side_effect=interpose), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(callback)
+            try:
+                self.assertTrue(ready.wait(2))
+                self.assertEqual(
+                    pool.submit(ledger.stop, self.root, self.p.task_id).result(timeout=1), "unknown"
+                )
+            finally:
+                release.set()
+            with self.assertRaises(ledger.Wait):
+                pending.result(timeout=2)
+        self.assertTrue(ledger.busy(self.root))
+
+    def test_stop_between_initial_check_and_adapter(self):
+        self.race_stop(self.start)
+        self.assertFalse(self.port.calls)
+
+    def test_stop_between_retry_check_and_adapter(self):
+        self.port.proof["retry_owner"] = "native"
+        self.p = replace(self.p, retry_once=True, paths=self.p.paths[:1])
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0].update(accepted=False, cost="zero")
+        end.update(retry_reason="unaccepted_429", command="active", exited=False)
+        self.race_stop(lambda: ex.retry(self.root, self.p, 1, "r1", self.port))
+        self.assertEqual(len(self.port.calls), 1)
+
+    def test_adapter_hung_stop_is_bounded_and_never_claims_completion(self):
+        ready, release = Event(), Event()
+        original = self.port.send
+
+        def hang(*args):
+            original(*args)
+            ready.set()
+            self.assertTrue(release.wait(3))
+
+        self.port.send = hang
+        with ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(self.start)
+            try:
+                self.assertTrue(ready.wait(2))
+                self.assertEqual(
+                    pool.submit(ledger.stop, self.root, self.p.task_id).result(timeout=1), "in_flight"
+                )
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=2), 1)
+        self.assertEqual(ledger.stop(self.root, self.p.task_id), "unknown")
+        self.assertEqual(self.settle(), "stop")
+        self.assertEqual(ledger.stop(self.root, self.p.task_id), "fenced")
+        self.assertEqual(len(self.port.calls), 1)
+
+    def test_wrong_scope_or_unlocked_effort(self):
+        permit, port = baseline.direct_sandbox()
+        row = port.q["go02"]["cells"][next(iter(store.OD_VENDORS))]
+        for change in (
+            {"supplier": "other"},
+            {"access": "compatible"},
+            {"relay_allowed": True},
+            {"pooling_allowed": True},
+        ):
+            with patch.dict(row, change), self.assertRaises(ledger.Wait):
+                run.start(self.root, permit, "r", "first", port)
+        with self.assertRaises(ledger.Wait):
+            run.start(
+                self.root, replace(permit, locks=replace(permit.locks, effort=None)), "r", "first", port
+            )
+        self.assertFalse(port.calls)
+
+    def test_duplicate_json_fields(self):
+        obs = self.root / "observations"
+        obs.touch(mode=0o600)
+        obs.write_text('[{"no_overage":false,"no_overage":true}]')
+        self.assertEqual(store.observations(obs), [])
+
+    def test_compatible_source_cannot_replace_a_simulation(self):
+        first = self.target("go02")
+        self.p = replace(self.p, paths=((first,),))
+        self.q["go02"]["cells"][next(iter(store.OD_VENDORS))]["supplier"] = "deepseek"
+        bindings = [dict(b, supplier="deepseek", entitlement="unlimited") for b in self.port.bindings()]
+        self.port.bindings = lambda: bindings
+        with self.assertRaises(ledger.Wait):
+            self.start()
+
+    def test_shared_workspace_resend_forbidden(self):
+        self.p = replace(
+            self.p, paths=((self.target("go02"),), (self.target("go02", 1),)), resend_failures=("quota",)
+        )
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0].update(accepted=False, cost="zero")
+        end.update(safe_resend=True, retry_reason="unaccepted_429", failure="quota", next_step="first")
+        self.settle()
+        with self.assertRaises(ledger.Wait):
+            guard.resume(self.root, self.p, 1, "r2", "first", self.port)
+        self.assertEqual(len(self.port.calls), 1)
+
+    def test_skip_requires_checkpoint(self):
+        self.p = replace(self.p, resend_failures=("quota",))
+        self.start()
+        receipt, end = self.port.receipts["r1"]
+        receipt["tries"][0].update(accepted=False, cost="zero")
+        end.update(safe_resend=True, checkpoint_verified=False, failure="quota", next_step="different")
+        with self.assertRaises(ledger.Wait):
+            self.settle()
+        self.assertTrue(ledger.busy(self.root))
+
+    def test_counts_are_strict(self):
+        for pins in (["-n", "5", "--count", "2"], ["--count=5", "-n2"], ["-n", "-1"], ["-n", "0"]):
+            rc, result = self.cli("--type", "review", "--select", "panel", "--isolation", "isolated", *pins)
+            self.assertEqual((rc, result["status"], result["chain"]), (2, "wait", []))
+
+    def test_effect_race_cannot_issue_after_stop(self):
+        self.start()
+        ready, release = Event(), Event()
+        deliveries = []
+        original = ledger.egress
+
+        def gap(*args):
+            ready.set()
+            self.assertTrue(release.wait(3))
+            return original(*args)
+
+        with patch.object(ledger, "egress", side_effect=gap), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(
+                ledger.effect, self.root, self.p.task_id, 1, "key", deliver=lambda: deliveries.append(1)
+            )
+            try:
+                self.assertTrue(ready.wait(2))
+                self.assertEqual(ledger.stop(self.root, self.p.task_id), "unknown")
+            finally:
+                release.set()
+            with self.assertRaises(ledger.Wait):
+                pending.result(timeout=2)
+        self.assertFalse(deliveries)
+        with ledger.write(self.root) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM effects").fetchone())
+
+    def test_pause_during_live_is_bounded(self):
+        with ledger.live(self.root):
+            self.assertFalse(ledger.pause(self.root, True))
+            self.assertTrue(ledger.frozen(self.root))
+            self.assertFalse(ledger.pause(self.root, False))
+        self.assertTrue(ledger.pause(self.root, True))
+
+    def test_controller_cli_and_no_implicit_dispatch(self):
+        self.enterContext(patch.object(guard, "ROOT", self.root))
+        adapter = self.root / "coordinator_port.py"
+        adapter.touch(mode=0o600)
+        adapter.write_text("from test_policy import lookup\n")
+        self.port.exclusive_owner = lambda task: False
+        with self.assertRaises(ledger.Wait):
+            self.start()
+        self.port.exclusive_owner = lambda task: True
+        with (
+            patch.object(baseline, "lookup", create=True, return_value=(self.p, self.port)),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            args = [
+                "--role",
+                "review",
+                "--isolation",
+                "isolated",
+                "--effort",
+                "high",
+                "--task-key",
+                self.p.task_id,
+                "--request-id",
+                "r1",
+            ]
+            self.assertEqual(run.main(args), 0)
+            more = ["--apply", "--task-key", self.p.task_id, "--generation", "1"]
+            self.assertEqual(guard.main([*more, "--action", "reconcile", "--request-id", "r1"]), 0)
+            self.assertEqual(
+                guard.main([*more, "--action", "resume", "--request-id", "r2", "--step", "tail"]), 0
+            )
+            self.assertEqual(
+                guard.main([*more, "--action", "resume", "--request-id", "r3", "--step", "tail"]), 2
+            )
+            self.assertEqual(len(self.port.calls), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

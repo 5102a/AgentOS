@@ -1,0 +1,62 @@
+{
+  "request": {
+    "task_id": "fixture-task",
+    "generation": 1,
+    "request_id": "fixture-request",
+    "policy_version": "p1",
+    "config_version": "c1",
+    "expires_at": 1900000000,
+    "mode": "fixed",
+    "data_scope": "redacted",
+    "max_requests": 1,
+    "provider": "magpie",
+    "members": [
+      {
+        "slot": "go02",
+        "account_tag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "endpoint_id": "fixture-endpoint",
+        "vendor": "deepseek",
+        "model": "local/deepseek-v4.1-flash-1214",
+        "effort": "high"
+      }
+    ]
+  },
+  "receipt": {
+    "task_id": "fixture-task",
+    "generation": 1,
+    "request_id": "fixture-request",
+    "policy_version": "p1",
+    "config_version": "c1",
+    "expires_at": 1900000000,
+    "mode": "fixed",
+    "data_scope": "redacted",
+    "max_requests": 1,
+    "provider": "magpie",
+    "members": [
+      {
+        "slot": "go02",
+        "account_tag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "endpoint_id": "fixture-endpoint",
+        "vendor": "deepseek",
+        "model": "local/deepseek-v4.1-flash-1214",
+        "effort": "high"
+      }
+    ],
+    "route_id": "fixture-route",
+    "tries": [
+      {
+        "member": {
+          "slot": "go02",
+          "account_tag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "endpoint_id": "fixture-endpoint",
+          "vendor": "deepseek",
+          "model": "local/deepseek-v4.1-flash-1214",
+          "effort": "high"
+        },
+        "accepted": true,
+        "cost": "included",
+        "effects": "none"
+      }
+    ]
+  }
+}
