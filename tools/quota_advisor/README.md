@@ -54,6 +54,16 @@ This adapter has no Claude Code meter. An absent meter leaves that pool empty.
 An isolated request also requires observed isolation. A quota percentage
 alone cannot establish billing control or allow overage.
 
+Cache identity comes from the pool key and its client/vendor mapping. The
+unique active native account supplies the ID, which must match the summary's
+active ID. Its account tag also identifies the resource. OMP cells instead
+use the slot's member and workspace tags and the model's vendor. A local
+runtime supplies a member tag and a separate resource. The selected record
+and its summary may omit derived fields. If present, pool, agent, client,
+harness, vendor, account tag and resource must match exactly in type and
+value. Inactive accounts and other models' vendor assertions do not apply.
+Matching cached fields never authorize execution.
+
 ## Upstream policy
 
 Vela observations are direct-only. Neither normal refresh nor sorting may

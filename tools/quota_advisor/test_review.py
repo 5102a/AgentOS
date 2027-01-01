@@ -1,6 +1,7 @@
 """Negative tests for history, upgrade, data provenance and command compatibility."""
 
 import contextlib
+import hashlib
 import io
 import json
 import sqlite3
@@ -565,6 +566,88 @@ class Review(unittest.TestCase):
             self.assertTrue(ledger.frozen(self.root))
             self.assertFalse(ledger.pause(self.root, False))
         self.assertTrue(ledger.pause(self.root, True))
+
+    def test_native_identity_at_both_cache_levels(self):
+        for pool, (agent, vendor, models) in route.NATIVE.items():
+            base = self.q[pool]
+            tag = hashlib.sha256(f"{agent}/{base['id']}".encode()).hexdigest()
+            expected = dict(
+                pool=pool,
+                agent=agent,
+                client=agent,
+                harness=agent,
+                vendor=vendor,
+                account_tag=tag,
+                resource=tag,
+                id=base["id"],
+                inactive=False,
+                supplier=vendor,
+                funding="subscription",
+                entitlement="subscription",
+                source="native",
+                gateway=None,
+                simulated=False,
+                authenticated=True,
+            )
+            account = dict(base, **expected)
+            other = dict(base, id="unused", active=False, vendor="other", account_tag=None)
+            row = dict(account, active=base["id"], accounts=[other, account])
+
+            def selected():
+                return route.chain(q={pool: row}, role="review", require=pool, model=models[0])[0]
+
+            self.assertEqual(len(selected()), 1)
+            for level, item in (("summary", row), ("account", account)):
+                for key, original in expected.items():
+                    for bad in ("different", None, [original], 0, 1):
+                        if bad is original:
+                            continue
+                        with self.subTest(pool=pool, level=level, field=key, bad=bad):
+                            item[key] = bad
+                            self.assertFalse(selected())
+                    item[key] = original
+            self.assertEqual(len(selected()), 1)
+
+    def test_cached_identity_legacy_and_conflict(self):
+        active = self.q["claude"]
+        row = {"active": active["id"], "accounts": [active]}
+        for record in (row, active):
+            for values, code in (({}, 0), ({"client": "claude"}, 0), ({"client": "antigravity"}, 2)):
+                with patch.dict(record, values):
+                    store.save(self.root / "quota.json", {"claude": row})
+                    rc, result = self.cli("--client", "claude", "--effort", "high")
+                    self.assertEqual(rc, code)
+                    self.assertFalse(result["execution_allowed"])
+
+    def test_stale_identity_cannot_be_rebound_by_execution(self):
+        self.q["codex"]["resource"] = "0" * 64
+        with self.assertRaises(ledger.Wait):
+            self.start()
+        self.assertFalse(self.port.calls)
+        self.assertTrue(route.chain(q=self.q, client="claude")[0])
+
+    def test_omp_identity_uses_scoped_member_and_workspace(self):
+        for fixture in (baseline.direct_sandbox, baseline.local_sandbox):
+            permit, port = fixture()
+            row = port.q[permit.locks.od_slot]
+            for item in [row, *row.get("cells", {}).values()]:
+                for key in ("vendor", "pool", "agent", "client", "account_tag", "resource"):
+                    with self.subTest(fixture=fixture.__name__, field=key), patch.dict(item, {key: "other"}):
+                        self.assertFalse(
+                            route.chain(q=port.q, bindings=port.bindings(), **vars(permit.locks))[0]
+                        )
+
+    def test_omp_identity_distinguishes_slot_and_model(self):
+        row = self.q["go02"]
+        first, second = store.OD_VENDORS
+        row.update(row["cells"][first], vendor="other")
+
+        def selected():
+            return route.chain(q=self.q, od_slot="go02", bindings=self.port.bindings())[0]
+
+        self.assertEqual([c["model"] for c in selected()], [route.PREFIX["astergate"] + second])
+        row["member_tag"] = "f" * 64
+        self.assertFalse(selected())
 
     def test_claude_conflicts_at_either_cache_level(self):
         base = self.q["claude"]

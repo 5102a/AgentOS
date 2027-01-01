@@ -117,6 +117,33 @@ def available(row, est):
     return True
 
 
+def _identity(pool, agent, vendor, tag, resource):
+    """Use the same projection to check cache assertions and emit candidates."""
+    return {
+        "pool": pool,
+        "agent": agent,
+        "client": agent,
+        "harness": agent,
+        "vendor": vendor,
+        "account_tag": tag,
+        "resource": resource,
+    }
+
+
+def _agrees(expected, *records):
+    # Legacy records may omit derived fields. Explicit nulls and 0/False are distinct.
+    return all(
+        type(record[key]) is type(value) and record[key] == value
+        for record in records
+        for key, value in expected.items()
+        if key in record
+    )
+
+
+def _valid_tags(record, *keys):
+    return all(isinstance(record.get(k), str) and re.fullmatch("[a-f0-9]{64}", record[k]) for k in keys)
+
+
 def _members(pool, row, locks, est):
     if row.get("error") or row.get("blocked"):
         return
@@ -133,7 +160,10 @@ def _members(pool, row, locks, est):
             and row.get("state") == "有效"
             and store.status(row, int(time.time())) == "有效"
             and locks.principal == row.get("member_tag")
-            and all(re.fullmatch("[a-f0-9]{64}", str(row.get(k))) for k in ("member_tag", "resource"))
+            and _valid_tags(row, "member_tag", "resource")
+            and _agrees(
+                dict(_identity(pool, "omp", "qwen", locks.principal, row["resource"]), slot=pool), row
+            )
         ):
             yield row, "omp", "qwen", locks.model, locks.principal, row["resource"], "magpie"
         return
@@ -155,13 +185,27 @@ def _members(pool, row, locks, est):
                 or not a["id"]
             ):
                 continue
+            tag = hashlib.sha256(f"{agent}/{a['id']}".encode()).hexdigest()
+            native = dict(
+                _identity(pool, agent, vendor, tag, tag),
+                id=a["id"],
+                authenticated=True,
+                inactive=False,
+                funding="subscription",
+                source="native",
+                supplier=vendor,
+                entitlement="subscription",
+                simulated=False,
+                gateway=None,
+            )
+            if not _agrees(native, row, a):
+                continue
             if pool == "claude" and not (
                 a.get("official_subscription") is True
                 and a.get("api_helper") is False
                 and a.get("endpoint_override") is False
                 and all(
-                    item.get("authenticated", True) is True
-                    and item.get("warnings", []) == []
+                    item.get("warnings", []) == []
                     and all(
                         item.get(key, False) is False
                         for key in ("wallet_enabled", "extra_usage", "paid_fallback", "useG1Credits")
@@ -172,22 +216,13 @@ def _members(pool, row, locks, est):
                     and item.get("official_subscription", True) is True
                     and item.get("api_helper", False) is False
                     and item.get("endpoint_override", False) is False
-                    and item.get("funding", "subscription") == "subscription"
-                    and item.get("source", "native") == "native"
-                    and item.get("supplier", "anthropic") == "anthropic"
-                    and item.get("entitlement", "subscription") == "subscription"
-                    and item.get("simulated", False) is False
-                    and item.get("gateway") is None
                     and not any(k in item for k in ("apiKeyHelper", "apiKey", "baseUrl", "endpoint"))
                     for item in (row, a)
                 )
             ):
                 continue
-            if a.get("funding", "subscription") != "subscription":
-                continue
             if (pool in ("codex", "claude") or "models" in a) and not isinstance(a.get("models"), list):
                 continue
-            tag = hashlib.sha256(f"{agent}/{a['id']}".encode()).hexdigest()
             for model in models:
                 if model in a.get("models", models):
                     yield a, agent, vendor, model, tag, tag, None
@@ -210,10 +245,23 @@ def _members(pool, row, locks, est):
             or a.get("check") != "available"
             or a.get("task_check") != "ready"
             or a.get("tier") != ("ultra_200" if pool == "omp" else "go")
-            or not all(re.fullmatch(r"[a-f0-9]{64}", str(a.get(k))) for k in ("member_tag", "workspace_tag"))
+            or not _valid_tags(a, "member_tag", "workspace_tag")
             or not isinstance(a.get("windows"), list)
             or not a["windows"]
             or any(not isinstance(w, dict) or not positive(w.get("percent")) for w in a["windows"])
+        ):
+            continue
+        identity = _identity(pool, "omp", vendor, a["member_tag"], a["workspace_tag"])
+        if not _agrees(identity, a):
+            continue
+        # A slot has one principal and workspace. Only its vendor varies by model.
+        summary = row.get("model", slug)
+        if not isinstance(summary, str) or summary not in store.OD_VENDORS or summary not in cells:
+            continue
+        if summary != slug:
+            del identity["vendor"]
+        if not _agrees(
+            dict(identity, slot=pool, member_tag=a["member_tag"], workspace_tag=a["workspace_tag"]), row
         ):
             continue
         if a.get("source") == "vela":
@@ -397,13 +445,9 @@ def chain(*, q=None, busy=(), bindings=(), **options):
                 {
                     "rank": len(out) + 1,
                     "until": until(r, binding),
-                    "pool": pool,
-                    "agent": agent,
-                    "client": agent,
-                    "harness": agent,
+                    **_identity(pool, agent, vendor, tag, resource),
                     "model": model,
                     "effort": effort,
-                    "vendor": vendor,
                     "gateway": gateway,
                     "funding": funding,
                     "supplier": binding.get("supplier", vendor),
@@ -412,8 +456,6 @@ def chain(*, q=None, busy=(), bindings=(), **options):
                     "source": r.get("source") if gateway else "native",
                     "endpoint_id": binding.get("endpoint_id"),
                     "config_version": binding.get("config_version"),
-                    "account_tag": tag,
-                    "resource": resource,
                     "role": locks.role,
                     "isolation": locks.isolation,
                     "projected_week": None if pool == "local" else round(r["week"] - est, 2),
