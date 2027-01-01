@@ -15,6 +15,43 @@ TTL = 120
 ORCA_TTL = 360  # Orca refreshes its account readings about every 5 minutes
 
 
+def funding_observation(funding, entitlement, *records):
+    """Reduce only the selected observations. Never turn a missing flag into proof."""
+    flags = {}
+    for row in records:
+        if (
+            row.get("funding", funding) != funding
+            or row.get("entitlement", entitlement) != entitlement
+            or row.get("no_overage", True) is not True
+            or (row.get("ordinaryUsageAllowed") is not None and row["ordinaryUsageAllowed"] is not True)
+            or (row.get("spendControlReached") is not None and row["spendControlReached"] is not False)
+            or any(row.get(k, False) is not False for k in ("paid_fallback", "useG1Credits", "fallback"))
+        ):
+            return {"blocked": True}
+        if funding in ("coding_plan", "synthetic") and (
+            any(row.get(k, True) is not True for k in ("covered", "modelCovered", "eligible"))
+            or any(row.get(k, "available") != "available" for k in ("check", "fundingCheck"))
+            or any(row.get(k, "ready") != "ready" for k in ("task_check", "taskCheck"))
+        ):
+            return {"blocked": True}
+        extra = row.get("extraUsage") or {}
+        if not isinstance(extra, dict) or any(
+            value is not None and type(value) is not bool
+            for value in (
+                row.get("wallet_enabled"),
+                row.get("apiWalletEnabled"),
+                row.get("extra_usage"),
+                extra.get("enabled"),
+            )
+        ):
+            return {"blocked": True}
+        if row.get("extra_usage") or extra.get("enabled"):
+            flags["extra_usage"] = True
+        if row.get("wallet_enabled") or row.get("apiWalletEnabled"):
+            flags["wallet_enabled"] = True
+    return flags
+
+
 def strict_json(data):
     def unique(pairs):
         obj = dict(pairs)
@@ -155,8 +192,7 @@ def _codex_reading(reading):
         out["short"] = _remaining(s["usedPercent"])
         out["short_reset"] = _secs(s["resetsAt"]) if s.get("resetsAt") else None
     out["at"] = _secs(reading.get("updatedAt") or 0)
-    if (reading.get("extraUsage") or {}).get("enabled"):
-        out["extra_usage"] = True
+    out.update(funding_observation("subscription", "subscription", reading, w, *short[:1]))
     return out
 
 
@@ -210,14 +246,16 @@ def _agy_buckets(reading):
     out = {}
     for prefix, key in (("gemini", "agy"), ("3p", "third")):
         data = {}
+        observed = [reading]
         for kind, k, r in (("weekly", "week", "reset"), ("5h", "short", "short_reset")):
             b = buckets.get(prefix + "-" + kind)
             if not b:
                 continue
+            observed.append(b)
             data[k] = _remaining(b["usedPercent"])
             data[r] = _secs(b["resetsAt"]) if b.get("resetsAt") else None
         if data:
-            out[key] = data
+            out[key] = dict(data, **funding_observation("subscription", "subscription", *observed))
     return out
 
 
@@ -251,6 +289,7 @@ def account_rows(payload):
         metas.append(
             {
                 "id": "system",
+                "account": sysdef,
                 "authenticated": sysdef.get("hasAuth") is True,
                 "email": sysdef.get("email"),
                 "label": sysdef.get("email") or "system",
@@ -260,6 +299,7 @@ def account_rows(payload):
         metas.append(
             {
                 "id": a["id"],
+                "account": a,
                 "authenticated": a.get("hasAuth") is True,
                 "email": a.get("email"),
                 "label": a.get("workspaceLabel") or a.get("email") or a["id"],
@@ -271,6 +311,7 @@ def account_rows(payload):
             row = _codex_reading(readings.get(m["id"]) or {})
         except (ValueError, KeyError, TypeError):
             row = {"week": None, "at": 0}
+        row.update(funding_observation("subscription", "subscription", cx, m["account"]))
         row.update(
             {
                 "id": m["id"],
@@ -291,13 +332,18 @@ def account_rows(payload):
     active_ag = ag.get("activeAccountId") or ag.get("selectedAccountId")
     people = {}
     for a in ag.get("accounts") or []:
-        people[a["id"]] = {"email": a.get("email"), "authenticated": a.get("hasAuth") is True}
+        people[a["id"]] = {
+            "email": a.get("email"),
+            "authenticated": a.get("hasAuth") is True,
+            **funding_observation("subscription", "subscription", ag, a),
+        }
     stored = {}
     for a in rl.get("antigravityAccounts") or []:
         aid = a.get("accountId")
         if not aid:
             continue
         people.setdefault(aid, {"email": a.get("email")})
+        people[aid].update(funding_observation("subscription", "subscription", a))
         stored[aid] = (
             {}
             if aid in stored or a.get("active") is False and aid == active_ag
@@ -312,12 +358,12 @@ def account_rows(payload):
             buckets = {}
         base = {
             "id": aid,
+            "extra_usage": False,
+            **meta,
             "authenticated": meta.get("authenticated") is True,
-            "email": meta.get("email"),
             "label": meta.get("email") or aid,
             "active": aid == active_ag,
             "inactive": aid != active_ag,
-            "extra_usage": bool((reading.get("extraUsage") or {}).get("enabled")),
             "at": _secs(reading.get("updatedAt") or 0),
             "ttl": ORCA_TTL,
         }

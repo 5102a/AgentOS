@@ -643,7 +643,7 @@ class Policy(unittest.TestCase):
         def iso(at):
             return datetime.fromtimestamp(at, UTC).isoformat()
 
-        calls = []
+        calls, raw = [], {}
 
         def probe(argv, root, **kwargs):
             wid = argv[argv.index("--workspace-id") + 1]
@@ -663,19 +663,22 @@ class Policy(unittest.TestCase):
                 "windows": [window],
                 "tier": "ultra_200" if wid == "room0" else "go",
             }
-            return {
-                "schemaVersion": 1,
-                "workspaceId": wid,
-                "workspaceMemberId": "synthetic-member",
-                "modelId": slug if wid != "room1" or slug != models[1] else "wrong",
-                "codingPlan": plan,
-                "modelCovered": True,
-                "fundingCheck": "available",
-                "taskCheck": "ready",
-                "funding": "coding_plan",
-                "generatedAt": iso(now),
-                "apiWalletEnabled": False,
-            }
+            raw.update(
+                {
+                    "schemaVersion": 1,
+                    "workspaceId": wid,
+                    "workspaceMemberId": "synthetic-member",
+                    "modelId": slug if wid != "room1" or slug != models[1] else "wrong",
+                    "codingPlan": plan,
+                    "modelCovered": True,
+                    "fundingCheck": "available",
+                    "taskCheck": "ready",
+                    "funding": "coding_plan",
+                    "generatedAt": iso(now),
+                    "apiWalletEnabled": True,
+                }
+            )
+            return raw
 
         with (
             patch.object(opendesign_billing, "probe", side_effect=probe),
@@ -694,9 +697,15 @@ class Policy(unittest.TestCase):
         self.assertEqual(len(q["go02"]["cells"]), 1)
         permit, port = direct_sandbox()
         cell = q["go02"]["cells"][models[0]]
+        self.assertTrue(cell["wallet_enabled"])
         binding = dict(port.bindings()[0], account_tag=member, resource=workspace, scope=cell["scope"])
         locks = replace(permit.locks, principal=member)
-        self.assertEqual(len(route.chain(q=q, bindings=[binding], **vars(locks))[0]), 1)
+        candidates = route.chain(q=q, bindings=[binding], **vars(locks))[0]
+        self.assertEqual(len(candidates), 1)
+        self.assertTrue(candidates[0]["warnings"])
+        for record in (raw, raw["codingPlan"], raw["codingPlan"]["windows"][0]):
+            with patch.dict(record, paid_fallback=True):
+                self.assertTrue(opendesign_billing.parse_preview(raw, "room1", models[0], now).get("blocked"))
         self.assertNotIn("synthetic-member", json.dumps(q))
         self.assertFalse(route.chain(q=q, client="omp")[0])
 

@@ -122,7 +122,7 @@ result = preview(route, expected_scope=expected_scope, verified_catalog=verified
 | 反例 | 判定 | 拒绝码 |
 | --- | --- | --- |
 | 证明过期或未生效 | `now` 不在 `at <= now < until` 半开窗口内；缺 `until` 不推测新窗口 | `invalid_window` |
-| 资金/钱包歧义 | 任一行 `wallet_enabled`、`useG1Credits`、`paid_fallback`、`retry` 为真或 `funding≠subscription`；协调上下文夹带同类字段 | `policy`、`scope_overreach` |
+| 资金/钱包歧义 | 选中路径及其同席副本存在钱包歧义、额外点数、付费回退、禁超额冲突、普通用量受限或非订阅费源和权益，或协调上下文夹带同类字段 | `policy`、`scope_overreach` |
 | 模型精确匹配失败 | 型号不在白名单（非 `-1214` 后缀的 `deepseek-v4.1-flash`、未授权的 `kimi-k3.2-flash-eco`、带后缀的 `gpt-6.3-astra-1214`）；目录缺该对或 provider ID、强度不等 | `unsupported_binding`、`unverified_pair` |
 | 并发耗尽 | `selection.blocked` 命中本席型号、客户端或 `模型@池`；`capacity`、`band`、`projected` 越界或 AGY 缺短窗 | `quota_or_policy` |
 | 手工快照 | 顶层 `origin`、`history`、`events`、`options`、`history_error`；或 `本地快照不可用，仅提供订阅目录建议` | `history`、该 B 类原文 |

@@ -64,6 +64,22 @@ harness, vendor, account tag and resource must match exactly in type and
 value. Inactive accounts and other models' vendor assertions do not apply.
 Matching cached fields never authorize execution.
 
+Funding must agree across the selected account or model, its applicable
+summary, quota windows and exit binding. Native clients use a subscription.
+Direct OMP uses a covered coding plan with unlimited entitlement. A compatible
+local fixture observes a simulated plan and emits synthetic funding. The
+fixed local runtime requires local noncommercial terms. Explicit paid fallback,
+extra credit use, disabled spending controls or a contradictory funding
+source remove that candidate. A denial for a different account or model
+does not apply.
+
+Wallet availability, credit balances and an enabled extra usage setting do
+not establish a charge. Wallet and extra usage flags produce an observation
+warning. Extra usage also requires the existing quota margin. A recommendation
+never replaces the live coordinator's independent no-overage check, including
+when the cache omits the flags. The separate Orca preview can still withhold
+a seat on ambiguous evidence.
+
 ## Upstream policy
 
 Vela observations are direct-only. Neither normal refresh nor sorting may

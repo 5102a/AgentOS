@@ -7,7 +7,7 @@ import re
 import stat
 import time
 
-from sources import TTL, private, probe, stamp, strict_json
+from sources import TTL, funding_observation, private, probe, stamp, strict_json
 
 WEEK = 7 * 86400
 SHORT = 5 * 3600
@@ -82,6 +82,7 @@ def parse_preview(raw, workspace, model, now):
             }
         )
     ensure(len(windows) <= 16)
+    out.update(funding_observation("coding_plan", "unlimited", raw, plan, *plan["windows"]))
     out["windows"] = windows
     ends = [w["reset"] for w in windows if w["reset"]]
     if ends:

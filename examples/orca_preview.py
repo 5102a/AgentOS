@@ -222,11 +222,18 @@ def _single(route, expected, catalog, hard, now):
         or row.get("warnings", []) != []
         or any(
             row.get(k, True) is not True
-            for k in ("no_overage", "official_subscription", "authenticated", "active")
+            for k in ("official_subscription", "authenticated", "active")
         )
         or any(
             row.get(k, False) is not False
-            for k in ("api_key", "api_helper", "proxy", "endpoint_override", "extra_usage", "wallet_enabled")
+            for k in (
+                "api_key",
+                "api_helper",
+                "proxy",
+                "endpoint_override",
+                "extra_usage",
+                "wallet_enabled",
+            )
         )
         or any(k in row for k in ("apiKeyHelper", "apiKey", "baseUrl", "endpoint"))
         for row in (route, selection, planning, plan, part, rank)
@@ -453,18 +460,41 @@ def preview(route, *, expected_scope, verified_catalog, now):
             "dispatch",
             "recommendation_only",
             "automatic_substitution",
-            "wallet_enabled",
-            "useG1Credits",
-            "paid_fallback",
             "retry",
             "confirmation_required",
             "isolated",
         )
-    ) or any(
-        r.get("standbys", []) != []
-        or r.get("funding", "subscription") != "subscription"
-        or r.get("hard_blockers", []) != []
-        for r in rows
+    ) or any(r.get("standbys", []) != [] or r.get("hard_blockers", []) != [] for r in rows):
+        hard.append("policy")
+    # The advisor may repeat this seat in either chain. Other options are independent.
+    mirrors = [
+        row
+        for owner in (route, selection)
+        for row in _array(owner.get("chain"))
+        if type(row) is dict
+        and len(parts) == 1
+        and (row.get("pool"), row.get("model")) == (parts[0].get("pool"), parts[0].get("model"))
+        and all(
+            row.get(k, parts[0].get(k)) == parts[0].get(k)
+            for k in ("account_tag", "resource", "effort")
+        )
+    ]
+    if any(
+        r.get("funding", "subscription") != "subscription"
+        or r.get("entitlement", "subscription") != "subscription"
+        or r.get("no_overage", True) is not True
+        or r.get("ordinaryUsageAllowed", True) is not True
+        or any(
+            r.get(k, False) is not False
+            for k in (
+                "wallet_enabled",
+                "useG1Credits",
+                "paid_fallback",
+                "fallback",
+                "spendControlReached",
+            )
+        )
+        for r in (*rows, *mirrors)
     ):
         hard.append("policy")
     is_packet = any(

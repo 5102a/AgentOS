@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import ledger
 import store
+from sources import funding_observation
 
 CLIENTS = ("codex", "antigravity", "claude", "omp")
 SUBSCRIPTION = ("codex", "agy", "claude")
@@ -144,10 +145,22 @@ def _valid_tags(record, *keys):
     return all(isinstance(record.get(k), str) and re.fullmatch("[a-f0-9]{64}", record[k]) for k in keys)
 
 
+def _terms(pool, supplier):
+    """Derive outbound terms from the validated source, never a supplied funding label."""
+    if pool in NATIVE:
+        return "subscription", "subscription"
+    if pool == "local":
+        return "local_noncommercial", "local_noncommercial"
+    if supplier == "local":
+        return "synthetic", "local_fixture"
+    return "coding_plan", "unlimited"
+
+
 def _members(pool, row, locks, est):
     if row.get("error") or row.get("blocked"):
         return
     if pool == "local":
+        row = dict(row, **funding_observation(*_terms(pool, "local"), row))
         if (
             locks.client == "omp"
             and locks.gateway == "magpie"
@@ -178,6 +191,7 @@ def _members(pool, row, locks, est):
         if len(active) != 1 or ("accounts" in row and active[0].get("id") != row.get("active")):
             return
         for a in active:
+            a = dict(a, **funding_observation(*_terms(pool, vendor), row, a))
             if (
                 not available(a, est)
                 or a.get("authenticated") is not True
@@ -191,10 +205,8 @@ def _members(pool, row, locks, est):
                 id=a["id"],
                 authenticated=True,
                 inactive=False,
-                funding="subscription",
                 source="native",
                 supplier=vendor,
-                entitlement="subscription",
                 simulated=False,
                 gateway=None,
             )
@@ -206,13 +218,8 @@ def _members(pool, row, locks, est):
                 and a.get("endpoint_override") is False
                 and all(
                     item.get("warnings", []) == []
-                    and all(
-                        item.get(key, False) is False
-                        for key in ("wallet_enabled", "extra_usage", "paid_fallback", "useG1Credits")
-                    )
                     and item.get("api_key", False) is False
                     and item.get("proxy", False) is False
-                    and item.get("no_overage", True) is True
                     and item.get("official_subscription", True) is True
                     and item.get("api_helper", False) is False
                     and item.get("endpoint_override", False) is False
@@ -236,8 +243,7 @@ def _members(pool, row, locks, est):
         if not isinstance(a, dict):
             continue
         if (
-            not available(a, est)
-            or a.get("slot") != pool
+            a.get("slot") != pool
             or a.get("model") != slug
             or a.get("funding") != "coding_plan"
             or a.get("covered") is not True
@@ -263,6 +269,17 @@ def _members(pool, row, locks, est):
         if not _agrees(
             dict(identity, slot=pool, member_tag=a["member_tag"], workspace_tag=a["workspace_tag"]), row
         ):
+            continue
+        # A model-specific denial must not suppress a different covered model.
+        scoped = row if summary == slug else {}
+        windows = scoped.get("windows", [])
+        if not isinstance(windows, list) or any(not isinstance(w, dict) for w in windows):
+            continue
+        # A compatible fixture models a coding plan, but its outbound terms are synthetic.
+        _, entitlement = _terms(pool, a.get("supplier"))
+        flags = funding_observation("coding_plan", entitlement, scoped, a, *windows, *a["windows"])
+        a = dict(a, **flags)
+        if not available(a, est):
             continue
         if a.get("source") == "vela":
             if not (
@@ -310,6 +327,8 @@ def binding_for(receipts, pool, gateway, model, vendor, tag, resource, effort, s
     if len(matches) != 1 or any(matches[0].get(k) != v for k, v in expected.items()):
         return None
     b = matches[0]
+    funding, entitlement = _terms(pool, b.get("supplier"))
+    flags = funding_observation(funding, entitlement, b)
     if (
         type(b.get("expires_at")) is int
         and b["expires_at"] > time.time()
@@ -317,17 +336,11 @@ def binding_for(receipts, pool, gateway, model, vendor, tag, resource, effort, s
             isinstance(b.get(k), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", b[k])
             for k in ("config_version", "endpoint_id")
         )
-        and b.get("entitlement")
-        == (
-            "local_noncommercial"
-            if pool == "local"
-            else "local_fixture"
-            if b.get("supplier") == "local"
-            else "unlimited"
-        )
+        and b.get("entitlement") == entitlement
         and b.get("no_overage") is True
+        and not flags.get("blocked")
     ):
-        return b
+        return dict(b, **flags)
     return None
 
 
@@ -430,15 +443,14 @@ def chain(*, q=None, busy=(), bindings=(), **options):
                     and binding.get("pooling_allowed") is True
                 ):
                     continue
-            funding = (
-                "local_noncommercial"
-                if pool == "local"
-                else "synthetic"
-                if binding.get("supplier") == "local"
-                else "coding_plan"
-                if gateway
-                else "subscription"
-            )
+            funding, entitlement = _terms(pool, binding.get("supplier"))
+            if (
+                binding.get("extra_usage")
+                and pool != "local"
+                and not available(dict(r, extra_usage=True), est)
+            ):
+                continue
+            warn = any(item.get("extra_usage") or item.get("wallet_enabled") for item in (r, binding))
             if resource in busy or not locks.matches(pool, agent, model, vendor, effort, gateway, funding):
                 continue
             out.append(
@@ -451,7 +463,7 @@ def chain(*, q=None, busy=(), bindings=(), **options):
                     "gateway": gateway,
                     "funding": funding,
                     "supplier": binding.get("supplier", vendor),
-                    "entitlement": binding.get("entitlement", "subscription"),
+                    "entitlement": entitlement,
                     "simulated": funding == "synthetic",
                     "source": r.get("source") if gateway else "native",
                     "endpoint_id": binding.get("endpoint_id"),
@@ -460,7 +472,7 @@ def chain(*, q=None, busy=(), bindings=(), **options):
                     "isolation": locks.isolation,
                     "projected_week": None if pool == "local" else round(r["week"] - est, 2),
                     "projected_short": round(r["short"] - 2 * est, 2) if r.get("short") is not None else None,
-                    "warnings": ["须验证禁超额"] if r.get("extra_usage") or r.get("wallet_enabled") else [],
+                    "warnings": ["须验证禁超额"] if warn else [],
                 }
             )
         if start == len(out):

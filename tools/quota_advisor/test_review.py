@@ -649,11 +649,152 @@ class Review(unittest.TestCase):
         row["member_tag"] = "f" * 64
         self.assertFalse(selected())
 
+    def test_funding_conflicts_at_each_selected_layer(self):
+        def check(q, bindings, opts, *layers):
+            def selected():
+                return route.chain(q=q, bindings=bindings, **opts)[0]
+
+            self.assertTrue(selected())
+            for index, record in enumerate(layers):
+                for key, value in (
+                    ("paid_fallback", True),
+                    ("useG1Credits", True),
+                    ("no_overage", False),
+                    ("funding", "wallet"),
+                    ("entitlement", "wallet"),
+                    ("fallback", True),
+                    ("paid_fallback", 0),
+                    ("useG1Credits", "false"),
+                    ("no_overage", 1),
+                    ("spendControlReached", True),
+                    ("ordinaryUsageAllowed", False),
+                ):
+                    with self.subTest(opts=opts, layer=index, field=key, value=value):
+                        with patch.dict(record, {key: value}):
+                            self.assertFalse(selected())
+            self.assertTrue(selected())
+
+        for pool in route.NATIVE:
+            account = self.q[pool]
+            other = dict(account, active=False, id="other", paid_fallback=True)
+            row = dict(active=account["id"], accounts=[other, account])
+            check({pool: row}, [], dict(require=pool, role="review"), row, account)
+        for fixture in (baseline.local_sandbox, baseline.direct_sandbox):
+            permit, port = fixture()
+            row = port.q[permit.locks.od_slot]
+            bindings = port.bindings()
+            check(port.q, bindings, vars(permit.locks), row, *row.get("cells", {}).values(), bindings[0])
+        for slug in store.OD_VENDORS:
+            row = self.q["go02"]
+            cell = row["cells"][slug]
+            binding = next(
+                b for b in self.port.bindings() if b["scope"] == cell["scope"] and b["gateway"] == "magpie"
+            )
+            opts = dict(od_slot="go02", gateway="magpie", model=binding["selector"])
+            with patch.dict(row, windows=[{}]):
+                check(self.q, [binding], opts, row, row["windows"][0], cell, cell["windows"][0], binding)
+            with patch.dict(row, model=slug, paid_fallback=True):
+                remaining = route.chain(
+                    q=self.q, od_slot="go02", gateway="magpie", bindings=self.port.bindings()
+                )[0]
+                self.assertEqual(len(remaining), 1)
+                self.assertNotEqual(remaining[0]["model"], binding["selector"])
+
+    def test_funding_status_is_not_an_execution_grant(self):
+        for pool in route.NATIVE:
+            account = dict(self.q[pool], week=70, short=50)
+            row = dict(active=account["id"], accounts=[account])
+            for status in (
+                {"wallet_enabled": True},
+                {"extra_usage": True},
+                {"extraUsage": {"enabled": True}},
+            ):
+                with patch.dict(row, status):
+                    store.save(self.root / "quota.json", {pool: row})
+                    rc, result = self.cli("--require", pool, "--role", "review")
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(result["chain"][0]["warnings"])
+                    self.assertFalse(result["execution_allowed"])
+        self.q["codex"].update(wallet_enabled=True, week=90, short=80, extra_usage=True)
+        self.port.proof["no_overage"] = False
+        with self.assertRaises(ledger.Wait):
+            self.start()
+        self.port.proof["no_overage"] = True
+        self.q["codex"]["paid_fallback"] = True
+        with self.assertRaises(ledger.Wait):
+            self.start()
+        self.assertEqual(self.port.calls, [])
+        del self.q["codex"]["paid_fallback"]
+        self.assertEqual(self.start(), 1)
+
+    def test_funding_direct_and_local_do_not_send_on_conflict(self):
+        for fixture in (baseline.direct_sandbox, baseline.local_sandbox):
+            permit, port = fixture()
+            row = port.q[permit.locks.od_slot]
+            row["funding"] = "wallet"
+            with self.assertRaises(ledger.Wait):
+                run.start(self.root, permit, "r", "first", port)
+            self.assertFalse(port.calls)
+
+    def test_funding_rechecked_after_claim(self):
+        changed = dict(self.q, codex=dict(self.q["codex"], useG1Credits=True))
+        with (
+            patch.object(self.port, "snapshot", side_effect=[self.q, changed]),
+            self.assertRaises(ledger.Wait),
+        ):
+            self.start()
+        self.assertFalse(self.port.calls)
+        self.assertTrue(ledger.busy(self.root))
+
+    def test_funding_native_reader_keeps_denials_scoped(self):
+        now = int(time.time())
+        account = {"hasAuth": True}
+        cx = {"activeAccountId": "system", "systemDefault": account}
+        weekly = {"windowMinutes": 10080, "usedPercent": 20, "resetsAt": now + 60}
+        reading = {"weekly": weekly, "updatedAt": now, "extraUsage": {"enabled": True}}
+        ag = {"activeAccountId": "a", "accounts": [{"id": "a", "hasAuth": True}]}
+        buckets = [{"id": k + "-weekly", "usedPercent": 25} for k in ("gemini", "3p")]
+        ag_reading = {"accountId": "a", "rateLimits": {"updatedAt": now, "buckets": buckets}}
+        payload = {
+            "codex": cx,
+            "antigravity": ag,
+            "rateLimits": {"codex": reading, "antigravityAccounts": [ag_reading]},
+        }
+
+        def selected():
+            with patch.object(sources, "_codex_models", return_value=[baseline.CX]):
+                store.save(self.root / "quota.json", sources.account_rows(payload))
+            return {c["pool"] for c in route.chain(q=store.states(self.root), role="review")[0]}
+
+        self.assertEqual(selected(), {"codex", "agy", "third"})
+        for record in (cx, account, reading, weekly):
+            with patch.dict(record, paid_fallback=True):
+                self.assertEqual(selected(), {"agy", "third"})
+        for record in (ag, ag["accounts"][0], ag_reading, ag_reading["rateLimits"]):
+            with patch.dict(record, useG1Credits=True):
+                self.assertEqual(selected(), {"codex"})
+        with patch.dict(buckets[0], no_overage=False):
+            self.assertEqual(selected(), {"codex", "third"})
+
+    def test_funding_plan_balance_and_wallet_are_not_payment(self):
+        permit, port = baseline.direct_sandbox()
+        row = port.q[permit.locks.od_slot]
+        row.update(apiWalletEnabled=True, balance=10)
+        binding = port.bindings()[0]
+
+        def selected():
+            return route.chain(q=port.q, bindings=[binding], **vars(permit.locks))[0]
+
+        self.assertTrue(selected()[0]["warnings"])
+        for record in (row, binding):
+            for change in ({"check": "insufficient"}, {"taskCheck": "model_denied"}, {"covered": False}):
+                with patch.dict(record, change):
+                    self.assertFalse(selected())
+
     def test_claude_conflicts_at_either_cache_level(self):
         base = self.q["claude"]
         for key, value in (
             ("authenticated", False),
-            ("wallet_enabled", True),
             ("extra_usage", True),
             ("warnings", ["unverified"]),
             ("api_key", True),

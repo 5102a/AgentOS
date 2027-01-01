@@ -545,6 +545,26 @@ class PreviewTests(unittest.TestCase):
             if key in ("pool", "vendor", "provider_model_id"):
                 self.assertIsNone(out["ranked"][0]["vendor"])
 
+    def test_funding_on_selected_native_path(self):
+        for base in (example(), example("agy", NEON), native_claude()):
+            for index in range(6):
+                for change in (
+                    {"no_overage": False},
+                    {"entitlement": "wallet"},
+                    {"paid_fallback": True},
+                    {"useG1Credits": True},
+                    {"fallback": True},
+                ):
+                    case = deepcopy(base)
+                    fields(case)[index].update(change)
+                    self.check(case)
+            for index in (0, 1):
+                case = deepcopy(base)
+                fields(case)[index]["chain"] = [dict(fields(case)[4], no_overage=False)]
+                self.check(case)
+            base["route"]["chain"] = [dict(fields(base)[4], account_tag="other", funding="wallet")]
+            self.check(base, True)
+
     def test_no_substitution(self):
         for client in ("omp", "vela", "claude", "unknown"):
             for model in (ASTRA, "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "kimi"):
