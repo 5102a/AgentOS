@@ -141,6 +141,153 @@ fn traversal_symlinks_multiple_links_and_oversize_files_are_refused() {
     assert!(!c.base.path().join("new").exists());
 }
 #[test]
+fn fixed_write_scope_refuses_replaced_directory_and_times_out_cleanly() {
+    let c = Case::new(true, true);
+    let s = c.client();
+    let first = s.put("out/item", "one", None).unwrap();
+    assert_eq!(first["change"], "created");
+    let sha = first["sha256"].as_str().unwrap();
+    assert_eq!(
+        s.put("out/item", "two", Some(sha)).unwrap()["change"],
+        "modified"
+    );
+    assert_eq!(s.read("out/item").unwrap()["content"], "two");
+    // Replace the write scope directory with a symlink to an outside folder.
+    let outside = c.base.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::rename(c.root.join("out"), c.base.path().join("out-original")).unwrap();
+    symlink(&outside, c.root.join("out")).unwrap();
+    assert!(s.put("out/item", "escape", None).is_err());
+    assert!(s.read("out/item").is_err());
+    assert!(!outside.join("item").exists());
+    // Read-only (0400) target update must not lose original bytes when the
+    // parent is moved out; rollback atomically restores the old content.
+    let ro = Case::new(true, true);
+    let sro = ro.client();
+    let created = sro.put("out/doc", "original!", None).unwrap();
+    let ro_sha = created["sha256"].as_str().unwrap().to_string();
+    fs::set_permissions(ro.root.join("out/doc"), fs::Permissions::from_mode(0o400)).unwrap();
+    let moved_ro = ro.base.path().join("moved-ro");
+    let ws_ro = ro.root.clone();
+    let m_ro = moved_ro.clone();
+    let handle = thread::spawn(move || {
+        for _ in 0..80 {
+            if fs::rename(ws_ro.join("out"), &m_ro).is_ok() {
+                let _ = fs::create_dir(ws_ro.join("out"));
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                let _ = fs::remove_dir(ws_ro.join("out"));
+                let _ = fs::rename(&m_ro, ws_ro.join("out"));
+                break;
+            }
+        }
+    });
+    let ro_result = sro.put("out/doc", "modified!!", Some(&ro_sha));
+    handle.join().unwrap();
+    if let Err(e) = &ro_result {
+        assert!(
+            matches!(
+                e.0,
+                "workspace_changed"
+                    | "cleanup_failed"
+                    | "publish_cleanup_failed"
+                    | "rollback_failed"
+                    | "filesystem_refused"
+            ),
+            "unexpected put error: {e}"
+        );
+    }
+    if let Ok(bytes) = fs::read(moved_ro.join("doc")) {
+        assert_eq!(bytes, b"original!");
+    }
+    if moved_ro.is_dir() {
+        assert!(
+            !fs::read_dir(&moved_ro).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".agentos-")),
+            "rollback temp file left in moved directory"
+        );
+    }
+    // A symlinked write scope registered later is also refused.
+    assert!(
+        c.os.register(
+            "bad",
+            &c.root,
+            vec!["otter".into()],
+            vec!["out".into()],
+            true,
+        )
+        .is_err()
+    );
+    // Fixed tool timeout is reported and returns promptly (process group cleared).
+    let backend = s.context().unwrap()["backend"].clone();
+    assert!(
+        matches!(
+            backend.as_str(),
+            Some("macos-sandbox-exec" | "linux-landlock" | "unavailable")
+        ),
+        "unexpected backend {backend}"
+    );
+    // Concurrent move of the write scope to an outside sibling while put()
+    // is in flight: a success must be visible inside the workspace, and no
+    // item may ever land in the moved directory.
+    for round in 0..6 {
+        let c3 = Case::new(true, true);
+        let s3 = c3.client();
+        let payload = "y".repeat(agentos_sdk::MAX_BYTES);
+        let root = c3.root.clone();
+        let moved = c3.base.path().join(format!("moved-{round}"));
+        let worker_root = root.clone();
+        let worker_moved = moved.clone();
+        let handle = thread::spawn(move || {
+            for _ in 0..150 {
+                let _ = fs::rename(worker_root.join("out"), &worker_moved);
+                let _ = fs::create_dir(worker_root.join("out"));
+                let _ = fs::rename(&worker_moved, worker_root.join("out"));
+                let _ = fs::remove_dir(worker_root.join("out"));
+            }
+        });
+        let result = s3.put("out/item", &payload, None);
+        handle.join().unwrap();
+        match &result {
+            Ok(_) => assert!(c3.root.join("out/item").exists()),
+            Err(e) => assert!(
+                matches!(
+                    e.0,
+                    "workspace_changed"
+                        | "cleanup_failed"
+                        | "publish_cleanup_failed"
+                        | "rollback_failed"
+                        | "filesystem_refused"
+                        | "already_exists"
+                ),
+                "round {round}: unexpected put error: {e}"
+            ),
+        }
+        assert!(
+            !moved.join("item").exists(),
+            "escaped write into moved directory in round {round}"
+        );
+    }
+    if backend != "unavailable" {
+        let c2 = Case::new(true, true);
+        c2.os
+            .permit(
+                "demo",
+                "nap",
+                vec!["/bin/sleep".into(), "5".into()],
+                vec![],
+                1,
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        let r = c2.client().run("nap").unwrap();
+        assert_eq!(r["status"], "timeout", "{r}");
+        assert!(start.elapsed().as_secs() < 4);
+    }
+}
+#[test]
 fn swapped_workspace_is_not_retrusted() {
     let c = Case::new(true, true);
     fs::rename(&c.root, c.base.path().join("old")).unwrap();
