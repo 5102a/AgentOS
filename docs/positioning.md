@@ -62,6 +62,8 @@ Known bypasses:
 
 This section states the contract only; implementation is separate.
 
+Design: [Launch takeover](design/launch-takeover.md).
+
 ## Current gaps
 
 | Gap | Current behavior | Code |
