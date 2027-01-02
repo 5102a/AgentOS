@@ -1,6 +1,6 @@
 # Connecting an agent
 
-Use a disposable workspace for the first test. Choose one access path for each action. A client can use the SDK or MCP for controlled execution and send hook observations for its native tools. Both can be active at once, so distinguish event sources before counting actions.
+Use a disposable workspace for the first test. Choose one access path for each action. A client can use the SDK or MCP for controlled execution and send hook observations for its native tools. Both can be active at once, so distinguish event sources before counting actions. The coverage levels these paths reach are defined in [positioning](positioning.md).
 
 For a coordinator that only needs to inspect a recommendation, see the [Orca preview v1 contract (中文)](orca-preview.md). The standalone example requires no SDK state or client enrollment.
 
