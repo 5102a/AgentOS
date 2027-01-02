@@ -1,6 +1,6 @@
 # Launch takeover
 
-[简体中文](launch-takeover.zh-CN.md) · [Positioning](../positioning.md) · [Security boundaries](../../SECURITY.md)
+[简体中文](launch-takeover.zh-CN.md) · [Positioning](../positioning.md) · [Agent onboarding](agent-onboarding.md) · [Security boundaries](../../SECURITY.md)
 
 This document defines the target design for launch takeover: the lightweight, non-invasive realization of "Taking over an agent's launch" in the positioning document. It states contracts and boundaries only, not implementation code. Current implementation gaps remain those listed in [Current gaps](../positioning.md#current-gaps).
 
@@ -15,7 +15,7 @@ This document defines the target design for launch takeover: the lightweight, no
 
 ### `cover`
 
-Places a shim in the front `PATH` directory for one agent and records the resolved original executable path and its SHA-256 at cover time. Only launches resolved through normal command lookup are affected. No original file is touched.
+Writes a shim to a user directory such as `~/.agentos/shims/<name>`, records the resolved original executable path and its SHA-256 at cover time, and adds a managed marker block that places the shim directory before `PATH`. Only launches resolved through normal command lookup are affected. No original file is touched.
 
 ### `run`
 
@@ -40,17 +40,21 @@ On exit, `run` appends one journal entry with:
 | Write scope | Authorized write directories in effect |
 | argv | Count and SHA-256 digest only; no argument text |
 
-No argv text, file bodies, prompts or command output are stored (see [Security boundaries](../../SECURITY.md)). Entries join the existing hash chain so `verify` checks continuity.
+No argv text, file bodies, prompts or command output are stored (see [Security boundaries](../../SECURITY.md)). Entries join the existing hash chain so `verify` checks continuity. When C is enabled, proxy egress events (destination domain, allow/deny decision and time) are appended to the journal in the same chain, so `verify` checks egress receipts alongside launch entries.
 
 ### `restore`
 
-Removes the shim and the enrollment record. Restore succeeds only after verifying:
+Removes that agent's shim and enrollment record; the shared `PATH` marker block is removed only when the last covered agent is restored or with `restore --all`. Restore succeeds only after verifying:
 
 - Command lookup resolves to the original path.
 - The original executable's SHA-256 still equals the digest recorded at cover time.
-- Launching the agent again yields the same process and environment as before takeover, except for the removed `PATH` entry and parent layer.
+- Launching the agent again yields the same process and environment as before takeover, except for the removed parent layer and the shared marker block's `PATH` entry (still present while other agents remain covered, removed with the block).
 
 Restore is reversible and idempotent.
+
+## Launcher form
+
+Decided: a thin launcher binary that reuses the SDK's policy, profile generation and journal modules. It is not a fully independent implementation, and it does not bind the launcher to a full CLI or SDK release. The artifact stays small and transparent while policy and evidence keep one source of truth.
 
 ## Default policy
 
@@ -61,7 +65,9 @@ Target default for a covered agent under `run`:
 | Read | Authorized workspace, system libraries and runtime |
 | Write | Only authorized subdirectories of the workspace |
 | Sensitive paths | Denied: `.env`, `.git`, `.ssh`, `.aws`, `.npmrc`, `.agentos` and the other names matched by the current rule in [`executor/macos.rs`](../../crates/agentos-sdk/src/executor/macos.rs) |
-| Network | Denied by default; the final posture is open question A/B/C below |
+| Network | Denied by default (A); a task that needs network explicitly enables an in-shell loopback egress proxy (C), which allows per domain and records egress; leaving network fully open inside the shell (B) is not adopted |
+
+When C is enabled, the proxy runs as a per-launch loopback child process, not a resident daemon, and adds to the per-launch cost budget.
 
 ### Self-updating CLIs
 
@@ -75,7 +81,7 @@ The only observable differences are:
 - One extra entry prepended to `PATH`.
 - A sandbox denial error when the agent crosses the boundary.
 
-Everything else is unchanged. "Non-invasive" means zero installation and zero configuration for the user, not invisible enforcement.
+Everything else is unchanged. "Non-invasive" means zero changes or configuration on the agent side; the only user configuration contact is the managed marker block. It does not mean invisible enforcement.
 
 ## Explicitly out of scope
 
@@ -99,27 +105,18 @@ Same as the positioning document:
 
 ## Cost budget
 
-Per launch: one extra `exec`, one profile generation and one journal append. No resident memory, CPU or polling. The control plane renders on demand from the same state and journal, read-only, with no daemon.
+Per launch: one extra `exec`, one profile generation and one journal append. When C is enabled, add one per-launch loopback proxy child process (not resident). No resident memory, CPU or polling. The control plane renders on demand from the same state and journal, read-only, with no daemon.
 
 ## Milestones
 
 | Milestone | Scope | Observable acceptance |
 | --- | --- | --- |
-| M1 | macOS minimal loop: `cover` / `run` / `restore`, exit code and signal passthrough, default profile, journal, `verify` | Normal lookup runs the agent inside the shell; interactive TTY and Ctrl-C behave as before; exit codes and signals are preserved; allowed writes succeed while out-of-scope and sensitive writes fail with a sandbox error; a missing backend fails with `backend_unavailable`; each run adds one journal entry and `verify` passes; after `restore`, lookup returns the original path and its digest matches. |
+| M1 | macOS minimal loop: `cover` / `run` / `restore`, exit code and signal passthrough, default profile, journal, `verify` | Normal lookup runs the agent inside the shell; interactive TTY and Ctrl-C behave as before; exit codes and signals are preserved; allowed writes succeed while out-of-scope and sensitive writes fail with a sandbox error; a missing backend fails with `backend_unavailable`; each run adds one journal entry and `verify` passes; after `restore`, lookup returns the original path and its digest matches; two-agent restore: cover A and B, restore A, then in a new shell B still resolves to its shim while A resolves to its original path; restore B removes the shared marker block; nested invocation inside the shell wraps only one layer and inherits the outer rules; with a same-named marker variable pre-set outside the shell or a forged identifier, normal lookup still wraps the launch (or refuses to launch when wrapping is unavailable) and never skips the shell. |
 | M2 | Read-only control plane from the same state and journal: resources, covered agents, tasks and evidence | Renders on demand with no daemon or standing port; reflects cover and restore immediately; writes nothing to state. |
-| M3 | Linux backend (Landlock ABI 3+ and seccomp), the chosen network posture, denial observation | Same allow and deny cases as M1 on Linux; an unavailable backend fails closed; the chosen network posture behaves as specified; denials are recorded with source `observed` where correlation is available and reported as unavailable otherwise. |
+| M3 | Linux backend (Landlock ABI 3+ and seccomp), the decided network posture (A default, C opt-in proxy), denial observation | Same allow and deny cases as M1 on Linux; an unavailable backend fails closed; the decided network posture behaves as specified; denials are recorded with source `observed` where correlation is available and reported as unavailable otherwise. |
 
 ## Open questions
 
 Deferred to the maintainer; this design does not decide them.
 
-1. **Network posture inside the shell:** (A) no network inside the shell; (B) network allowed inside the shell; (C) loopback egress proxy inside the shell. Until decided, `run` denies network. Option C adds a per-launch local proxy child, not a resident daemon, and increases the cost budget.
-2. **Placement of the Orca preview materials:** whether `docs/orca-preview.md` and its supporting files move back to the private layer. Launch takeover does not depend on them; unchanged in this round.
-3. **Launcher form:** reuse the existing Rust SDK executor or build a separate small binary.
-
-| Option | Pros | Cons |
-| --- | --- | --- |
-| Reuse SDK executor | One code path for policy, backend and journal | The current executor is a fixed-tool model (pinned argv, 1–600 s timeout, 64 KiB output cap, no TTY); adding an interactive process-tree mode stretches that contract and couples the launcher to the full CLI/SDK release |
-| Separate small binary | Small surface, natural TTY and signal passthrough, independent artifact | Must not duplicate policy, profile generation or journal schema; a fully independent implementation risks drift |
-
-Recommendation, not a decision: a thin launcher binary sharing the SDK's policy, profile generation and journal modules, so the artifact stays small and transparent while policy and evidence keep one source of truth.
+1. **Placement of the Orca preview materials:** whether `docs/orca-preview.md` and its supporting files move back to the private layer. Launch takeover does not depend on them; unchanged in this round.

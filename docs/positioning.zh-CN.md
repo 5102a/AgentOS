@@ -62,7 +62,7 @@ AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（�
 
 本节只定契约与语义，不涉及实现。
 
-设计文档：[启动接管](design/launch-takeover.zh-CN.md)。
+设计文档：[启动接管](design/launch-takeover.zh-CN.md) · [Agent 接入](design/agent-onboarding.zh-CN.md)。
 
 ## 现状差距
 
@@ -74,9 +74,12 @@ AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（�
 | 网络被无条件拒绝 | 网络被无条件拒绝（始终写入 `(deny network*)`），无放行开关也无按域名规则。 | `policy_rules`，[macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
 | 拒绝不回流 journal | 沙箱拒绝未记为事件。 | [executor](../crates/agentos-sdk/src/executor/mod.rs)、[observation](../crates/agentos-sdk/src/observe.rs) |
 
+## 已定
+
+- **壳内网络姿态：**目标姿态：壳默认拒绝网络（A）。需要联网的任务显式启用壳内 loopback 出口代理（C），由代理按域名放行并记录；不采用壳内整开放行（B）。
+
 ## 开放问题
 
 留待本人决定：
 
-- **壳内网络姿态：**A 壳内断网 / B 壳内放行 / C 壳内 loopback 出口代理。
 - **Orca 预览材料归属：**`docs/orca-preview.md` 及配套（`docs/orca-preview*.json`、`examples/orca_preview.py`、`tests/test_orca_preview.py`、`tests/check_orca_schema.py` 及 `docs/clients.md` 中的引用）是否迁回私有层。这些材料是协调层集成示例、非内核范围；本轮不删、不改、不重命名。
