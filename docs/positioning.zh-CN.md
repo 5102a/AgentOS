@@ -62,7 +62,7 @@ AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（�
 
 本节只定契约与语义，不涉及实现。
 
-设计文档：[启动接管](design/launch-takeover.zh-CN.md) · [Agent 接入](design/agent-onboarding.zh-CN.md)。
+设计文档：[启动接管](design/launch-takeover.zh-CN.md) · [Agent 接入](design/agent-onboarding.zh-CN.md) · [实施计划](design/implementation-plan.zh-CN.md)。
 
 ## 现状差距
 
