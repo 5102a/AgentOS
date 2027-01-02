@@ -2,7 +2,9 @@
 
 [English](positioning.md) · [分层设计](architecture.md) · [接入指南](clients.md) · [安全边界](../SECURITY.md)
 
-AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（文件范围、网络、算力/磁盘）并留下它做了什么；控制面只读展示系统有哪些资源、装了哪些 Agent、它们正在做什么、被拒了什么。
+AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（文件范围、网络、算力/磁盘）并留下它做了什么；控制面只读展示资源、已装 Agent、任务、拒绝与证据。
+
+本文描述目标设计；当前实现差距见[现状差距](#现状差距)。
 
 ## 范围
 
@@ -67,7 +69,7 @@ AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（�
 | 只能跑固定短命令 | `run` 仅执行固定 argv 且以 SHA-256 固定的工具，超时 1–600 秒，每流输出上限 64 KiB，无法承载交互式 Agent 会话。 | [executor](../crates/agentos-sdk/src/executor/mod.rs) |
 | sha256 pin 挡自更新 CLI | 可执行文件摘要变化即校验失败，返回 `tool_changed`。 | `validate`，[executor](../crates/agentos-sdk/src/executor/mod.rs) |
 | 策略按工具而非工作区授权 | 沙箱配置按工具 spec 生成而非按工作区授权；缺少把工作区授权施加到整棵进程树的构造器。 | `policy_rules`，[macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
-| 网络只能整开整关 | 默认 `(deny network*)`，无按域名放行。 | `policy_rules`，[macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
+| 网络被无条件拒绝 | 网络被无条件拒绝（始终写入 `(deny network*)`），无放行开关也无按域名规则。 | `policy_rules`，[macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
 | 拒绝不回流 journal | 沙箱拒绝未记为事件。 | [executor](../crates/agentos-sdk/src/executor/mod.rs)、[observation](../crates/agentos-sdk/src/observe.rs) |
 
 ## 开放问题

@@ -2,7 +2,9 @@
 
 [简体中文](positioning.zh-CN.md) · [Architecture](architecture.md) · [Client contract](clients.md) · [Security boundaries](../SECURITY.md)
 
-AgentOS runs agents on a machine inside a sandbox shell. The shell bounds what they may use and records what they did; a read-only control plane shows resources, installed agents, tasks and evidence.
+AgentOS runs agents on a machine inside a sandbox shell. The shell bounds what they may use and records what they did; a read-only control plane shows resources, installed agents, tasks, denials and evidence.
+
+This document describes the target design. For gaps between it and the current implementation, see [Current gaps](#current-gaps).
 
 ## Scope
 
@@ -67,7 +69,7 @@ This section states the contract only; implementation is separate.
 | Fixed short commands | `run` executes a fixed tool argv pinned by SHA-256, with a 1–600 s timeout and a 64 KiB output cap per stream. It cannot hold an interactive agent session. | [executor](../crates/agentos-sdk/src/executor/mod.rs) |
 | Pins block self-updating CLIs | A changed executable digest fails validation with `tool_changed`. | `validate` in [executor](../crates/agentos-sdk/src/executor/mod.rs) |
 | Policy per tool, not per workspace grant | The sandbox profile is generated from the tool spec, not from workspace authorization. A constructor that applies a workspace grant to a whole process tree is missing. | `policy_rules` in [macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
-| Whole-network toggle | Network is allowed or denied as a unit (`deny network*` by default); there is no per-domain allow rule. | `policy_rules` in [macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
+| Network always denied | Network is unconditionally denied (`(deny network*)` is always written); there is no allow switch and no per-domain rule. | `policy_rules` in [macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
 | Denials do not reach the journal | Sandbox denials are not recorded as events. | [executor](../crates/agentos-sdk/src/executor/mod.rs), [observation](../crates/agentos-sdk/src/observe.rs) |
 
 ## Open questions

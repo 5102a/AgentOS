@@ -2,7 +2,7 @@
 
 [English](README.md) · [产品定位](docs/positioning.zh-CN.md) · [分层设计](docs/architecture.md) · [接入指南](docs/clients.md) · [安全边界](SECURITY.md)
 
-AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（文件范围、网络、算力/磁盘）并留下它做了什么；控制面只读展示系统有哪些资源、装了哪些 Agent、它们正在做什么、被拒了什么。由 AgentOS 启动（壳内）的 Agent 承诺完整覆盖，壳外 Agent 只到被动发现与自报元数据。范围、分级与证据承诺见[产品定位](docs/positioning.zh-CN.md)。
+AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（文件范围、网络、算力/磁盘）并留下它做了什么；控制面只读展示资源、已装 Agent、任务、拒绝与证据。由 AgentOS 启动（壳内）的 Agent 承诺完整覆盖，壳外 Agent 只到被动发现与自报元数据。这是目标定位，当前实现差距见[产品定位](docs/positioning.zh-CN.md)的「现状差距」节。
 
 核心由 **Rust SDK** 实现。第一层适配器是 `agentos-runtime` 命令行，提供 MCP 标准输入输出服务、原生 Hook 模板和本机可视化控制台。当前版本面向 macOS 和 Linux。
 
