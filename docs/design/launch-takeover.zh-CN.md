@@ -111,7 +111,7 @@
 
 | 里程碑 | 范围 | 可观测验收 |
 | --- | --- | --- |
-| M1 | macOS 最小闭环：`cover` / `run` / `restore`、退出码与信号透传、默认 profile、journal、`verify` | 正常命令解析在壳内启动 Agent；交互式 TTY 与 Ctrl-C 行为同前；退出码与信号保留；授权写入成功，越界与敏感路径写入被沙箱拒绝；后端缺失返回 `backend_unavailable`；每次运行新增一条 journal 且 `verify` 通过；`restore` 后解析回原路径且摘要一致；双 Agent 还原：cover A、B 后 restore A，新 shell 中 B 仍命中 shim、A 回到原路径；restore B 后共享标记块移除。 |
+| M1 | macOS 最小闭环：`cover` / `run` / `restore`、退出码与信号透传、默认 profile、journal、`verify` | 正常命令解析在壳内启动 Agent；交互式 TTY 与 Ctrl-C 行为同前；退出码与信号保留；授权写入成功，越界与敏感路径写入被沙箱拒绝；后端缺失返回 `backend_unavailable`；每次运行新增一条 journal 且 `verify` 通过；`restore` 后解析回原路径且摘要一致；双 Agent 还原：cover A、B 后 restore A，新 shell 中 B 仍命中 shim、A 回到原路径；restore B 后共享标记块移除；壳内嵌套调用只包一层且规则继承；壳外预置同名标记变量或伪造标识时仍被包壳（不能包壳时拒绝启动），绝不脱壳。 |
 | M2 | 只读控制面：从同一状态与 journal 渲染资源、已覆盖 Agent、任务与证据 | 按需渲染，无 daemon 或常驻端口；`cover`/`restore` 立即反映；不向状态写入。 |
 | M3 | Linux 后端（Landlock ABI 3+ 与 seccomp）、已定网络姿态（A 默认、C 显式启用代理）、拒绝观测 | Linux 上覆盖与 M1 相同的允许/拒绝用例；后端不可用即 fail-closed；已定网络姿态按规格生效；拒绝在可关联时以来源 `observed` 记录，否则如实报告不可用。 |
 

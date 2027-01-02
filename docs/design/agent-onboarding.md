@@ -39,7 +39,7 @@ The managed marker block in the user's shell startup file is the only contact wi
 - Preserve argv0 and real path. The launcher passes both the real executable path and the original argv0, so agents that locate themselves through `$0` or `process.argv[1]` continue to work.
 - Transparent I/O. stdin, stdout and stderr pass through directly; a TTY stays a TTY; no capture or buffering.
 - Signals and process groups. Signals and process groups are preserved; terminal signals reach the agent process group; exit status and signal termination pass through faithfully.
-- No nested wrapping. Inside the shell an environment marker such as `AGENTOS_SHELL` is set. A covered agent invoked again from inside the shell directly `exec`s the original program instead of being wrapped a second time; the outer shell's rules continue to apply.
+- No nested wrapping, fail closed. Inside the shell an environment marker such as `AGENTOS_SHELL` is set, but the marker is only a hint, not authorization. The shim reuses already-effective constraints and directly `exec`s the original program only when it can verify that the caller is actually inside the same managed process tree (for example, the parent chain proves it is a descendant of this shell launch and the collection/run identifier carried by the marker matches that shell process) and that the current effective policy applies. Otherwise — verification fails, the identifier does not match, the value is left over from a previous launch, the same-named variable exists outside the shell, or the value was forged — the shim performs a normal controlled launch and wraps another layer; if it cannot wrap, it refuses to launch. In particular, a same-named variable pre-set outside the shell never lets a shim reached through normal lookup skip wrapping.
 
 Covered entry forms are treated the same: native binaries, shell scripts with a shebang, and node or python entry points all go through the same shim `exec`; the kernel resolves the shebang.
 
@@ -56,6 +56,8 @@ Known names such as `codex`, `claude`, `omp`, `agy` and `pi` exist in a small re
 ## Acceptance
 
 - Two-agent restore: `cover A` and `cover B`; `restore A`; in a new shell B still resolves to its shim while A resolves to its original path; `restore B` removes the shared marker block.
+- Nested invocation inside the shell: an inner invocation of a covered agent is not wrapped a second time; it wraps only one layer and inherits the outer shell's rules.
+- Pre-set marker or forged identifier outside the shell: a shim reached through normal lookup still wraps the launch (or refuses to launch when wrapping is unavailable) and never skips the shell because of the variable.
 
 ## Not covered
 
