@@ -28,19 +28,20 @@ Transparency contract:
 - Exit status is passed through; signal termination is reported faithfully.
 - The launcher waits for the process tree and does not capture or buffer agent I/O.
 
-On exit, `run` appends one journal entry with:
+Each `run` has one logical receipt under a single run ID. Before starting the agent, `run` persists a start event (`started`); on normal exit or signal termination it appends exactly one terminal event (`exited` or `signaled`) under the same run ID. The launcher passes argv through to the agent unchanged at runtime.
 
 | Field | Content |
 | --- | --- |
 | Agent | Enrolled agent ID |
 | Workspace / task | Workspace grant and task identifier |
-| Start / end | Timestamps |
-| Exit | Exit code or terminating signal |
-| Resource usage | rusage: CPU time and peak RSS |
+| Start | Start event timestamp, persisted before launch |
+| End | Terminal event timestamp; absent while pending/unknown |
+| Exit | Exit code or terminating signal; absent while pending/unknown |
+| Resource usage | rusage: CPU time and peak RSS on the terminal event |
 | Write scope | Authorized write directories in effect |
-| argv | Count and SHA-256 digest only; no argument text |
+| argv | Count and SHA-256 digest only; no argument text; runtime argv still passes through unchanged |
 
-No argv text, file bodies, prompts or command output are stored (see [Security boundaries](../../SECURITY.md)). Entries join the existing hash chain so `verify` checks continuity. When C is enabled, proxy egress events (destination domain, allow/deny decision and time) are appended to the journal in the same chain, so `verify` checks egress receipts alongside launch entries.
+No argv text, file bodies, prompts or command output are stored or displayed (see [Security boundaries](../../SECURITY.md)). Entries join the existing hash chain so `verify` checks continuity, ordering and launch receipt pairing. If the launcher or host loses the process before a terminal event is persisted, the receipt stays pending/unknown: `verify` reports it as pending, no success is fabricated, no automatic re-execution occurs, and reconciliation may only record an unknown outcome (for example `acknowledge`). When C is enabled, proxy egress events (destination domain, allow/deny decision and time) are independent entries in the journal in the same chain; denial events are independent entries too. They are not additional runs or terminals and never close a launch, while `verify` checks egress receipts alongside launch receipts.
 
 ### `restore`
 
@@ -54,7 +55,7 @@ Restore is reversible and idempotent.
 
 ## Launcher form
 
-Decided: a thin launcher binary that reuses the SDK's policy, profile generation and journal modules. It is not a fully independent implementation, and it does not bind the launcher to a full CLI or SDK release. The artifact stays small and transparent while policy and evidence keep one source of truth.
+Decided: a thin launcher binary shipped from its own workspace package (`crates/agentos-launcher`), reusing the SDK's policy, profile generation and journal modules and isolated from operator CLI-only dependencies. It is not a fully independent implementation. Operator subcommands and the read-only console stay in `agentos-runtime`; the launcher delegates to the sibling operator binary and fails closed when it is missing. Both artifacts are built and released together from the same workspace revision and lockfile while policy and evidence keep one source of truth.
 
 ## Default policy
 
@@ -105,15 +106,15 @@ Same as the positioning document:
 
 ## Cost budget
 
-Per launch: one extra `exec`, one profile generation and one journal append. When C is enabled, add one per-launch loopback proxy child process (not resident). No resident memory, CPU or polling. The control plane renders on demand from the same state and journal, read-only, with no daemon.
+Per launch: one extra `exec`, one profile generation and one logical journal receipt (one start append before launch plus one terminal append on normal or signal exit; an interrupted launch keeps only its start and stays pending/unknown). When C is enabled, add one per-launch loopback proxy child process (not resident) and independent egress entries. No resident memory, CPU or polling. The control plane renders on demand from the same state and journal, read-only, with no daemon.
 
 ## Milestones
 
 | Milestone | Scope | Observable acceptance |
 | --- | --- | --- |
-| M1 | macOS minimal loop: `cover` / `run` / `restore`, exit code and signal passthrough, default profile, journal, `verify` | Normal lookup runs the agent inside the shell; interactive TTY and Ctrl-C behave as before; exit codes and signals are preserved; allowed writes succeed while out-of-scope and sensitive writes fail with a sandbox error; a missing backend fails with `backend_unavailable`; each run adds one journal entry and `verify` passes; after `restore`, lookup returns the original path and its digest matches; two-agent restore: cover A and B, restore A, then in a new shell B still resolves to its shim while A resolves to its original path; restore B removes the shared marker block; nested invocation inside the shell wraps only one layer and inherits the outer rules; with a same-named marker variable pre-set outside the shell or a forged identifier, normal lookup still wraps the launch (or refuses to launch when wrapping is unavailable) and never skips the shell. |
-| M2 | Read-only control plane from the same state and journal: resources, covered agents, tasks and evidence | Renders on demand with no daemon or standing port; reflects cover and restore immediately; writes nothing to state. |
-| M3 | Linux backend (Landlock ABI 3+ and seccomp), the decided network posture (A default, C opt-in proxy), denial observation | Same allow and deny cases as M1 on Linux; an unavailable backend fails closed; the decided network posture behaves as specified; denials are recorded with source `observed` where correlation is available and reported as unavailable otherwise. |
+| M1 | macOS minimal loop: `cover` / `run` / `restore`, exit code and signal passthrough, default profile, journal, `verify` | Normal lookup runs the agent inside the shell; interactive TTY and Ctrl-C behave as before; exit codes and signals are preserved; allowed writes succeed while out-of-scope and sensitive writes fail with a sandbox error; a missing backend fails with `backend_unavailable`; each run has one logical receipt (persisted start and one terminal under the same run ID; egress and denial entries neither add a run nor a terminal) and `verify` passes, while an interrupted run stays pending/unknown with no automatic re-execution; after `restore`, lookup returns the original path and its digest matches; two-agent restore: cover A and B, restore A, then in a new shell B still resolves to its shim while A resolves to its original path; restore B removes the shared marker block; nested invocation inside the shell wraps only one layer and inherits the outer rules; with a same-named marker variable pre-set outside the shell or a forged identifier, normal lookup still wraps the launch (or refuses to launch when wrapping is unavailable) and never skips the shell. |
+| M2 | Read-only control plane from the same state and journal: resources, covered agents, tasks and evidence | Renders on demand with no daemon or standing port; reflects cover and restore immediately; writes nothing to state; runs/tasks show one logical receipt per run with pending/unknown outcomes honest, and egress/denial entries are not shown as extra runs or terminals. |
+| M3 | Linux backend (Landlock ABI 3+ and seccomp), the decided network posture (A default, C opt-in proxy), denial observation | Same allow and deny cases as M1 on Linux; an unavailable backend fails closed; the decided network posture behaves as specified; denials are recorded with source `observed` where correlation is available and reported as unavailable otherwise; egress and denial entries join the chain without adding runs or terminals and never close a pending launch. |
 
 ## Open questions
 
