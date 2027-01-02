@@ -1,0 +1,67 @@
+# Agent 接入
+
+[English](agent-onboarding.md) · [产品定位](../positioning.zh-CN.md) · [启动接管](launch-takeover.zh-CN.md) · [安全边界](../../SECURITY.md)
+
+本文定义 Agent 接入的目标设计：AgentOS 如何用一套通用机制覆盖众多 CLI Agent。只写契约与边界，不写实现代码。当前实现差距仍以[现状差距](../positioning.zh-CN.md#现状差距)为准。
+
+## 一种机制
+
+任意 CLI Agent 都通过 `PATH` 前置 shim 接管。AgentOS 不按厂商写适配器，壳也不需要理解 Agent 内部：Agent 被视为不透明的进程树。启动契约见[启动接管](launch-takeover.zh-CN.md)。
+
+覆盖只作用于经正常命令解析的启动。不触碰 Agent 的配置、提示词、钩子与工具。接入后的启动沿用[启动接管](launch-takeover.zh-CN.md)的默认策略：仅可写授权子目录；网络默认拒绝（A），需要联网的任务显式启用壳内 loopback 出口代理（C）。
+
+## 流程
+
+| 步骤 | 命令 | 作用 |
+| --- | --- | --- |
+| 发现 | `agentos scan` | L0 被动发现。读取 `PATH` 与标准安装位置，解析已安装的 Agent CLI 及其真实可执行路径。 |
+| 接入 | `agentos cover <name>`、`agentos cover --all` | 把 shim 写到用户目录（如 `~/.agentos/shims/<name>`），记录解析到的原路径及其 SHA-256，并用受管标记块把 shim 目录放到 `PATH` 前。 |
+| 使用 | `<name>` | 用户照常敲命令；正常解析命中 shim，在壳内启动 Agent。 |
+| 还原 | `agentos restore <name>`、`agentos restore --all` | 移除 shim 与标记块，验证解析回到原路径且原可执行文件 SHA-256 未变。 |
+
+用户 shell 启动文件中的受管标记块是唯一一处对既有用户配置的接触。该块有明确标记、幂等、可整块移除；`restore` 只移除这一块。
+
+### 显式 `run`
+
+`agentos run <cmd...>` 不装 shim 也能把单次命令包进壳里，复用与 shim 入口相同的策略、profile 生成与 journal 路径。适合脚本、测试与一次性命令；`cover` 面向用户按名字反复调用的 Agent。
+
+## 启动器机制
+
+- 每次启动重新解析。启动器每次按名字在 `PATH` 中解析（跳过 shim 目录）找到真实可执行文件；自动适应 Homebrew/cask 升级与路径漂移，无需重新接入。
+- 传 argv0 与真实路径。启动器同时传真实可执行路径与原 argv0，使通过 `$0` 或 `process.argv[1]` 定位自身的 Agent 行为不变。
+- I/O 直通。stdin、stdout、stderr 直接直通；TTY 保持为 TTY；不捕获、不缓冲。
+- 信号与进程组。保留信号与进程组；终端信号送达 Agent 进程组；退出码与信号终止如实透传。
+- 防嵌套重复包。壳内设置环境标记（如 `AGENTOS_SHELL`）。壳内再次调用已覆盖的 Agent 时直接 `exec` 原程序、不再二次包，外层壳的规则继续生效。
+
+覆盖形态一视同仁：原生二进制、带 shebang 的 shell 脚本、经 shebang `exec` 解析的 node/python 入口，最终都落到真实可执行路径，走同一个 shim。
+
+## PATH 顺序核对
+
+部分工具或编排器会把自身目录插到 `PATH` 前，或子进程不继承更新后的 `PATH`。`cover` 之后，正常解析必须命中 shim。目标设计：`agentos cover --check` 对每个已覆盖名字报告当前 `PATH` 的解析结果，并标出排在 shim 目录之前、遮蔽它的目录。契约不变：只有解析命中 shim 才算覆盖。
+
+## 发现与命名
+
+`agentos scan` 是被动发现：查看 `PATH` 与标准安装位置，解析可执行路径，记录装了哪些 CLI；不读会话或日志正文。
+
+`codex`、`claude`、`omp`、`agy`、`pi` 等已知名称只存在于一份小注册表中，用于识别与显示，不是适配器。未知 CLI 也可按名字（经 `PATH` 解析）或按路径 cover；按路径 cover 记录该可执行文件，并按命令名安装 shim，覆盖仍要求正常解析命中 shim。
+
+## 不覆盖
+
+以下情形只出现在发现列表（L0），不算覆盖：
+
+| 情形 | 原因 |
+| --- | --- |
+| GUI 应用或 IDE 直接拉起 Agent（如 Claude Desktop、ChatGPT.app） | 不经 `PATH` 命令解析启动。 |
+| 绝对路径调用 | 绕过 `PATH` shim。 |
+| `cover` 之前已在运行的进程 | 启动已经发生。 |
+| 非 `PATH` 入口 | 命令解析到不了。 |
+
+## 非目标
+
+| 不做 | 理由 |
+| --- | --- |
+| 按厂商逐个适配 | 启动接管与 Agent 无关，不需要 Agent 专属代码路径。 |
+| 改 Agent 配置或提示词 | 违背定位边界；Agent 不应需要知道 AgentOS 存在。 |
+| 要求 hook 或 MCP | L2/L3 保持可选；启动覆盖不需要 Agent 配合。 |
+| 常驻 daemon | 无内存、生命周期或故障模式负担；无需轮询。 |
+| 整机拦截 | 侵入性强，难以干净还原。 |

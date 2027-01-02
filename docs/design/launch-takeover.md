@@ -1,6 +1,6 @@
 # Launch takeover
 
-[简体中文](launch-takeover.zh-CN.md) · [Positioning](../positioning.md) · [Security boundaries](../../SECURITY.md)
+[简体中文](launch-takeover.zh-CN.md) · [Positioning](../positioning.md) · [Agent onboarding](agent-onboarding.md) · [Security boundaries](../../SECURITY.md)
 
 This document defines the target design for launch takeover: the lightweight, non-invasive realization of "Taking over an agent's launch" in the positioning document. It states contracts and boundaries only, not implementation code. Current implementation gaps remain those listed in [Current gaps](../positioning.md#current-gaps).
 
@@ -52,6 +52,10 @@ Removes the shim and the enrollment record. Restore succeeds only after verifyin
 
 Restore is reversible and idempotent.
 
+## Launcher form
+
+Decided: a thin launcher binary that reuses the SDK's policy, profile generation and journal modules. It is not a fully independent implementation, and it does not bind the launcher to a full CLI or SDK release. The artifact stays small and transparent while policy and evidence keep one source of truth.
+
 ## Default policy
 
 Target default for a covered agent under `run`:
@@ -61,7 +65,9 @@ Target default for a covered agent under `run`:
 | Read | Authorized workspace, system libraries and runtime |
 | Write | Only authorized subdirectories of the workspace |
 | Sensitive paths | Denied: `.env`, `.git`, `.ssh`, `.aws`, `.npmrc`, `.agentos` and the other names matched by the current rule in [`executor/macos.rs`](../../crates/agentos-sdk/src/executor/macos.rs) |
-| Network | Denied by default; the final posture is open question A/B/C below |
+| Network | Denied by default (A); a task that needs network explicitly enables an in-shell loopback egress proxy (C), which allows per domain and records egress; leaving network fully open inside the shell (B) is not adopted |
+
+When C is enabled, the proxy runs as a per-launch loopback child process, not a resident daemon, and adds to the per-launch cost budget.
 
 ### Self-updating CLIs
 
@@ -107,19 +113,10 @@ Per launch: one extra `exec`, one profile generation and one journal append. No 
 | --- | --- | --- |
 | M1 | macOS minimal loop: `cover` / `run` / `restore`, exit code and signal passthrough, default profile, journal, `verify` | Normal lookup runs the agent inside the shell; interactive TTY and Ctrl-C behave as before; exit codes and signals are preserved; allowed writes succeed while out-of-scope and sensitive writes fail with a sandbox error; a missing backend fails with `backend_unavailable`; each run adds one journal entry and `verify` passes; after `restore`, lookup returns the original path and its digest matches. |
 | M2 | Read-only control plane from the same state and journal: resources, covered agents, tasks and evidence | Renders on demand with no daemon or standing port; reflects cover and restore immediately; writes nothing to state. |
-| M3 | Linux backend (Landlock ABI 3+ and seccomp), the chosen network posture, denial observation | Same allow and deny cases as M1 on Linux; an unavailable backend fails closed; the chosen network posture behaves as specified; denials are recorded with source `observed` where correlation is available and reported as unavailable otherwise. |
+| M3 | Linux backend (Landlock ABI 3+ and seccomp), the decided network posture (A default, C opt-in proxy), denial observation | Same allow and deny cases as M1 on Linux; an unavailable backend fails closed; the decided network posture behaves as specified; denials are recorded with source `observed` where correlation is available and reported as unavailable otherwise. |
 
 ## Open questions
 
 Deferred to the maintainer; this design does not decide them.
 
-1. **Network posture inside the shell:** (A) no network inside the shell; (B) network allowed inside the shell; (C) loopback egress proxy inside the shell. Until decided, `run` denies network. Option C adds a per-launch local proxy child, not a resident daemon, and increases the cost budget.
-2. **Placement of the Orca preview materials:** whether `docs/orca-preview.md` and its supporting files move back to the private layer. Launch takeover does not depend on them; unchanged in this round.
-3. **Launcher form:** reuse the existing Rust SDK executor or build a separate small binary.
-
-| Option | Pros | Cons |
-| --- | --- | --- |
-| Reuse SDK executor | One code path for policy, backend and journal | The current executor is a fixed-tool model (pinned argv, 1–600 s timeout, 64 KiB output cap, no TTY); adding an interactive process-tree mode stretches that contract and couples the launcher to the full CLI/SDK release |
-| Separate small binary | Small surface, natural TTY and signal passthrough, independent artifact | Must not duplicate policy, profile generation or journal schema; a fully independent implementation risks drift |
-
-Recommendation, not a decision: a thin launcher binary sharing the SDK's policy, profile generation and journal modules, so the artifact stays small and transparent while policy and evidence keep one source of truth.
+1. **Placement of the Orca preview materials:** whether `docs/orca-preview.md` and its supporting files move back to the private layer. Launch takeover does not depend on them; unchanged in this round.

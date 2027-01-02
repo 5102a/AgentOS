@@ -1,0 +1,67 @@
+# Agent onboarding
+
+[简体中文](agent-onboarding.zh-CN.md) · [Positioning](../positioning.md) · [Launch takeover](launch-takeover.md) · [Security boundaries](../../SECURITY.md)
+
+This document defines the target design for agent onboarding: how AgentOS covers many CLI agents with one generic mechanism. It states contracts and boundaries only, not implementation code. Current implementation gaps remain those listed in [Current gaps](../positioning.md#current-gaps).
+
+## One mechanism
+
+Any CLI agent is covered by prepending a `PATH` shim. AgentOS does not write a per-vendor adapter, and the shell does not need to understand the agent's internals: the agent is treated as an opaque process tree. The launch contract is defined in [Launch takeover](launch-takeover.md).
+
+Coverage applies to launches resolved through normal command lookup. The agent's configuration, prompts, hooks and tools are untouched. Once covered, launches use the default policy in [Launch takeover](launch-takeover.md): authorized writes only, and network denied by default (A), with the in-shell loopback egress proxy (C) enabled explicitly by tasks that need network.
+
+## Flow
+
+| Step | Command | What it does |
+| --- | --- | --- |
+| Discover | `agentos scan` | L0 passive discovery. Reads `PATH` and standard install locations, and resolves which agent CLIs are installed and their real executable paths. |
+| Cover | `agentos cover <name>`, `agentos cover --all` | Writes a shim to a user directory such as `~/.agentos/shims/<name>`, records the resolved original path and its SHA-256, and adds a managed marker block that places the shim directory before `PATH`. |
+| Use | `<name>` | The user runs the command as usual; normal lookup hits the shim and starts the agent inside the shell. |
+| Restore | `agentos restore <name>`, `agentos restore --all` | Removes the shim and the marker block, then verifies lookup resolves to the original path and the original executable's SHA-256 is unchanged. |
+
+The managed marker block in the user's shell startup file is the only contact with existing user configuration. The block is clearly marked, idempotent and removable as a unit; `restore` removes exactly that block.
+
+### Explicit `run`
+
+`agentos run <cmd...>` wraps a single command in the shell without installing a shim. It uses the same policy, profile generation and journal path as the shim entry. Use it for scripts, tests and one-off commands; `cover` is for agents that the user invokes by name.
+
+## Launcher mechanism
+
+- Resolve on every launch. The launcher resolves the covered name through `PATH`, skipping the shim directory, on each launch. Homebrew/cask upgrades and other path drift are picked up automatically; no re-cover is needed.
+- Preserve argv0 and real path. The launcher passes both the real executable path and the original argv0, so agents that locate themselves through `$0` or `process.argv[1]` continue to work.
+- Transparent I/O. stdin, stdout and stderr pass through directly; a TTY stays a TTY; no capture or buffering.
+- Signals and process groups. Signals and process groups are preserved; terminal signals reach the agent process group; exit status and signal termination pass through faithfully.
+- No nested wrapping. Inside the shell an environment marker such as `AGENTOS_SHELL` is set. A covered agent invoked again from inside the shell directly `exec`s the original program instead of being wrapped a second time; the outer shell's rules continue to apply.
+
+Covered entry forms are treated the same: native binaries, shell scripts with a shebang, and node or python entry points whose shebang `exec` resolves all end at a real executable path and get the same shim.
+
+## PATH order check
+
+Some tools and orchestrators prepend their own directory to `PATH`, or spawn children without inheriting an updated `PATH`. After `cover`, normal lookup must resolve to the shim. Target design: `agentos cover --check` reports, for each covered name, what the current `PATH` resolves to and flags any directory ahead of the shim directory that shadows it. The contract stays: coverage applies only when lookup hits the shim.
+
+## Discovery and naming
+
+`agentos scan` is passive: it inspects `PATH` and standard install locations, resolves executable paths, and records what is installed. It does not read conversation or log bodies.
+
+Known names such as `codex`, `claude`, `omp`, `agy` and `pi` exist in a small registry for recognition and display only. They are not adapters. An unknown CLI can still be covered by name (resolved through `PATH`) or by executable path; covering by path records that executable and installs the shim under its command name, so coverage still requires normal lookup to hit the shim.
+
+## Not covered
+
+These cases appear in the discovery list (L0) but are not covered:
+
+| Case | Reason |
+| --- | --- |
+| GUI applications or IDEs launching an agent directly (for example Claude Desktop, ChatGPT.app) | Not started through `PATH` command lookup. |
+| Invocation by absolute path | Bypasses the `PATH` shim. |
+| Processes already running before `cover` | Their launch already happened. |
+| Entry points outside `PATH` | Not reached by command lookup. |
+
+## Non-goals
+
+| Not done | Reason |
+| --- | --- |
+| Per-vendor adapters | Launch takeover is agent-agnostic; no agent-specific code path is needed. |
+| Editing agent configuration or prompts | Violates the positioning boundary; an agent must not need to know AgentOS exists. |
+| Requiring hooks or MCP | L2 and L3 remain optional; launch coverage needs no agent cooperation. |
+| Resident daemon | No memory, lifecycle or failure modes; nothing to poll. |
+| Machine-wide interception | Invasive and hard to reverse cleanly. |

@@ -62,7 +62,7 @@ Known bypasses:
 
 This section states the contract only; implementation is separate.
 
-Design: [Launch takeover](design/launch-takeover.md).
+Design: [Launch takeover](design/launch-takeover.md) · [Agent onboarding](design/agent-onboarding.md).
 
 ## Current gaps
 
@@ -74,9 +74,12 @@ Design: [Launch takeover](design/launch-takeover.md).
 | Network always denied | Network is unconditionally denied (`(deny network*)` is always written); there is no allow switch and no per-domain rule. | `policy_rules` in [macos.rs](../crates/agentos-sdk/src/executor/macos.rs) |
 | Denials do not reach the journal | Sandbox denials are not recorded as events. | [executor](../crates/agentos-sdk/src/executor/mod.rs), [observation](../crates/agentos-sdk/src/observe.rs) |
 
+## Decided
+
+- **Network posture inside the shell:** The shell denies network by default (A). A task that needs network explicitly enables an in-shell loopback egress proxy (C); the proxy allows per domain and records egress. Leaving network fully open inside the shell (B) is not adopted.
+
 ## Open questions
 
 Decisions deferred to the maintainer:
 
-- **Network posture inside the shell:** (A) no network inside the shell; (B) network allowed inside the shell; (C) a loopback egress proxy inside the shell.
 - **Placement of the Orca preview materials:** whether `docs/orca-preview.md` and its supporting files (`docs/orca-preview*.json`, `examples/orca_preview.py`, `tests/test_orca_preview.py`, `tests/check_orca_schema.py` and the reference in `docs/clients.md`) move back to the private layer. They are currently a coordination-layer integration example, outside the kernel scope. Not removed, changed or renamed in this round.

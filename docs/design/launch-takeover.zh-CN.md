@@ -1,6 +1,6 @@
 # 启动接管
 
-[English](launch-takeover.md) · [产品定位](../positioning.zh-CN.md) · [安全边界](../../SECURITY.md)
+[English](launch-takeover.md) · [产品定位](../positioning.zh-CN.md) · [Agent 接入](agent-onboarding.zh-CN.md) · [安全边界](../../SECURITY.md)
 
 本文定义启动接管的目标设计：以轻量、非侵入方式落地定位文档中的「接入 = 覆写启动 + 可还原」。只写契约与边界，不写实现代码。当前实现差距仍以[现状差距](../positioning.zh-CN.md#现状差距)为准。
 
@@ -52,6 +52,10 @@
 
 还原可逆且幂等。
 
+## 形态
+
+已定：采用薄启动器二进制，复用 SDK 的策略、profile 生成与 journal 模块。不做完全独立实现，也不把启动器绑在完整 CLI/SDK 发布上；产物保持小而透明，策略与证据保持单一真源。
+
 ## 默认策略
 
 `run` 下已接入 Agent 的目标默认值：
@@ -61,7 +65,9 @@
 | 读 | 授权工作区、系统库与运行时 |
 | 写 | 仅工作区内的授权子目录 |
 | 敏感路径 | 拒绝：`.env`、`.git`、`.ssh`、`.aws`、`.npmrc`、`.agentos` 及 [`executor/macos.rs`](../../crates/agentos-sdk/src/executor/macos.rs) 现行规则匹配的其它名称 |
-| 网络 | 默认拒绝；最终姿态见下方开放问题 A/B/C |
+| 网络 | 默认拒绝（A）；需要联网的任务显式启用壳内 loopback 出口代理（C），按域名放行并记录；不做整开放行（B） |
+
+启用 C 时，代理是每次启动的本地 loopback 子进程（非驻留 daemon），并计入每次启动的开销预算。
 
 ### 自更新 CLI
 
@@ -107,19 +113,10 @@
 | --- | --- | --- |
 | M1 | macOS 最小闭环：`cover` / `run` / `restore`、退出码与信号透传、默认 profile、journal、`verify` | 正常命令解析在壳内启动 Agent；交互式 TTY 与 Ctrl-C 行为同前；退出码与信号保留；授权写入成功，越界与敏感路径写入被沙箱拒绝；后端缺失返回 `backend_unavailable`；每次运行新增一条 journal 且 `verify` 通过；`restore` 后解析回原路径且摘要一致。 |
 | M2 | 只读控制面：从同一状态与 journal 渲染资源、已覆盖 Agent、任务与证据 | 按需渲染，无 daemon 或常驻端口；`cover`/`restore` 立即反映；不向状态写入。 |
-| M3 | Linux 后端（Landlock ABI 3+ 与 seccomp）、按决定落地的网络姿态、拒绝观测 | Linux 上覆盖与 M1 相同的允许/拒绝用例；后端不可用即 fail-closed；所选网络姿态按规格生效；拒绝在可关联时以来源 `observed` 记录，否则如实报告不可用。 |
+| M3 | Linux 后端（Landlock ABI 3+ 与 seccomp）、已定网络姿态（A 默认、C 显式启用代理）、拒绝观测 | Linux 上覆盖与 M1 相同的允许/拒绝用例；后端不可用即 fail-closed；已定网络姿态按规格生效；拒绝在可关联时以来源 `observed` 记录，否则如实报告不可用。 |
 
 ## 开放问题
 
 留待本人决定，本设计不拍板。
 
-1. **壳内网络姿态：**（A）壳内断网；（B）壳内放行；（C）壳内 loopback 出口代理。决定前 `run` 默认拒绝网络。C 会增加每次启动的本地代理子进程（非驻留 daemon），并提高开销预算。
-2. **Orca 预览材料归属：**`docs/orca-preview.md` 及配套是否迁回私有层。启动接管不依赖它们；本轮不删、不改、不重命名。
-3. **启动器形态：**复用现有 Rust SDK executor，还是做独立小二进制。
-
-| 方案 | 优点 | 缺点 |
-| --- | --- | --- |
-| 复用 SDK executor | 策略、后端与 journal 只有一条代码路径 | 现有 executor 是固定工具模型（固定 argv、1–600 秒超时、每流 64 KiB 输出上限、无 TTY）；加入交互式进程树模式会拉伸该契约，并让启动器绑定完整 CLI/SDK 发布 |
-| 独立小二进制 | 体积小、天然透传 TTY 与信号、独立产物 | 不得重复实现策略、profile 生成或 journal schema；完全独立实现有漂移风险 |
-
-建议（非决定）：做薄启动器二进制，复用 SDK 的策略、profile 生成与 journal 模块；产物保持小而透明，同时策略与证据保持单一真源。
+1. **Orca 预览材料归属：**`docs/orca-preview.md` 及配套是否迁回私有层。启动接管不依赖它们；本轮不删、不改、不重命名。
