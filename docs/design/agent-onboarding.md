@@ -17,9 +17,17 @@ Coverage applies to launches resolved through normal command lookup. The agent's
 | Discover | `agentos scan` | L0 passive discovery. Reads `PATH` and standard install locations, and resolves which agent CLIs are installed and their real executable paths. |
 | Cover | `agentos cover <name>`, `agentos cover --all` | Writes a shim to a user directory such as `~/.agentos/shims/<name>`, records the resolved original path and its SHA-256, and adds a managed marker block that places the shim directory before `PATH`. |
 | Use | `<name>` | The user runs the command as usual; normal lookup hits the shim and starts the agent inside the shell. |
-| Restore | `agentos restore <name>`, `agentos restore --all` | Removes the shim and the marker block, then verifies lookup resolves to the original path and the original executable's SHA-256 is unchanged. |
+| Restore | `agentos restore <name>`, `agentos restore --all` | Removes that agent's shim and enrollment record, then verifies lookup resolves to the original path, the original executable's SHA-256 is unchanged, and launching again yields the same process and environment as before takeover. The shared marker block is removed only when the last covered agent is restored or with `restore --all`. |
 
-The managed marker block in the user's shell startup file is the only contact with existing user configuration. The block is clearly marked, idempotent and removable as a unit; `restore` removes exactly that block.
+The managed marker block in the user's shell startup file is the only contact with existing user configuration. The block is clearly marked, idempotent and removable as a unit; per-agent restore leaves it in place while any other agent remains covered.
+
+### Per-agent restore
+
+`restore <name>` removes only that agent's shim and enrollment record. The shared `PATH` marker block stays while another agent remains covered; it is removed only when the last covered agent is restored or by `restore --all`. Restore succeeds only after verifying:
+
+- Command lookup resolves to the original path.
+- The original executable's SHA-256 still equals the digest recorded at cover time.
+- Launching the agent again yields the same process and environment as before takeover, except for the removed parent layer and the shared marker block's `PATH` entry (still present while other agents remain covered, removed with the block).
 
 ### Explicit `run`
 
@@ -33,7 +41,7 @@ The managed marker block in the user's shell startup file is the only contact wi
 - Signals and process groups. Signals and process groups are preserved; terminal signals reach the agent process group; exit status and signal termination pass through faithfully.
 - No nested wrapping. Inside the shell an environment marker such as `AGENTOS_SHELL` is set. A covered agent invoked again from inside the shell directly `exec`s the original program instead of being wrapped a second time; the outer shell's rules continue to apply.
 
-Covered entry forms are treated the same: native binaries, shell scripts with a shebang, and node or python entry points whose shebang `exec` resolves all end at a real executable path and get the same shim.
+Covered entry forms are treated the same: native binaries, shell scripts with a shebang, and node or python entry points all go through the same shim `exec`; the kernel resolves the shebang.
 
 ## PATH order check
 
@@ -44,6 +52,10 @@ Some tools and orchestrators prepend their own directory to `PATH`, or spawn chi
 `agentos scan` is passive: it inspects `PATH` and standard install locations, resolves executable paths, and records what is installed. It does not read conversation or log bodies.
 
 Known names such as `codex`, `claude`, `omp`, `agy` and `pi` exist in a small registry for recognition and display only. They are not adapters. An unknown CLI can still be covered by name (resolved through `PATH`) or by executable path; covering by path records that executable and installs the shim under its command name, so coverage still requires normal lookup to hit the shim.
+
+## Acceptance
+
+- Two-agent restore: `cover A` and `cover B`; `restore A`; in a new shell B still resolves to its shim while A resolves to its original path; `restore B` removes the shared marker block.
 
 ## Not covered
 

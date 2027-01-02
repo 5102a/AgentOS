@@ -76,7 +76,7 @@ Design: [Launch takeover](design/launch-takeover.md) · [Agent onboarding](desig
 
 ## Decided
 
-- **Network posture inside the shell:** The shell denies network by default (A). A task that needs network explicitly enables an in-shell loopback egress proxy (C); the proxy allows per domain and records egress. Leaving network fully open inside the shell (B) is not adopted.
+- **Network posture inside the shell:** Target posture: the shell denies network by default (A). A task that needs network explicitly enables an in-shell loopback egress proxy (C); the proxy allows per domain and records egress. Leaving network fully open inside the shell (B) is not adopted.
 
 ## Open questions
 

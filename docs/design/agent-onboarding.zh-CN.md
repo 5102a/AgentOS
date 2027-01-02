@@ -17,9 +17,17 @@
 | 发现 | `agentos scan` | L0 被动发现。读取 `PATH` 与标准安装位置，解析已安装的 Agent CLI 及其真实可执行路径。 |
 | 接入 | `agentos cover <name>`、`agentos cover --all` | 把 shim 写到用户目录（如 `~/.agentos/shims/<name>`），记录解析到的原路径及其 SHA-256，并用受管标记块把 shim 目录放到 `PATH` 前。 |
 | 使用 | `<name>` | 用户照常敲命令；正常解析命中 shim，在壳内启动 Agent。 |
-| 还原 | `agentos restore <name>`、`agentos restore --all` | 移除 shim 与标记块，验证解析回到原路径且原可执行文件 SHA-256 未变。 |
+| 还原 | `agentos restore <name>`、`agentos restore --all` | 移除该 Agent 的 shim 与接入记录，验证解析回到原路径、原可执行文件 SHA-256 未变、再次启动的进程与环境与接管前一致。共享标记块只在最后一项被还原或 `restore --all` 时移除。 |
 
-用户 shell 启动文件中的受管标记块是唯一一处对既有用户配置的接触。该块有明确标记、幂等、可整块移除；`restore` 只移除这一块。
+用户 shell 启动文件中的受管标记块是唯一一处对既有用户配置的接触。该块有明确标记、幂等、可整块移除；逐 Agent 还原时，只要还有其它已覆盖 Agent，该块就保留。
+
+### 逐 Agent 还原
+
+`restore <name>` 只移除该 Agent 的 shim 与接入记录。只要还有其它已覆盖 Agent，共享 `PATH` 受管标记块就保留；仅当最后一项被还原或执行 `restore --all` 时才移除。仅当以下验证全部通过时才算还原成功：
+
+- 命令解析回到原路径。
+- 原可执行文件 SHA-256 仍等于接入时记录的摘要。
+- 再次启动产生与接管前一致的进程与环境（仅少了被移除的父进程层；共享标记块的 `PATH` 项在其它 Agent 仍被覆盖时保留，标记块移除后随之消失）。
 
 ### 显式 `run`
 
@@ -33,7 +41,7 @@
 - 信号与进程组。保留信号与进程组；终端信号送达 Agent 进程组；退出码与信号终止如实透传。
 - 防嵌套重复包。壳内设置环境标记（如 `AGENTOS_SHELL`）。壳内再次调用已覆盖的 Agent 时直接 `exec` 原程序、不再二次包，外层壳的规则继续生效。
 
-覆盖形态一视同仁：原生二进制、带 shebang 的 shell 脚本、经 shebang `exec` 解析的 node/python 入口，最终都落到真实可执行路径，走同一个 shim。
+覆盖形态一视同仁：原生二进制、带 shebang 的 shell 脚本、node/python 入口都走同一个 shim `exec`，由内核处理 shebang。
 
 ## PATH 顺序核对
 
@@ -44,6 +52,10 @@
 `agentos scan` 是被动发现：查看 `PATH` 与标准安装位置，解析可执行路径，记录装了哪些 CLI；不读会话或日志正文。
 
 `codex`、`claude`、`omp`、`agy`、`pi` 等已知名称只存在于一份小注册表中，用于识别与显示，不是适配器。未知 CLI 也可按名字（经 `PATH` 解析）或按路径 cover；按路径 cover 记录该可执行文件，并按命令名安装 shim，覆盖仍要求正常解析命中 shim。
+
+## 验收
+
+- 双 Agent 还原：`cover A`、`cover B`；`restore A`；新 shell 中 B 仍命中 shim、A 回到原路径；`restore B` 后共享标记块移除。
 
 ## 不覆盖
 

@@ -15,7 +15,7 @@ This document defines the target design for launch takeover: the lightweight, no
 
 ### `cover`
 
-Places a shim in the front `PATH` directory for one agent and records the resolved original executable path and its SHA-256 at cover time. Only launches resolved through normal command lookup are affected. No original file is touched.
+Writes a shim to a user directory such as `~/.agentos/shims/<name>`, records the resolved original executable path and its SHA-256 at cover time, and adds a managed marker block that places the shim directory before `PATH`. Only launches resolved through normal command lookup are affected. No original file is touched.
 
 ### `run`
 
@@ -40,15 +40,15 @@ On exit, `run` appends one journal entry with:
 | Write scope | Authorized write directories in effect |
 | argv | Count and SHA-256 digest only; no argument text |
 
-No argv text, file bodies, prompts or command output are stored (see [Security boundaries](../../SECURITY.md)). Entries join the existing hash chain so `verify` checks continuity.
+No argv text, file bodies, prompts or command output are stored (see [Security boundaries](../../SECURITY.md)). Entries join the existing hash chain so `verify` checks continuity. When C is enabled, proxy egress events (destination domain, allow/deny decision and time) are appended to the journal in the same chain, so `verify` checks egress receipts alongside launch entries.
 
 ### `restore`
 
-Removes the shim and the enrollment record. Restore succeeds only after verifying:
+Removes that agent's shim and enrollment record; the shared `PATH` marker block is removed only when the last covered agent is restored or with `restore --all`. Restore succeeds only after verifying:
 
 - Command lookup resolves to the original path.
 - The original executable's SHA-256 still equals the digest recorded at cover time.
-- Launching the agent again yields the same process and environment as before takeover, except for the removed `PATH` entry and parent layer.
+- Launching the agent again yields the same process and environment as before takeover, except for the removed parent layer and the shared marker block's `PATH` entry (still present while other agents remain covered, removed with the block).
 
 Restore is reversible and idempotent.
 
@@ -81,7 +81,7 @@ The only observable differences are:
 - One extra entry prepended to `PATH`.
 - A sandbox denial error when the agent crosses the boundary.
 
-Everything else is unchanged. "Non-invasive" means zero installation and zero configuration for the user, not invisible enforcement.
+Everything else is unchanged. "Non-invasive" means zero changes or configuration on the agent side; the only user configuration contact is the managed marker block. It does not mean invisible enforcement.
 
 ## Explicitly out of scope
 
@@ -105,13 +105,13 @@ Same as the positioning document:
 
 ## Cost budget
 
-Per launch: one extra `exec`, one profile generation and one journal append. No resident memory, CPU or polling. The control plane renders on demand from the same state and journal, read-only, with no daemon.
+Per launch: one extra `exec`, one profile generation and one journal append. When C is enabled, add one per-launch loopback proxy child process (not resident). No resident memory, CPU or polling. The control plane renders on demand from the same state and journal, read-only, with no daemon.
 
 ## Milestones
 
 | Milestone | Scope | Observable acceptance |
 | --- | --- | --- |
-| M1 | macOS minimal loop: `cover` / `run` / `restore`, exit code and signal passthrough, default profile, journal, `verify` | Normal lookup runs the agent inside the shell; interactive TTY and Ctrl-C behave as before; exit codes and signals are preserved; allowed writes succeed while out-of-scope and sensitive writes fail with a sandbox error; a missing backend fails with `backend_unavailable`; each run adds one journal entry and `verify` passes; after `restore`, lookup returns the original path and its digest matches. |
+| M1 | macOS minimal loop: `cover` / `run` / `restore`, exit code and signal passthrough, default profile, journal, `verify` | Normal lookup runs the agent inside the shell; interactive TTY and Ctrl-C behave as before; exit codes and signals are preserved; allowed writes succeed while out-of-scope and sensitive writes fail with a sandbox error; a missing backend fails with `backend_unavailable`; each run adds one journal entry and `verify` passes; after `restore`, lookup returns the original path and its digest matches; two-agent restore: cover A and B, restore A, then in a new shell B still resolves to its shim while A resolves to its original path; restore B removes the shared marker block. |
 | M2 | Read-only control plane from the same state and journal: resources, covered agents, tasks and evidence | Renders on demand with no daemon or standing port; reflects cover and restore immediately; writes nothing to state. |
 | M3 | Linux backend (Landlock ABI 3+ and seccomp), the decided network posture (A default, C opt-in proxy), denial observation | Same allow and deny cases as M1 on Linux; an unavailable backend fails closed; the decided network posture behaves as specified; denials are recorded with source `observed` where correlation is available and reported as unavailable otherwise. |
 
