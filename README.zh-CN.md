@@ -1,8 +1,8 @@
 # AgentOS
 
-[English](README.md) · [分层设计](docs/architecture.md) · [接入指南](docs/clients.md) · [安全边界](SECURITY.md)
+[English](README.md) · [产品定位](docs/positioning.zh-CN.md) · [分层设计](docs/architecture.md) · [接入指南](docs/clients.md) · [安全边界](SECURITY.md)
 
-AgentOS 把操作系统的常用能力整理成 Agent 可以查询和调用的本机接口。一个任务开始前可以先问机器上有什么、当前工作区允许用什么、最近实测结果怎样。执行后，操作者可以按项目和工作树核对授权、文件变更、耗时和产物。
+AgentOS 把本机 Agent 装进壳里跑——壳决定它能用哪些资源（文件范围、网络、算力/磁盘）并留下它做了什么；控制面只读展示资源、已装 Agent、任务、拒绝与证据。由 AgentOS 启动（壳内）的 Agent 承诺完整覆盖，壳外 Agent 只到被动发现与自报元数据。这是目标定位，当前实现差距见[产品定位](docs/positioning.zh-CN.md)的「现状差距」节。
 
 核心由 **Rust SDK** 实现。第一层适配器是 `agentos-runtime` 命令行，提供 MCP 标准输入输出服务、原生 Hook 模板和本机可视化控制台。当前版本面向 macOS 和 Linux。
 

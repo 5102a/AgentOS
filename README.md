@@ -1,8 +1,8 @@
 # AgentOS
 
-[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Agent connections](docs/clients.md) · [Security boundaries](SECURITY.md)
+[简体中文](README.zh-CN.md) · [Positioning](docs/positioning.md) · [Architecture](docs/architecture.md) · [Agent connections](docs/clients.md) · [Security boundaries](SECURITY.md)
 
-AgentOS gives cooperating agents a local API for the machine they run on. An agent can find out what is available, check what its workspace permits, run a named action and leave a receipt. The operator can inspect decisions and side effects across worktrees in one place.
+AgentOS runs agents on a machine inside a sandbox shell: the shell bounds what they may use (file scope, network, compute and disk) and records what they did; a read-only control plane shows resources, installed agents, tasks, denials and evidence. Agents started by AgentOS get full shell coverage; agents outside the shell are limited to passive discovery and self-reported metadata. This is the target positioning; see Current gaps in [positioning](docs/positioning.md) for the gap to the current implementation.
 
 The **Rust SDK** owns policy, discovery, execution and the event ledger. The `agentos-runtime` CLI exposes these capabilities to people and provides an MCP stdio adapter, client hook templates and a local browser console. The MVP targets macOS and Linux. The browser UI is currently in Chinese.
 
