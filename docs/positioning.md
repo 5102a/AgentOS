@@ -62,7 +62,7 @@ Known bypasses:
 
 This section states the contract only; implementation is separate.
 
-Design: [Launch takeover](design/launch-takeover.md) · [Agent onboarding](design/agent-onboarding.md).
+Design: [Launch takeover](design/launch-takeover.md) · [Agent onboarding](design/agent-onboarding.md) · [Implementation plan](design/implementation-plan.md).
 
 ## Current gaps
 

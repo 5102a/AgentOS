@@ -28,19 +28,20 @@
 - 透传退出码；信号终止如实报告。
 - 启动器等待整棵进程树，不捕获、不缓冲 Agent I/O。
 
-结束时追加一条 journal 记录：
+每个 `run` 在同一 run ID 下只有一份逻辑回执。启动 Agent 前先持久化开始事件（`started`），正常结束或信号退出时在同一 run ID 下追加恰好一个终态事件（`exited` 或 `signaled`）。运行时启动器将 argv 原样透传给 Agent。
 
 | 字段 | 内容 |
 | --- | --- |
 | Agent | 已接入的 Agent 标识 |
 | 工作区 / 任务 | 工作区授权与任务标识 |
-| 开始 / 结束 | 时间戳 |
-| 退出 | 退出码或终止信号 |
-| 资源用量 | rusage：CPU 时间与峰值 RSS |
+| 开始 | 启动前持久化的开始事件时间戳 |
+| 结束 | 终态事件时间戳；pending/unknown 时缺失 |
+| 退出 | 退出码或终止信号；pending/unknown 时缺失 |
+| 资源用量 | 终态事件上的 rusage：CPU 时间与峰值 RSS |
 | 写入范围 | 生效的授权写入目录 |
-| argv | 仅参数个数与 SHA-256 摘要，不落参数正文 |
+| argv | 仅参数个数与 SHA-256 摘要，不落参数正文；运行时 argv 仍原样透传 |
 
-不记录 argv 正文、文件内容、prompt 或命令输出（见[安全边界](../../SECURITY.md)）。记录接入现有哈希链，由 `verify` 校验连续性。启用 C 时，代理出口事件（目标域名、放行/拒绝决定与时间）也追加进同一哈希链的 journal，由 `verify` 连同启动记录一并校验出口回执。
+不存储也不展示 argv 正文、文件内容、prompt 或命令输出（见[安全边界](../../SECURITY.md)）。记录接入现有哈希链，由 `verify` 校验连续性、顺序与启动回执配对。若启动器或宿主机在持久化终态事件前丢失进程，回执保持 pending/unknown：`verify` 报告为待完成，不伪造成功、不自动重复执行，对账也只能记录未知结果（例如 `acknowledge`）。启用 C 时，代理出口事件（目标域名、放行/拒绝决定与时间）是同一哈希链 journal 中的独立记录；拒绝事件同样是独立记录。它们不是额外运行或终态，绝不关闭启动，`verify` 则连同启动回执校验出口回执。
 
 ### `restore`
 
@@ -54,7 +55,7 @@
 
 ## 形态
 
-已定：采用薄启动器二进制，复用 SDK 的策略、profile 生成与 journal 模块。不做完全独立实现，也不把启动器绑在完整 CLI/SDK 发布上；产物保持小而透明，策略与证据保持单一真源。
+已定：薄启动器二进制由独立 workspace 包 `crates/agentos-launcher` 产出，复用 SDK 的策略、profile 生成与 journal 模块，并隔离于运维 CLI 专属依赖。不做完全独立实现。运维子命令与只读控制台留在 `agentos-runtime`；启动器委托给同级运维二进制，缺失时 fail-closed。两个产物从同一 workspace 修订与锁文件一起构建发布，策略与证据保持单一真源。
 
 ## 默认策略
 
@@ -105,15 +106,15 @@
 
 ## 开销预算
 
-每次启动：仅多一次 `exec`、一次 profile 生成、一条 journal 记录；启用 C 时另加一个每启动 loopback 代理子进程（非常驻）。无常驻内存、CPU 或轮询。控制面按需从同一份状态与 journal 只读渲染，无 daemon。
+每次启动：仅多一次 `exec`、一次 profile 生成、一份逻辑 journal 回执（启动前一次开始追加，正常结束或信号退出时一次终态追加；中断的启动只保留开始事件并保持 pending/unknown）；启用 C 时另加一个每启动 loopback 代理子进程（非常驻）及其独立出口记录。无常驻内存、CPU 或轮询。控制面按需从同一份状态与 journal 只读渲染，无 daemon。
 
 ## 里程碑
 
 | 里程碑 | 范围 | 可观测验收 |
 | --- | --- | --- |
-| M1 | macOS 最小闭环：`cover` / `run` / `restore`、退出码与信号透传、默认 profile、journal、`verify` | 正常命令解析在壳内启动 Agent；交互式 TTY 与 Ctrl-C 行为同前；退出码与信号保留；授权写入成功，越界与敏感路径写入被沙箱拒绝；后端缺失返回 `backend_unavailable`；每次运行新增一条 journal 且 `verify` 通过；`restore` 后解析回原路径且摘要一致；双 Agent 还原：cover A、B 后 restore A，新 shell 中 B 仍命中 shim、A 回到原路径；restore B 后共享标记块移除；壳内嵌套调用只包一层且规则继承；壳外预置同名标记变量或伪造标识时仍被包壳（不能包壳时拒绝启动），绝不脱壳。 |
-| M2 | 只读控制面：从同一状态与 journal 渲染资源、已覆盖 Agent、任务与证据 | 按需渲染，无 daemon 或常驻端口；`cover`/`restore` 立即反映；不向状态写入。 |
-| M3 | Linux 后端（Landlock ABI 3+ 与 seccomp）、已定网络姿态（A 默认、C 显式启用代理）、拒绝观测 | Linux 上覆盖与 M1 相同的允许/拒绝用例；后端不可用即 fail-closed；已定网络姿态按规格生效；拒绝在可关联时以来源 `observed` 记录，否则如实报告不可用。 |
+| M1 | macOS 最小闭环：`cover` / `run` / `restore`、退出码与信号透传、默认 profile、journal、`verify` | 正常命令解析在壳内启动 Agent；交互式 TTY 与 Ctrl-C 行为同前；退出码与信号保留；授权写入成功，越界与敏感路径写入被沙箱拒绝；后端缺失返回 `backend_unavailable`；每次运行一份逻辑回执（同一 run ID 下先持久化开始事件，再追加一个终态事件；出口与拒绝记录不增加运行或终态）且 `verify` 通过，中断运行保持 pending/unknown，不自动重复执行；`restore` 后解析回原路径且摘要一致；双 Agent 还原：cover A、B 后 restore A，新 shell 中 B 仍命中 shim、A 回到原路径；restore B 后共享标记块移除；壳内嵌套调用只包一层且规则继承；壳外预置同名标记变量或伪造标识时仍被包壳（不能包壳时拒绝启动），绝不脱壳。 |
+| M2 | 只读控制面：从同一状态与 journal 渲染资源、已覆盖 Agent、任务与证据 | 按需渲染，无 daemon 或常驻端口；`cover`/`restore` 立即反映；不向状态写入；运行/任务按每个 run 一份逻辑回执展示并如实标出 pending/unknown，出口/拒绝记录不显示为额外运行或终态。 |
+| M3 | Linux 后端（Landlock ABI 3+ 与 seccomp）、已定网络姿态（A 默认、C 显式启用代理）、拒绝观测 | Linux 上覆盖与 M1 相同的允许/拒绝用例；后端不可用即 fail-closed；已定网络姿态按规格生效；拒绝在可关联时以来源 `observed` 记录，否则如实报告不可用；出口与拒绝记录接入哈希链但不增加运行或终态，也不关闭待完成启动。 |
 
 ## 开放问题
 
