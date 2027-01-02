@@ -15,7 +15,7 @@ Coverage applies to launches resolved through normal command lookup. The agent's
 | Step | Command | What it does |
 | --- | --- | --- |
 | Discover | `agentos scan` | L0 passive discovery. Reads `PATH` and standard install locations, and resolves which agent CLIs are installed and their real executable paths. |
-| Cover | `agentos cover <name>`, `agentos cover --all` | Writes a shim to a user directory such as `~/.agentos/shims/<name>`, records the resolved original path and its SHA-256, and adds a managed marker block that places the shim directory before `PATH`. |
+| Cover | `agentos cover <name>`, `agentos cover /abs/path/foo`, `agentos cover --all` | Writes a shim to a user directory such as `~/.agentos/shims/<name>`, records the resolved original path and its SHA-256 (or binds the given executable path; see [Discovery and naming](#discovery-and-naming)), and adds a managed marker block that places the shim directory before `PATH`. |
 | Use | `<name>` | The user runs the command as usual; normal lookup hits the shim and starts the agent inside the shell. |
 | Restore | `agentos restore <name>`, `agentos restore --all` | Removes that agent's shim and enrollment record, then verifies lookup resolves to the original path, the original executable's SHA-256 is unchanged, and launching again yields the same process and environment as before takeover. The shared marker block is removed only when the last covered agent is restored or with `restore --all`. |
 
@@ -25,7 +25,7 @@ The managed marker block in the user's shell startup file is the only contact wi
 
 `restore <name>` removes only that agent's shim and enrollment record. The shared `PATH` marker block stays while another agent remains covered; it is removed only when the last covered agent is restored or by `restore --all`. Restore succeeds only after verifying:
 
-- Command lookup resolves to the original path.
+- Command lookup resolves to the original path (the bound path for a path-bound cover).
 - The original executable's SHA-256 still equals the digest recorded at cover time.
 - Launching the agent again yields the same process and environment as before takeover, except for the removed parent layer and the shared marker block's `PATH` entry (still present while other agents remain covered, removed with the block).
 
@@ -35,7 +35,7 @@ The managed marker block in the user's shell startup file is the only contact wi
 
 ## Launcher mechanism
 
-- Resolve on every launch. The launcher resolves the covered name through `PATH`, skipping the shim directory, on each launch. Homebrew/cask upgrades and other path drift are picked up automatically; no re-cover is needed.
+- Resolve on every launch (name-bound covers). For a name-bound cover, the launcher resolves the covered name through `PATH`, skipping the shim directory, on each launch. Homebrew/cask upgrades and other path drift are picked up automatically; no re-cover is needed. A path-bound cover instead checks against its bound path and refuses on mismatch (see [Discovery and naming](#discovery-and-naming)).
 - Preserve argv0 and real path. The launcher passes both the real executable path and the original argv0, so agents that locate themselves through `$0` or `process.argv[1]` continue to work.
 - Transparent I/O. stdin, stdout and stderr pass through directly; a TTY stays a TTY; no capture or buffering.
 - Signals and process groups. Signals and process groups are preserved; terminal signals reach the agent process group; exit status and signal termination pass through faithfully.
@@ -51,13 +51,22 @@ Some tools and orchestrators prepend their own directory to `PATH`, or spawn chi
 
 `agentos scan` is passive: it inspects `PATH` and standard install locations, resolves executable paths, and records what is installed. It does not read conversation or log bodies.
 
-Known names such as `codex`, `claude`, `omp`, `agy` and `pi` exist in a small registry for recognition and display only. They are not adapters. An unknown CLI can still be covered by name (resolved through `PATH`) or by executable path; covering by path records that executable and installs the shim under its command name, so coverage still requires normal lookup to hit the shim.
+Known names such as `codex`, `claude`, `omp`, `agy` and `pi` exist in a small registry for recognition and display only. They are not adapters. An unknown CLI can still be covered by name or by executable path. The two enrollment modes differ in how launches resolve:
+
+### Name-bound cover
+
+`agentos cover <name>` binds the command name. Each launch resolves that name through `PATH`, skipping the shim directory, so Homebrew/cask upgrades and other path drift are followed automatically. The resolved path and SHA-256 recorded at cover time are used for display and restore verification.
+
+### Path-bound cover
+
+`agentos cover /abs/path/foo` binds the executable path and its command name. At cover time it verifies that resolving the command name through `PATH`, skipping the shim directory, yields that exact path; a mismatch rejects enrollment with an explanation. On each launch, if resolution no longer equals the bound path (for example the command is shadowed, removed, or replaced by another binary with the same name), the launch is refused and the user is told to use explicit `agentos run /abs/path/foo ...` or re-cover; it never silently switches to another binary. `restore` also checks against the bound path: if the bound executable is gone, restore reports honestly that it cannot restore to that path.
 
 ## Acceptance
 
 - Two-agent restore: `cover A` and `cover B`; `restore A`; in a new shell B still resolves to its shim while A resolves to its original path; `restore B` removes the shared marker block.
 - Nested invocation inside the shell: an inner invocation of a covered agent is not wrapped a second time; it wraps only one layer and inherits the outer shell's rules.
 - Pre-set marker or forged identifier outside the shell: a shim reached through normal lookup still wraps the launch (or refuses to launch when wrapping is unavailable) and never skips the shell because of the variable.
+- Path-bound mismatch: cover A by path (`cover /A/foo`), then remove A from `PATH` or replace it with a same-named B; launch through normal lookup is refused and B is not executed; explicit `agentos run /A/foo ...` still works.
 
 ## Not covered
 
